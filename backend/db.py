@@ -250,7 +250,8 @@ def _ensure_question_uniqueness():
                 # keeps the migration portable.
                 ddl = f"CREATE UNIQUE INDEX {index_name} ON {table_name} (question_id)"
             try:
-                connection.execute(text(ddl))
+                with connection.begin_nested():
+                    connection.execute(text(ddl))
             except SQLAlchemyError:
                 if not _has_unique_question_index(table_name):
                     raise

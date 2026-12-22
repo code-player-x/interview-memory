@@ -4,7 +4,7 @@ import hashlib
 import json
 import uuid
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime as _real_datetime, datetime, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import Column, DateTime, String, Text
@@ -13,6 +13,13 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .db import Base
+from .timeutil import utcnow_naive
+
+
+def _utcnow():
+    if datetime is _real_datetime:
+        return utcnow_naive()
+    return datetime.utcnow()
 
 LEASE_DURATION = timedelta(minutes=10)
 RENEW_INTERVAL_SECONDS = 60
@@ -35,7 +42,7 @@ def begin_request(db, scope, payload):
     fingerprint = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     key = hashlib.sha256((scope + ":" + request_id).encode()).hexdigest()
     token = uuid.uuid4().hex
-    now = datetime.utcnow()
+    now = _utcnow()
     try:
         with db.begin_nested():
             db.add(AnswerRequest(key=key, fingerprint=fingerprint, token=token,
@@ -66,7 +73,7 @@ def _renew_request(engine, claim):
     key, token = claim
     with Session(engine) as db:
         changed = db.query(AnswerRequest).filter_by(key=key, token=token, response=None).update(
-            {"lease_until": datetime.utcnow() + LEASE_DURATION}, synchronize_session=False,
+            {"lease_until": _utcnow() + LEASE_DURATION}, synchronize_session=False,
         )
         db.commit()
         return bool(changed)

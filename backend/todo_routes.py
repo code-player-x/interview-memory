@@ -9,10 +9,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .db import get_db
 from . import models
+from .timeutil import utcnow_naive
 
 router = APIRouter(prefix="/api/todos", tags=["todos"])
 
@@ -96,8 +98,8 @@ def list_todos(
 
 @router.post("")
 def create_todo(p: TodoIn, db: Session = Depends(get_db)):
-    max_no = db.query(models.Todo.order_no).order_by(models.Todo.order_no.desc()).first()
-    order_no = (max_no[0] + 1) if max_no and max_no[0] is not None else 0
+    max_no = db.query(func.max(models.Todo.order_no)).scalar()
+    order_no = (max_no + 1) if max_no is not None else 0
     t = models.Todo(
         title=p.title,
         note=p.note,
@@ -106,7 +108,7 @@ def create_todo(p: TodoIn, db: Session = Depends(get_db)):
         due_date=_parse_date(p.due_date),
         done=False,
         order_no=order_no,
-        created_at=datetime.utcnow(),
+        created_at=utcnow_naive(),
         deleted=False,
     )
     db.add(t)
@@ -132,7 +134,7 @@ def update_todo(tid: int, p: TodoUpdate, db: Session = Depends(get_db)):
         t.due_date = _parse_date(p.due_date)
     if p.done is not None:
         t.done = p.done
-        t.done_at = datetime.utcnow() if p.done else None
+        t.done_at = utcnow_naive() if p.done else None
     db.commit()
     db.refresh(t)
     return _todo_out(t)

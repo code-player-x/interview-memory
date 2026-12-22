@@ -2,11 +2,10 @@
 类名 = 表名 CamelCase；字段名 = 列名；类型按 PRAGMA table_info 推断。
 所有字段 nullable 与默认值对齐原库，保证 app.py 的读写与现有数据兼容。
 """
-from datetime import datetime
-
 from sqlalchemy import Column, Integer, String, Text, DateTime, Date, Boolean, UniqueConstraint
 from sqlalchemy.sql import func as sqlfunc
 from .db import Base
+from .timeutil import utcnow_naive
 
 
 class Question(Base):
@@ -19,7 +18,7 @@ class Question(Base):
     question_text = Column(Text, nullable=False)
     reference_answer = Column(Text)
     # 旧数据保持原样；之后经 ORM 新建的题目统一写入 UTC 时间。
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow_naive)
     images = Column(Text, default="")
     keywords = Column(Text, default="")
 
@@ -45,7 +44,7 @@ class Submission(Base):
     is_correct = Column(Boolean)
     judge_by = Column(String(20))
     explanation = Column(Text)
-    submitted_at = Column(DateTime, default=datetime.utcnow)
+    submitted_at = Column(DateTime, default=utcnow_naive)
 
 
 class ReviewSchedule(Base):
@@ -94,7 +93,7 @@ class InterviewExp(Base):
     offer_result = Column(String(100))
     content = Column(Text)
     questions = Column(Text)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow_naive)
 
 
 class GrowthGoal(Base):

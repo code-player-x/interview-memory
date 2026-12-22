@@ -44,6 +44,7 @@ from .storage import get_storage
 from .web_boundary import MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, WebBoundary, validate_image
 from .notes_routes import router as notes_router
 from .ops_routes import router as ops_router
+from .timeutil import utcnow_naive
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
@@ -341,7 +342,7 @@ def _import_questions(items: list[QuestionImport], db: Session) -> dict:
         if db.query(models.Question.id).filter(models.Question.question_text == text).first():
             continue
         db.add(models.Question(**item.model_dump(exclude={"question_text"}), question_text=text,
-                               created_at=datetime.utcnow()))
+                               created_at=utcnow_naive()))
         imported += 1
     db.commit()
     return {"imported": imported, "skipped": len(items) - imported, "total": len(items)}
@@ -580,7 +581,7 @@ def _persist_answer_result(
     if not db.query(models.Question).filter_by(id=question.id).update(
             {"id": models.Question.id}, synchronize_session=False):
         raise HTTPException(404, "题目已删除，无法保存本次作答")
-    now = datetime.utcnow()
+    now = utcnow_naive()
     submission = models.Submission(
         question_id=question.id,
         user_answer=user_answer,
@@ -767,7 +768,7 @@ def _question_out(question: models.Question, include_reference_answer: bool = Fa
 # ----------------------------- 题库导入（Agent -> 软件） -----------------------------
 @app.post("/api/questions/import", response_model=QuestionOut, summary="导入单题")
 def import_question(payload: QuestionImport, db: Session = Depends(get_db)):
-    q = models.Question(**payload.model_dump(), created_at=datetime.utcnow())
+    q = models.Question(**payload.model_dump(), created_at=utcnow_naive())
     db.add(q)
     db.commit()
     db.refresh(q)
@@ -931,14 +932,21 @@ def list_tags(db: Session = Depends(get_db)):
 @app.get("/api/questions/random", summary="随机抽题")
 def random_question(db: Session = Depends(get_db)):
     """取一道题用于练习（优先待复习，否则真正随机，避免始终同一题）。"""
-    due = db.query(models.ReviewSchedule).filter(
-        models.ReviewSchedule.status == "pending",
-        models.ReviewSchedule.next_review_at <= datetime.utcnow(),
-    ).order_by(func.random()).first()
-    if due:
-        q = db.query(models.Question).filter(models.Question.id == due.question_id).first()
+    due_ids = [
+        row[0]
+        for row in db.query(models.Question.id)
+        .join(models.ReviewSchedule, models.ReviewSchedule.question_id == models.Question.id)
+        .filter(
+            models.ReviewSchedule.status == "pending",
+            models.ReviewSchedule.next_review_at <= utcnow_naive(),
+        )
+        .all()
+    ]
+    if due_ids:
+        q = db.get(models.Question, random.choice(due_ids))
     else:
-        q = db.query(models.Question).order_by(func.random()).first()
+        all_ids = [row[0] for row in db.query(models.Question.id).all()]
+        q = db.get(models.Question, random.choice(all_ids)) if all_ids else None
     if not q:
         raise HTTPException(status_code=404, detail="题库为空，请先导入题目")
     return {"id": q.id, "category": q.category, "platform": q.platform,
@@ -1203,7 +1211,7 @@ def get_wrong_book(
             })
         return {"groups": [{"reason": k, "items": v} for k, v in groups.items()]}
 
-    rows = query.order_by(models.WrongBook.wrong_count.desc()).all()
+    rows = query.order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()).all()
     result = []
     for wb, q in rows:
         result.append({
@@ -1230,7 +1238,7 @@ def mark_mastered(question_id: int, db: Session = Depends(get_db)):
     if not wb:
         raise HTTPException(status_code=404, detail="错题不存在")
     wb.mastery = "mastered"
-    wb.updated_at = datetime.utcnow()
+    wb.updated_at = utcnow_naive()
     rs = db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == question_id).first()
     if rs:
         rs.status = "done"
@@ -1294,7 +1302,7 @@ def export_wrong_book_pdf(db: Session = Depends(get_db)):
     """
     rows = db.query(models.WrongBook, models.Question).join(
         models.Question, models.WrongBook.question_id == models.Question.id
-    ).order_by(models.WrongBook.wrong_count.desc(), models.WrongBook.id.desc()).all()
+    ).order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()).all()
 
     pdf = PDF()
     if not pdf._font_path:
@@ -1419,7 +1427,7 @@ def export_wrong_book_md(
             for i, (wb, q) in enumerate(items, 1):
                 lines += _md_item(i, q, wb, zh)
     else:
-        rows = query.order_by(models.WrongBook.wrong_count.desc()).all()
+        rows = query.order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()).all()
         lines = ["# 错题本导出", "", f"> 共 {len(rows)} 题 · 导出时间 {now}", ""]
         for i, (wb, q) in enumerate(rows, 1):
             lines += _md_item(i, q, wb, zh)
@@ -1455,7 +1463,7 @@ def get_due(db: Session = Depends(get_db)):
         models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id,
     ).filter(
         models.ReviewSchedule.status == "pending",
-        models.ReviewSchedule.next_review_at <= datetime.utcnow(),
+        models.ReviewSchedule.next_review_at <= utcnow_naive(),
     ).order_by(models.ReviewSchedule.next_review_at, models.ReviewSchedule.id).all()
     result = []
     for r, q, wb in due:
@@ -1487,7 +1495,7 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
             or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)):
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
     stage = advance_stage(previous_stage, payload.remembered, steps)
-    now = datetime.utcnow()
+    now = utcnow_naive()
     status = "done" if is_mastered(stage, steps) else "pending"
     next_at = rs.next_review_at if status == "done" else next_review_for_stage(stage, steps, base=now)
     changed = db.query(models.ReviewSchedule).filter(
@@ -1500,19 +1508,10 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
     db.refresh(rs)
 
-    if is_mastered(rs.stage, steps):
-        rs.status = "done"
-        wb = db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).first()
-        if wb:
-            wb.mastery = "mastered"
-            wb.updated_at = rs.last_reviewed_at
-    else:
-        rs.status = "pending"
-        rs.next_review_at = next_review_for_stage(rs.stage, steps, base=datetime.utcnow())
-        wb = db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).first()
-        if wb:
-            wb.mastery = "reviewing"
-            wb.updated_at = rs.last_reviewed_at
+    wb = db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).first()
+    if wb:
+        wb.mastery = "mastered" if status == "done" else "reviewing"
+        wb.updated_at = rs.last_reviewed_at
     db.commit()
     return {"stage": rs.stage, "status": rs.status,
             "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else ""}
@@ -1574,7 +1573,7 @@ def quiz_generate(
             db.query(models.WrongBook)
             .filter(models.WrongBook.question_id.in_(all_ids),
                     func.coalesce(models.WrongBook.mastery, "") != "mastered")
-            .order_by(models.WrongBook.wrong_count.desc(), models.WrongBook.id)
+            .order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id)
             .all()
         )
         weak_ids = [w.question_id for w in wb]
@@ -1633,7 +1632,7 @@ def add_experience(payload: InterviewExpIn, db: Session = Depends(get_db)):
     e = models.InterviewExp(
         company=payload.company, role=payload.role, position=payload.position,
         offer_result=payload.offer_result, content=payload.content, questions=payload.questions,
-        created_at=datetime.utcnow(),
+        created_at=utcnow_naive(),
     )
     db.add(e)
     db.commit()
@@ -1780,11 +1779,17 @@ def rename_category(payload: dict, db: Session = Depends(get_db)):
     new = (payload.get("new_name") or "").strip()
     if not old or not new:
         raise HTTPException(status_code=422, detail="old_name 与 new_name 均必填")
+    if old == new:
+        return {"status": "renamed", "old": old, "new": new}
     db.query(models.Question).filter(QUESTION_CATEGORY == old).update(
-        {models.Question.category: new})
+        {models.Question.category: new}, synchronize_session=False)
     m = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == old).first()
     if m:
-        m.name = new
+        existing_new = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == new).first()
+        if existing_new:
+            db.delete(m)
+        else:
+            m.name = new
     db.commit()
     return {"status": "renamed", "old": old, "new": new}
 
@@ -1798,7 +1803,7 @@ def merge_category(payload: dict, db: Session = Depends(get_db)):
     if frm == to:
         raise HTTPException(status_code=400, detail="源与目标不能相同")
     db.query(models.Question).filter(QUESTION_CATEGORY == frm).update(
-        {models.Question.category: to})
+        {models.Question.category: to}, synchronize_session=False)
     fm = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == frm).first()
     if fm:
         tm = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == to).first()
@@ -1817,7 +1822,7 @@ def delete_category(name: str, target: str = "", db: Session = Depends(get_db)):
     if tgt == name:
         raise HTTPException(status_code=400, detail="目标分类不能与待删除分类相同")
     db.query(models.Question).filter(QUESTION_CATEGORY == name).update(
-        {models.Question.category: tgt})
+        {models.Question.category: tgt}, synchronize_session=False)
     db.query(models.CategoryMeta).filter(models.CategoryMeta.name == name).delete()
     db.commit()
     return {"status": "deleted", "name": name, "target": tgt}
@@ -1847,7 +1852,7 @@ def admin_stats(db: Session = Depends(get_db)):
     wrong_book_count = db.query(models.WrongBook).count()
     review_due = db.query(models.ReviewSchedule).filter(
         models.ReviewSchedule.status == "pending",
-        models.ReviewSchedule.next_review_at <= datetime.utcnow(),
+        models.ReviewSchedule.next_review_at <= utcnow_naive(),
     ).count()
     since = date.today() - timedelta(days=29)
     acts = db.query(models.Activity).filter(models.Activity.day >= since).all()
