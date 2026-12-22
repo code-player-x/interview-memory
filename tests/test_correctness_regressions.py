@@ -119,3 +119,75 @@ def test_wrong_book_orders_legacy_null_wrong_count_last(isolated_api):
         db.commit()
     rows = client.get("/api/wrong-book").json()
     assert [row["question_id"] for row in rows] == [q2, q1]
+
+
+def test_rename_category_preserves_meta_under_case_insensitive_same_row(isolated_api, monkeypatch):
+    """P2-06: Case-only rename on case-insensitive collations (e.g. MySQL) must not delete CategoryMeta."""
+    client, sessions, _engine = isolated_api
+    client.post("/api/questions/import", json={"category": "Java", "question_text": "JVM 基础"})
+    client.post("/api/categories/meta", json={"name": "Java", "icon": "☕", "description": "Java 描述"})
+
+    # Simulate case-insensitive match returning the same CategoryMeta row on second query.
+    with sessions() as db:
+        meta = db.query(models.CategoryMeta).filter_by(name="Java").one()
+        orig_query = db.query
+
+        class SameRowQuery:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def filter(self, *args, **kwargs):
+                return self
+
+            def first(self):
+                return meta
+
+        def fake_query(*entities, **kwargs):
+            if entities == (models.CategoryMeta,):
+                return SameRowQuery(orig_query(*entities, **kwargs))
+            return orig_query(*entities, **kwargs)
+
+        monkeypatch.setattr(db, "query", fake_query)
+        appmod.rename_category({"old_name": "Java", "new_name": "JAVA"}, db)
+
+    with sessions() as db:
+        row = db.query(models.CategoryMeta).one()
+        assert row.name == "JAVA"
+        assert row.icon == "☕"
+
+
+def test_pdf_export_supports_filters_and_direct_binary_download(isolated_api):
+    """P2-10: Filtered PDF export with download=true returns binary PDF directly without shared file."""
+    client, sessions, _engine = isolated_api
+    q1 = client.post("/api/questions/import", json={"category": "Redis", "question_text": "Redis 题"}).json()["id"]
+    q2 = client.post("/api/questions/import", json={"category": "MySQL", "question_text": "MySQL 题"}).json()["id"]
+    with sessions() as db:
+        db.add_all([
+            models.WrongBook(question_id=q1, wrong_count=2, mastery="reviewing", last_user_answer="错1"),
+            models.WrongBook(question_id=q2, wrong_count=1, mastery="mastered", last_user_answer="错2"),
+        ])
+        db.commit()
+
+    direct = client.get("/api/wrong-book/export-pdf", params={
+        "category": "Redis", "only_reviewing": "true", "download": "true",
+    })
+    assert direct.status_code == 200
+    assert direct.headers["content-type"] == "application/pdf"
+    assert "no-store" in direct.headers.get("cache-control", "")
+    assert direct.content.startswith(b"%PDF")
+
+
+def test_random_question_dialect_uses_rand_on_mysql_and_random_elsewhere():
+    """P2-05: Dialect helper selects rand() for MySQL and random() for SQLite/PostgreSQL."""
+    from unittest.mock import MagicMock
+    from sqlalchemy.dialects import mysql, postgresql, sqlite
+
+    for name, dialect_cls, expected in [
+        ("mysql", mysql.dialect, "rand()"),
+        ("postgresql", postgresql.dialect, "random()"),
+        ("sqlite", sqlite.dialect, "random()"),
+    ]:
+        session = MagicMock()
+        session.get_bind.return_value.dialect.name = name
+        compiled = str(appmod._random_order(session).compile(dialect=dialect_cls()))
+        assert compiled.lower() == expected

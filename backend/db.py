@@ -224,12 +224,40 @@ def _ensure_question_uniqueness():
     """兼容已有数据库：先合并重复行，再创建跨后端唯一索引。
 
     ``create_all`` 不会把新模型上的 ``UniqueConstraint`` 回填到已存在的
-    SQLite/PostgreSQL/MySQL 表。这里使用检查后的唯一索引补齐该约束；若并发
-    启动时其他进程先完成迁移，仅在确认索引已存在时吞掉对应 DDL 异常。
+    SQLite/PostgreSQL/MySQL 表。这里按数据库方言处理事务语义：
+    - PostgreSQL 支持事务内 DDL，用保存点隔离并发建索引冲突；
+    - SQLite 用 ``CREATE UNIQUE INDEX IF NOT EXISTS``；
+    - MySQL 的 ``CREATE INDEX`` 会隐式提交事务并使保存点失效，因此存在历史
+      重复行时拒绝自动在线去重（需先备份后离线迁移），避免破坏性删除被半提交。
     """
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
     if not {"wrong_book", "review_schedule"}.issubset(tables):
+        return
+
+    dialect = engine.dialect.name
+    if dialect == "mysql":
+        for table_name in ("wrong_book", "review_schedule"):
+            if _has_unique_question_index(table_name):
+                continue
+            with engine.connect() as connection:
+                has_dups = connection.execute(text(
+                    f"SELECT 1 FROM {table_name} WHERE question_id IS NOT NULL "
+                    "GROUP BY question_id HAVING COUNT(*) > 1 LIMIT 1"
+                )).first()
+            if has_dups:
+                raise RuntimeError(
+                    f"MySQL 旧表 {table_name} 存在重复 question_id，因 CREATE INDEX 会隐式提交事务，"
+                    "已拒绝自动在线去重，请先完整备份后离线清理重复行再重启。"
+                )
+            index_name = f"uq_{table_name}_question_id"
+            ddl = f"CREATE UNIQUE INDEX {index_name} ON {table_name} (question_id)"
+            try:
+                with engine.begin() as connection:
+                    connection.execute(text(ddl))
+            except SQLAlchemyError:
+                if not _has_unique_question_index(table_name):
+                    raise
         return
 
     with engine.begin() as connection:
@@ -242,15 +270,12 @@ def _ensure_question_uniqueness():
             else:
                 _dedupe_review_schedule(connection)
             index_name = f"uq_{table_name}_question_id"
-            if engine.dialect.name in {"sqlite", "postgresql"}:
-                ddl = f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} ON {table_name} (question_id)"
-            else:
-                # MySQL's support for ``IF NOT EXISTS`` on CREATE INDEX varies
-                # by version; the pre-check plus post-error verification below
-                # keeps the migration portable.
-                ddl = f"CREATE UNIQUE INDEX {index_name} ON {table_name} (question_id)"
+            ddl = f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} ON {table_name} (question_id)"
             try:
-                with connection.begin_nested():
+                if dialect == "postgresql":
+                    with connection.begin_nested():
+                        connection.execute(text(ddl))
+                else:
                     connection.execute(text(ddl))
             except SQLAlchemyError:
                 if not _has_unique_question_index(table_name):
@@ -306,6 +331,9 @@ def init_db():
     _ensure_column("settings", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
     _ensure_column("review_schedule", "ease_factor", "FLOAT DEFAULT 2.5")
     _ensure_column("review_schedule", "interval_days", "INTEGER DEFAULT 0")
+    _ensure_column("review_schedule", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
+    _ensure_column("review_schedule", "sm2_repetitions", "INTEGER DEFAULT 0")
+    _ensure_column("review_schedule", "version", "INTEGER DEFAULT 0")
     _ensure_mysql_answer_response_capacity()
     _ensure_question_uniqueness()
     _ensure_settings_singleton()

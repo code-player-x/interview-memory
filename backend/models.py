@@ -59,6 +59,9 @@ class ReviewSchedule(Base):
     status = Column(String(20))
     ease_factor = Column(Float, default=2.5)
     interval_days = Column(Integer, default=0)
+    schedule_mode = Column(String(20), default="ebbinghaus")
+    sm2_repetitions = Column(Integer, default=0)
+    version = Column(Integer, default=0)
 
 
 class Activity(Base):

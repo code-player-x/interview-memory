@@ -176,3 +176,35 @@ def test_legacy_sqlite_is_migrated_without_losing_duplicate_learning_counts(tmp_
             )
     finally:
         connection.close()
+
+
+def test_mysql_uniqueness_migration_refuses_online_dedupe_and_skips_savepoint(monkeypatch):
+    """P1-05: MySQL CREATE INDEX implicitly commits, so duplicate rows must fail before DML."""
+    from unittest.mock import MagicMock
+    import pytest
+    from backend import db
+
+    engine = MagicMock()
+    engine.dialect.name = "mysql"
+    inspector = MagicMock()
+    inspector.get_table_names.return_value = ["wrong_book", "review_schedule"]
+    inspector.get_unique_constraints.return_value = []
+    inspector.get_indexes.return_value = []
+
+    conn = engine.connect.return_value.__enter__.return_value
+    conn.execute.return_value.first.return_value = (1,)
+
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(db, "inspect", lambda _e: inspector)
+
+    with pytest.raises(RuntimeError, match="隐式提交事务"):
+        db._ensure_question_uniqueness()
+    # Must not run destructive dedupe or CREATE INDEX when duplicates exist.
+    engine.begin.assert_not_called()
+
+    # Without duplicates, MySQL creates the unique index directly (no begin_nested savepoint).
+    conn.execute.return_value.first.return_value = None
+    db._ensure_question_uniqueness()
+    begin_conn = engine.begin.return_value.__enter__.return_value
+    begin_conn.begin_nested.assert_not_called()
+    assert begin_conn.execute.call_count == 2

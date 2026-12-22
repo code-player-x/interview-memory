@@ -138,8 +138,116 @@ def test_legacy_db_migrates_sm2_columns_idempotently(tmp_path, monkeypatch):
             s_cols = {row[1] for row in check.execute("PRAGMA table_info(settings)")}
             r_cols = {row[1] for row in check.execute("PRAGMA table_info(review_schedule)")}
             assert "schedule_mode" in s_cols
-            assert {"ease_factor", "interval_days"}.issubset(r_cols)
+            assert {"ease_factor", "interval_days", "schedule_mode", "sm2_repetitions", "version"}.issubset(r_cols)
             assert check.execute("SELECT schedule_mode FROM settings WHERE id=1").fetchone() == ("ebbinghaus",)
-            assert check.execute("SELECT ease_factor, interval_days FROM review_schedule WHERE id=1").fetchone() == (2.5, 0)
+            assert check.execute(
+                "SELECT ease_factor, interval_days, schedule_mode, sm2_repetitions, version FROM review_schedule WHERE id=1"
+            ).fetchone() == (2.5, 0, "ebbinghaus", 0, 0)
     finally:
         engine.dispose()
+
+
+def test_switching_between_ebbinghaus_and_sm2_resets_algorithm_state_safely(sm2_api):
+    """P1-01: Ebbinghaus stage 7 -> SM-2 -> Ebbinghaus must never conflate stage with SM-2 reps."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    qid = client.post("/api/questions/import", json={
+        "category": "网络", "question_text": "策略切换题", "reference_answer": "标准答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid, wrong_count=1, mastery="reviewing"))
+        db.add(models.ReviewSchedule(
+            question_id=qid, stage=7, status="pending", schedule_mode="ebbinghaus",
+            next_review_at=utcnow_naive() - timedelta(hours=1), review_count=6, version=6,
+        ))
+        db.commit()
+
+    # Switch to SM-2: stage=7 from Ebbinghaus must NOT be interpreted as 6 SM-2 repetitions.
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+    r_sm2 = client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 4}).json()
+    assert r_sm2["schedule_mode"] == "sm2"
+    assert r_sm2["sm2_repetitions"] == 1
+    assert r_sm2["interval_days"] == 1
+    assert r_sm2["stage"] == 2
+    assert r_sm2["status"] == "pending"
+
+    # Build up a high SM-2 streak (stage=5) then switch back to short 2-step Ebbinghaus.
+    for _ in range(3):
+        client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 5})
+    assert client.post("/api/settings", json={
+        **base_settings, "schedule_mode": "ebbinghaus", "ebbinghaus_steps": "1,3",
+    }).status_code == 200
+    r_eb = client.post(f"/api/review/{qid}", json={"remembered": True}).json()
+    # Must start from Ebbinghaus stage 1 -> 2 (pending), NOT jump straight to done!
+    assert r_eb["schedule_mode"] == "ebbinghaus"
+    assert r_eb["stage"] == 2
+    assert r_eb["status"] == "pending"
+
+    with sessions() as db:
+        rs = db.query(models.ReviewSchedule).filter_by(question_id=qid).one()
+        assert rs.review_count == 11  # Cumulative review count preserved across switches.
+
+
+def test_stale_due_card_cannot_undo_mark_mastered_in_sm2_mode(sm2_api):
+    """P1-02: Optimistic lock rejects stale card even when stage & review_count match."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert client.post("/api/settings", json={
+        **base_settings, "ebbinghaus_steps": "1", "schedule_mode": "sm2",
+    }).status_code == 200
+
+    qid = client.post("/api/questions/import", json={
+        "category": "并发", "question_text": "并发掌握锁题", "reference_answer": "答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid, wrong_count=1, mastery="reviewing"))
+        db.add(models.ReviewSchedule(
+            question_id=qid, stage=2, status="pending", schedule_mode="sm2",
+            sm2_repetitions=1, interval_days=1, ease_factor=2.5,
+            next_review_at=utcnow_naive() - timedelta(hours=1), review_count=1, version=1,
+        ))
+        db.commit()
+
+    # Window A reads the due card before Window B marks it mastered.
+    due_card = client.get("/api/review/due").json()[0]
+    assert due_card["status"] == "pending"
+    assert due_card["version"] == 1
+
+    # Window B marks mastered -> stage=len([1])+1=2, review_count=1, status=done, version=2.
+    assert client.post(f"/api/wrong-book/{qid}/master").status_code == 200
+
+    # Window A submits stale feedback carrying expected_status/expected_version -> must 409!
+    stale = client.post(f"/api/review/{qid}", json={
+        "remembered": True,
+        "expected_stage": due_card["stage"],
+        "expected_review_count": due_card["review_count"],
+        "expected_status": due_card["status"],
+        "expected_version": due_card["version"],
+    })
+    assert stale.status_code == 409
+
+    with sessions() as db:
+        assert db.query(models.ReviewSchedule).filter_by(question_id=qid).one().status == "done"
+        assert db.query(models.WrongBook).filter_by(question_id=qid).one().mastery == "mastered"
+
+
+def test_sm2_initial_schedule_from_answer_ignores_long_ebbinghaus_steps(sm2_api):
+    """P2-04: First wrong answer under SM-2 schedules 1 day, not ebbinghaus_steps[0]."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert client.post("/api/settings", json={
+        **base_settings, "ebbinghaus_steps": "30,60,90", "schedule_mode": "sm2",
+    }).status_code == 200
+
+    qid = client.post("/api/questions/import", json={
+        "category": "系统", "question_text": "SM-2 首次建计划", "reference_answer": "核心机制原理",
+    }).json()["id"]
+    before = utcnow_naive()
+    res = client.post("/api/answer", json={"question_id": qid, "user_answer": "完全答错"})
+    assert res.status_code == 200 and res.json()["is_correct"] is False
+
+    with sessions() as db:
+        rs = db.query(models.ReviewSchedule).filter_by(question_id=qid).one()
+        assert rs.schedule_mode == "sm2"
+        assert rs.next_review_at <= before + timedelta(days=1, minutes=5)
+        assert rs.next_review_at >= before + timedelta(hours=23)

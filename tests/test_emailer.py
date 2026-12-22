@@ -78,7 +78,8 @@ def test_review_email_uses_explicit_review_date_and_converts_utc_wrong_time(monk
         review_date=review_day,
     )
     assert "2026-11-18" in body
-    assert f"上次错误：{expected_local_day}" in body
+    assert "根据你的复习计划" in body
+    assert f"首次错误：{expected_local_day}" in body
 
     captured = []
 
@@ -112,3 +113,29 @@ def test_review_email_uses_explicit_review_date_and_converts_utc_wrong_time(monk
         for part, enc in decode_header(parsed["Subject"])
     )
     assert "2026-11-18" in decoded_subject
+
+
+def test_review_email_uses_consistent_explicit_timezone_across_midnight():
+    from datetime import date, datetime, timedelta, timezone
+
+    # 2026-11-17 16:10 UTC is 2026-11-17 in UTC, but 2026-11-18 00:10 in Asia/Shanghai (+08:00).
+    utc_wrong = datetime(2026, 11, 17, 16, 10, 0)
+    shanghai = timezone(timedelta(hours=8))
+
+    utc_body = emailer.render_review_email(
+        [{"question_text": "Q", "first_wrong_at": utc_wrong, "wrong_count": 1}],
+        "http://localhost:8000",
+        review_date=date(2026, 11, 17),
+        tz=timezone.utc,
+    )
+    assert "（2026-11-17）" in utc_body
+    assert "首次错误：2026-11-17" in utc_body
+
+    sh_body = emailer.render_review_email(
+        [{"question_text": "Q", "first_wrong_at": "2026-11-17T16:10:00+00:00", "wrong_count": 1}],
+        "http://localhost:8000",
+        review_date=date(2026, 11, 18),
+        tz=shanghai,
+    )
+    assert "（2026-11-18）" in sh_body
+    assert "首次错误：2026-11-18" in sh_body

@@ -4,7 +4,10 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from . import models
-from .ebbinghaus import get_steps, next_review_for_stage
+from .ebbinghaus import (
+    DEFAULT_EASE_FACTOR, get_steps, next_review_after_days,
+    next_review_for_stage, normalize_schedule_mode,
+)
 
 
 def _update_wrong_book(db: Session, question_id: int, user_answer: str, error_reason: str, now: datetime):
@@ -51,16 +54,24 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
     if existing and existing.status != "done":
         return
     # 这里不能调用会 commit 的 get_settings，作答的全部副作用必须保持同事务。
-    setting = db.query(models.Settings.ebbinghaus_steps).first()
+    setting = db.query(models.Settings.ebbinghaus_steps, models.Settings.schedule_mode).first()
     steps = get_steps(setting[0] if setting else "")
-    next_review_at = next_review_for_stage(1, steps, base=now)
+    mode = normalize_schedule_mode(setting[1] if setting else None)
+    next_review_at = (
+        next_review_after_days(1, base=now)
+        if mode == "sm2"
+        else next_review_for_stage(1, steps, base=now)
+    )
     if existing:
         (db.query(models.ReviewSchedule)
            .filter(models.ReviewSchedule.question_id == question_id,
                    models.ReviewSchedule.status == "done")
-           .update({"stage": 1, "status": "pending", "next_review_at": next_review_at,
-                    "interval_days": 0},
-                   synchronize_session=False))
+           .update({
+               "stage": 1, "status": "pending", "next_review_at": next_review_at,
+               "interval_days": 0, "sm2_repetitions": 0, "schedule_mode": mode,
+               "ease_factor": DEFAULT_EASE_FACTOR,
+               "version": func.coalesce(models.ReviewSchedule.version, 0) + 1,
+           }, synchronize_session=False))
         return
     try:
         with db.begin_nested():
@@ -70,8 +81,11 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
                 next_review_at=next_review_at,
                 review_count=0,
                 status="pending",
-                ease_factor=2.5,
+                ease_factor=DEFAULT_EASE_FACTOR,
                 interval_days=0,
+                schedule_mode=mode,
+                sm2_repetitions=0,
+                version=0,
             ))
             db.flush()
     except IntegrityError:

@@ -363,6 +363,8 @@ class ReviewFeedback(BaseModel):
     quality: Optional[int] = Field(default=None, ge=0, le=5)
     expected_stage: Optional[int] = None
     expected_review_count: Optional[int] = None
+    expected_status: Optional[str] = None
+    expected_version: Optional[int] = None
 
 
 class SettingsIn(BaseModel):
@@ -942,24 +944,28 @@ def list_tags(db: Session = Depends(get_db)):
     return sorted(tags)
 
 
+def _random_order(db: Session):
+    bind = db.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    return func.rand() if dialect == "mysql" else func.random()
+
+
 @app.get("/api/questions/random", summary="随机抽题")
 def random_question(db: Session = Depends(get_db)):
     """取一道题用于练习（优先待复习，否则真正随机，避免始终同一题）。"""
-    due_ids = [
-        row[0]
-        for row in db.query(models.Question.id)
+    rand_expr = _random_order(db)
+    q = (
+        db.query(models.Question)
         .join(models.ReviewSchedule, models.ReviewSchedule.question_id == models.Question.id)
         .filter(
             models.ReviewSchedule.status == "pending",
             models.ReviewSchedule.next_review_at <= utcnow_naive(),
         )
-        .all()
-    ]
-    if due_ids:
-        q = db.get(models.Question, random.choice(due_ids))
-    else:
-        all_ids = [row[0] for row in db.query(models.Question.id).all()]
-        q = db.get(models.Question, random.choice(all_ids)) if all_ids else None
+        .order_by(rand_expr)
+        .first()
+    )
+    if not q:
+        q = db.query(models.Question).order_by(rand_expr).first()
     if not q:
         raise HTTPException(status_code=404, detail="题库为空，请先导入题目")
     return {"id": q.id, "category": q.category, "platform": q.platform,
@@ -1256,6 +1262,7 @@ def mark_mastered(question_id: int, db: Session = Depends(get_db)):
     if rs:
         rs.status = "done"
         rs.stage = len(get_steps(get_settings(db).ebbinghaus_steps)) + 1
+        rs.version = (rs.version or 0) + 1
     db.commit()
     return {"status": "mastered"}
 
@@ -1307,15 +1314,30 @@ class PDF(FPDF):
 
 
 @app.get("/api/wrong-book/export-pdf", summary="导出错题本 PDF")
-def export_wrong_book_pdf(db: Session = Depends(get_db)):
-    """导出当前错题本为 PDF。
+def export_wrong_book_pdf(
+    category: str = "",
+    only_reviewing: bool = False,
+    error_reason: str = "",
+    download: bool = False,
+    db: Session = Depends(get_db),
+):
+    """导出当前错题本为 PDF；支持与错题本一致的筛选，download=true 直接返回二进制流避免共享文件竞争。
 
     排版：每题一个分隔区块，题号 + 题目（蓝）+ 你的答案（红）+ 参考答案（黑）+
     错误原因（灰），题间画浅灰横线分页美观。
     """
-    rows = db.query(models.WrongBook, models.Question).join(
+    query = db.query(models.WrongBook, models.Question).join(
         models.Question, models.WrongBook.question_id == models.Question.id
-    ).order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()).all()
+    )
+    if category:
+        query = query.filter(QUESTION_CATEGORY == category)
+    if only_reviewing:
+        query = query.filter(models.WrongBook.mastery != "mastered")
+    if error_reason:
+        query = query.filter(models.WrongBook.error_reason.contains(error_reason))
+    rows = query.order_by(
+        func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()
+    ).all()
 
     pdf = PDF()
     if not pdf._font_path:
@@ -1393,10 +1415,19 @@ def export_wrong_book_pdf(db: Session = Depends(get_db)):
         pdf.set_font("Custom", "", 10)
         draw_separator()
 
+    content = bytes(pdf.output())
+    if download:
+        return Response(
+            content=content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": "attachment; filename=wrong_book_export.pdf",
+                "Cache-Control": "no-store",
+            },
+        )
     out_path = os.path.join(BASE_DIR, "data", "wrong_book_export.pdf")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     # 长答案可跨页；完整生成后再替换，下载请求不会读到半个 PDF。
-    content = pdf.output()
     with NamedTemporaryFile(dir=os.path.dirname(out_path), delete=False) as temporary:
         temp_path = Path(temporary.name)
     try:
@@ -1484,6 +1515,9 @@ def get_due(db: Session = Depends(get_db)):
             "question_id": q.id,
             "stage": r.stage or 1,
             "review_count": r.review_count or 0,
+            "status": r.status or "pending",
+            "version": r.version or 0,
+            "schedule_mode": normalize_schedule_mode(r.schedule_mode),
             "category": q.category,
             "question_text": q.question_text,
             "reference_answer": q.reference_answer,
@@ -1503,38 +1537,63 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         raise HTTPException(status_code=404, detail="无复习计划")
     setting = get_settings(db)
     mode = normalize_schedule_mode(setting.schedule_mode)
+    row_mode = normalize_schedule_mode(rs.schedule_mode)
     steps = get_steps(setting.ebbinghaus_steps)
 
-    previous_stage, previous_count = rs.stage or 1, rs.review_count or 0
+    previous_stage = rs.stage or 1
+    previous_count = rs.review_count or 0
+    previous_status = rs.status or "pending"
+    previous_version = rs.version or 0
     if ((payload.expected_stage is not None and payload.expected_stage != previous_stage)
-            or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)):
+            or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)
+            or (payload.expected_status is not None and payload.expected_status != previous_status)
+            or (payload.expected_version is not None and payload.expected_version != previous_version)):
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
+
     now = utcnow_naive()
-    update_values = {"review_count": previous_count + 1, "last_reviewed_at": now}
+    update_values = {
+        "review_count": previous_count + 1,
+        "last_reviewed_at": now,
+        "schedule_mode": mode,
+        "version": previous_version + 1,
+    }
     if mode == "sm2":
         quality = payload.quality if payload.quality is not None else (4 if payload.remembered else 1)
-        prev_reps = max(0, previous_stage - 1) if rs.status != "done" else 0
-        prev_interval = rs.interval_days or 0
-        prev_ef = rs.ease_factor if rs.ease_factor is not None else DEFAULT_EASE_FACTOR
+        # 跨算法切换或从已掌握重新复习时，显式重置 SM-2 专属状态，保留累计复习次数和历史时间。
+        if row_mode != "sm2" or previous_status == "done":
+            prev_reps = 0
+            prev_interval = 0
+            prev_ef = DEFAULT_EASE_FACTOR
+        else:
+            prev_reps = max(0, int(rs.sm2_repetitions or 0))
+            prev_interval = max(0, int(rs.interval_days or 0))
+            prev_ef = rs.ease_factor if rs.ease_factor is not None else DEFAULT_EASE_FACTOR
         new_reps, new_interval, new_ef = sm2_next(prev_reps, prev_interval, prev_ef, quality)
         stage = new_reps + 1
         status = "pending"
         next_at = next_review_after_days(new_interval, base=now)
         update_values.update({
             "stage": stage, "status": status, "next_review_at": next_at,
-            "interval_days": new_interval, "ease_factor": new_ef,
+            "sm2_repetitions": new_reps, "interval_days": new_interval, "ease_factor": new_ef,
         })
     else:
         remembered = payload.remembered if payload.quality is None else (payload.quality >= 3)
-        stage = advance_stage(previous_stage, remembered, steps)
+        # 从 SM-2 切回固定艾宾浩斯时，不把 SM-2 连胜次数当成固定阶梯，重置为第 1 阶梯起步。
+        base_stage = 1 if row_mode != "ebbinghaus" else previous_stage
+        stage = advance_stage(base_stage, remembered, steps)
         status = "done" if is_mastered(stage, steps) else "pending"
         next_at = rs.next_review_at if status == "done" else next_review_for_stage(stage, steps, base=now)
-        update_values.update({"stage": stage, "status": status, "next_review_at": next_at})
+        update_values.update({
+            "stage": stage, "status": status, "next_review_at": next_at,
+            "sm2_repetitions": 0, "interval_days": 0,
+        })
 
     changed = db.query(models.ReviewSchedule).filter(
         models.ReviewSchedule.id == rs.id,
         func.coalesce(models.ReviewSchedule.stage, 1) == previous_stage,
         func.coalesce(models.ReviewSchedule.review_count, 0) == previous_count,
+        func.coalesce(models.ReviewSchedule.status, "pending") == previous_status,
+        func.coalesce(models.ReviewSchedule.version, 0) == previous_version,
     ).update(update_values, synchronize_session=False)
     if not changed:
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
@@ -1547,12 +1606,14 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     db.commit()
     result = {
         "stage": rs.stage, "status": rs.status,
+        "version": rs.version or 0,
         "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else "",
         "schedule_mode": mode,
     }
     if mode == "sm2":
         result["interval_days"] = rs.interval_days
         result["ease_factor"] = rs.ease_factor
+        result["sm2_repetitions"] = rs.sm2_repetitions
     return result
 
 
@@ -1828,7 +1889,7 @@ def rename_category(payload: dict, db: Session = Depends(get_db)):
     m = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == old).first()
     if m:
         existing_new = db.query(models.CategoryMeta).filter(models.CategoryMeta.name == new).first()
-        if existing_new:
+        if existing_new and existing_new.id != m.id:
             db.delete(m)
         else:
             m.name = new

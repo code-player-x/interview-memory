@@ -126,7 +126,7 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
             db.rollback()
             return 0
         try:
-            sent = send_review_email(recipient, items, base_url, local_now.date())
+            sent = send_review_email(recipient, items, base_url, local_now.date(), local_now.tzinfo)
         except Exception:
             sent = False
             logger.exception("Daily review SMTP attempt raised an error")
