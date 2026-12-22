@@ -202,9 +202,22 @@ def test_mysql_uniqueness_migration_refuses_online_dedupe_and_skips_savepoint(mo
     # Must not run destructive dedupe or CREATE INDEX when duplicates exist.
     engine.begin.assert_not_called()
 
-    # Without duplicates, MySQL creates the unique index directly (no begin_nested savepoint).
+    # Without duplicates, MySQL creates the unique index directly (no begin_nested savepoint)
+    # and verifies post-DDL index presence on the active connection.
+    created_indexes = {"wrong_book": [], "review_schedule": []}
+    inspector.get_indexes.side_effect = lambda table_name: created_indexes[table_name]
+    begin_conn = engine.begin.return_value.__enter__.return_value
+
+    def _record_mysql_ddl(stmt, *_args, **_kwargs):
+        sql = str(stmt)
+        for tbl in created_indexes:
+            if f"ON {tbl} (question_id)" in sql and "CREATE UNIQUE INDEX" in sql:
+                created_indexes[tbl].append({"unique": True, "column_names": ["question_id"]})
+
+    begin_conn.execute.side_effect = _record_mysql_ddl
     conn.execute.return_value.first.return_value = None
     db._ensure_question_uniqueness()
-    begin_conn = engine.begin.return_value.__enter__.return_value
     begin_conn.begin_nested.assert_not_called()
     assert begin_conn.execute.call_count == 2
+    assert len(created_indexes["wrong_book"]) == 1
+    assert len(created_indexes["review_schedule"]) == 1
