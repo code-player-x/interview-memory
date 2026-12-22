@@ -19,7 +19,9 @@ async function requestJson(url, options) {
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     const detail = typeof error.detail === "string" ? error.detail : "HTTP " + response.status;
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = response.status;
+    throw err;
   }
   return response.status === 204 ? null : response.json();
 }
@@ -117,6 +119,15 @@ function _safeUrl(u) {
     /^\/data\/images\/[a-f0-9]{32}\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(url)
     ? url : "#";
 }
+function _resolveAssetUrl(url) {
+  if (!url || url === "#") return url;
+  const bridge = globalThis.InterviewMobile;
+  if (bridge && typeof bridge.getServerUrl === "function" && typeof bridge.resolveUrl === "function") {
+    const base = bridge.getServerUrl();
+    if (base) return bridge.resolveUrl(url);
+  }
+  return url;
+}
 // 残缺链接：URL 部分为空或缺失（飞书导入时大量 [text]( 被截断），但意图是链接。
 // 两种形态：[text]() / [text]( ) —— 空 URL + 闭合括号
 //          [text]($ / [text](\n —— 没有 URL 也没有闭合括号，到行/字符串末尾
@@ -144,8 +155,8 @@ function renderSafeInline(text, keywords, lineBreaks = false) {
   for (const match of raw.matchAll(pattern)) {
     result += plain(raw.slice(last, match.index));
     if (match[1] !== undefined) result += "<code class='md-code'>" + escapeHtml(match[1]) + "</code>";
-    else if (match[2] !== undefined) result += "<img class='md-img' src='" + escapeHtml(_safeUrl(match[3])) + "' alt='" + escapeHtml(match[2]) + "' loading='lazy'>";
-    else if (match[4] !== undefined) result += "<a class='md-link' href='" + escapeHtml(_safeUrl(match[5])) + "' target='_blank' rel='noopener noreferrer'>" + renderSafeInline(match[4], keywords, lineBreaks) + "</a>";
+    else if (match[2] !== undefined) result += "<img class='md-img' src='" + escapeHtml(_resolveAssetUrl(_safeUrl(match[3]))) + "' alt='" + escapeHtml(match[2]) + "' loading='lazy'>";
+    else if (match[4] !== undefined) result += "<a class='md-link' href='" + escapeHtml(_resolveAssetUrl(_safeUrl(match[5]))) + "' target='_blank' rel='noopener noreferrer'>" + renderSafeInline(match[4], keywords, lineBreaks) + "</a>";
     else if (match[6] !== undefined) result += "<strong>" + renderSafeInline(match[6], keywords, lineBreaks) + "</strong>";
     else {
       const label = escapeHtml(match[7]);
@@ -487,7 +498,7 @@ const TITLES = {
 // ---------------- 视图切换 ----------------
 function switchView(name) {
   detailVersion++;
-  if (name === "admin") { window.location.href = "/admin/"; return; }
+  if (name === "admin") { window.location.href = _resolveAssetUrl("/admin/"); return; }
   const navName = name === "practiceSession" ? "practice" : name;
   document.querySelectorAll("nav button[data-view]").forEach(b => {
     const active = b.dataset.view === navName;
@@ -515,7 +526,10 @@ function switchView(name) {
   }
   else if (name === "quiz") loadQuizCats();
   else if (name === "exp") loadExperiences();
-  else if (name === "settings") loadSettings();
+  else if (name === "settings") {
+    loadSettings();
+    if (typeof refreshSyncSettingsUI === "function") refreshSyncSettingsUI();
+  }
   else if (name === "articles") loadArticles();
   else if (name === "pomodoro") loadPomodoro();
   else if (name === "growth") loadGrowth();
@@ -873,6 +887,131 @@ function setupMemCategoryPicker() {
   });
 }
 
+const memSync = { lastLocalChangeAt: 0, lastRemoteUpdatedAt: "", saveTimer: null, bannerTimer: null };
+
+function showMemSyncBanner(deviceName) {
+  const banner = document.getElementById("memSyncBanner");
+  if (!banner) return;
+  const from = deviceName ? "（来自 " + deviceName + "）" : "";
+  banner.textContent = "☁ 已同步进度" + from;
+  banner.hidden = false;
+  clearTimeout(memSync.bannerTimer);
+  memSync.bannerTimer = setTimeout(() => {
+    banner.hidden = true;
+  }, 4500);
+}
+
+function memScheduleSyncSave() {
+  memSync.lastLocalChangeAt = Date.now();
+  clearTimeout(memSync.saveTimer);
+  memSync.saveTimer = setTimeout(() => {
+    memPushSyncProgress();
+  }, 700);
+}
+
+async function memPushSyncProgress() {
+  const q = mem.items[mem.idx];
+  if (!q) return;
+  const payload = {
+    category: mem.category || "",
+    level: mem.level || 0,
+    qid: q.id,
+    idx: mem.idx,
+    total: mem.total || mem.items.length,
+  };
+  const bridge = globalThis.InterviewMobile;
+  try {
+    let res = null;
+    if (bridge && typeof bridge.saveSyncProgress === "function") {
+      res = await bridge.saveSyncProgress("memorize", payload);
+    } else {
+      res = await requestJson("/api/sync/progress/memorize", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload,
+          device_name: "电脑浏览器",
+          client_updated_at: new Date().toISOString(),
+        }),
+      });
+    }
+    if (res && res.updated_at) memSync.lastRemoteUpdatedAt = res.updated_at;
+    if (typeof setSyncStatusUI === "function") {
+      setSyncStatusUI("synced", "已同步", res && res.updated_at);
+    }
+  } catch (_) {
+    // 静默失败，不中断背题流程
+  }
+}
+
+async function syncPullMemorizeProgress(options = {}) {
+  const { force = false, silent = true, cats = null } = options || {};
+  const bridge = globalThis.InterviewMobile;
+  let data = null;
+  try {
+    if (bridge && typeof bridge.fetchSyncProgress === "function") {
+      data = await bridge.fetchSyncProgress();
+    } else {
+      data = await requestJson("/api/sync/progress");
+    }
+  } catch (e) {
+    if (!silent && typeof setSyncStatusUI === "function") setSyncStatusUI("offline", "离线");
+    return { applied: false, error: e };
+  }
+  if (typeof setSyncStatusUI === "function") {
+    setSyncStatusUI("synced", "已同步", data && data.server_time);
+  }
+  const remote = data && data.scopes && data.scopes.memorize;
+  const payload = remote && remote.payload;
+  if (!payload || typeof payload !== "object") {
+    return { applied: false, data };
+  }
+  const remoteTs = Date.parse(remote.updated_at || "") || 0;
+  const shouldApply =
+    force ||
+    !memSync.lastLocalChangeAt ||
+    (remoteTs > 0 && remoteTs > memSync.lastLocalChangeAt);
+  if (!shouldApply) {
+    return { applied: false, data, reason: "local_newer" };
+  }
+
+  const targetCat = typeof payload.category === "string" ? payload.category : "";
+  const targetLevel = Number.isFinite(Number(payload.level)) ? parseInt(payload.level, 10) || 0 : 0;
+  const targetQid = Number.isInteger(Number(payload.qid)) && Number(payload.qid) > 0 ? parseInt(payload.qid, 10) : null;
+  const targetIdx = Number.isInteger(Number(payload.idx)) && Number(payload.idx) >= 0 ? parseInt(payload.idx, 10) : 0;
+
+  const curQ = mem.items[mem.idx];
+  const alreadyMatches =
+    mem.items.length > 0 &&
+    mem.category === targetCat &&
+    mem.level === targetLevel &&
+    ((targetQid && curQ && curQ.id === targetQid) || (!targetQid && mem.idx === targetIdx));
+  if (alreadyMatches && !force) {
+    memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
+    return { applied: false, data, reason: "already_synced" };
+  }
+
+  const sel = document.getElementById("memCat");
+  const diffEl = document.getElementById("memDiff");
+  const availableCats = Array.isArray(cats)
+    ? cats
+    : memCategoryPicker.items.filter(it => it.value).map(it => ({ name: it.value }));
+  const validCat = !targetCat || availableCats.some(c => c.name === targetCat);
+  if (sel) sel.value = validCat ? targetCat : "";
+  if (diffEl) diffEl.value = String(targetLevel);
+  updateMemCategoryTrigger();
+  renderMemCategoryOptions();
+  memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
+  const deviceLabel = remote.device_name || "其他设备";
+  await memStart({
+    fromSync: true,
+    targetIdx,
+    targetQid,
+    syncDevice: deviceLabel,
+  });
+  return { applied: true, data, deviceName: deviceLabel };
+}
+
 async function loadMemorize() {
   let cats = [];
   try { cats = await requestJson("/api/categories/detail"); } catch (e) { cats = []; }
@@ -890,15 +1029,18 @@ async function loadMemorize() {
   if (cur && cats.some(c => c.name === cur)) sel.value = cur;
   updateMemCategoryTrigger();
   renderMemCategoryOptions();
-  memStart();
+  const syncRes = await syncPullMemorizeProgress({ silent: true, cats });
+  if (!syncRes || !syncRes.applied) {
+    await memStart({ skipSyncSave: true });
+  }
 }
 
 let memRequestId = 0;
-async function memLoadPage(requestId = memRequestId) {
+async function memLoadPage(requestId = memRequestId, pageLimit = mem.limit) {
   const qs = [];
   if (mem.category) qs.push("category=" + encodeURIComponent(mem.category));
   if (mem.level) qs.push("level=" + mem.level);
-  qs.push("limit=" + mem.limit + "&offset=" + mem.offset + "&order=asc");
+  qs.push("limit=" + (pageLimit || mem.limit) + "&offset=" + mem.offset + "&order=asc");
   const data = await requestJson("/api/questions?" + qs.join("&"));
   if (requestId !== memRequestId) return;
   mem.total = data.total || 0;
@@ -911,7 +1053,13 @@ async function memLoadPage(requestId = memRequestId) {
   }
 }
 
-async function memStart() {
+async function memStart(opts) {
+  const syncOpts = opts && typeof opts === "object" && !("target" in opts) ? opts : {};
+  const fromSync = Boolean(syncOpts.fromSync);
+  const skipSyncSave = Boolean(syncOpts.skipSyncSave);
+  const targetIdx = Number.isInteger(syncOpts.targetIdx) && syncOpts.targetIdx >= 0 ? syncOpts.targetIdx : 0;
+  const targetQid = Number.isInteger(syncOpts.targetQid) && syncOpts.targetQid > 0 ? syncOpts.targetQid : null;
+
   const requestId = ++memRequestId;
   mem.category = document.getElementById("memCat").value;
   mem.level = parseInt(document.getElementById("memDiff").value, 10) || 0;
@@ -920,10 +1068,36 @@ async function memStart() {
   document.getElementById("memPrev").disabled = true;
   document.getElementById("memNext").disabled = true;
   try {
-    await memLoadPage(requestId);
+    const firstBatch = targetIdx > 0 ? Math.min(Math.max(targetIdx + 5, mem.limit), 100) : mem.limit;
+    await memLoadPage(requestId, firstBatch);
     if (requestId !== memRequestId) return;
+
+    let batches = 0;
+    while (
+      batches < 20 &&
+      mem.items.length < mem.total &&
+      (mem.items.length <= targetIdx && !(targetQid && mem.items.some(q => q.id === targetQid)))
+    ) {
+      batches++;
+      await memLoadPage(requestId, 100);
+      if (requestId !== memRequestId) return;
+    }
+
+    if (targetQid) {
+      const found = mem.items.findIndex(q => q.id === targetQid);
+      mem.idx = found >= 0 ? found : Math.min(targetIdx, Math.max(0, mem.items.length - 1));
+    } else if (targetIdx > 0) {
+      mem.idx = Math.min(targetIdx, Math.max(0, mem.items.length - 1));
+    }
+
     mem.loading = false;
     await memRender();
+    if (requestId !== memRequestId) return;
+    if (fromSync && syncOpts.syncDevice) {
+      showMemSyncBanner(syncOpts.syncDevice);
+    } else if (!fromSync && !skipSyncSave) {
+      memScheduleSyncSave();
+    }
   } catch (e) {
     if (requestId !== memRequestId) return;
     mem.loading = false;
@@ -1015,16 +1189,26 @@ function memPrev() {
   if (mem.loading) return;
   if (mem.idx > 0) {
     mem.idx -= 1;
-    memRender();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    Promise.resolve(memRender()).then(() => {
+      if (typeof memScheduleSyncSave === "function") memScheduleSyncSave();
+    });
+    try { globalThis.InterviewMobile?.hapticLight?.(); } catch (_) {}
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   }
 }
 function memNext() {
   if (mem.loading) return;
   if (mem.idx + 1 < mem.total) {
     mem.idx += 1;
-    memRender();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    Promise.resolve(memRender()).then(() => {
+      if (typeof memScheduleSyncSave === "function") memScheduleSyncSave();
+    });
+    try { globalThis.InterviewMobile?.hapticLight?.(); } catch (_) {}
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   }
 }
 
@@ -1092,7 +1276,8 @@ async function memNoteSave(qid) {
 }
 async function copyShareLink(el) {
   const qid = el.getAttribute('data-qid');
-  const url = new URL(location.href);
+  const serverBase = globalThis.InterviewMobile?.getServerUrl?.();
+  const url = new URL(serverBase ? serverBase + "/" : location.href);
   url.search = "";
   url.hash = "";
   url.searchParams.set("q", qid);
@@ -1868,7 +2053,7 @@ async function loadWrongBook() {
         "<div class='reason-head'><span>" + escapeHtml(g.reason || "未归类") + "</span><span class='muted'>" + g.items.length + " 题</span></div>" +
         "<div class='reason-body'>" + g.items.map(it =>
           "<div class='reason-item'><div class='rt'>" + escapeHtml(it.question_text) + "</div>" +
-          "<div class='meta'>" + escapeHtml(it.category) + " · 错 " + it.wrong_count + " 次 · " + (zh[it.mastery] || it.mastery) + "</div></div>"
+          "<div class='meta'>" + escapeHtml(it.category || "未分类") + " · 错 " + (it.wrong_count || 1) + " 次 · " + escapeHtml(zh[it.mastery] || it.mastery || "") + "</div></div>"
         ).join("") + "</div>";
       groups.appendChild(wrap);
     });
@@ -1891,8 +2076,8 @@ async function loadWrongBook() {
       "<td>" + escapeHtml(r.error_reason || "—") + "</td>" +
       "<td>" + (r.wrong_count || 1) + "</td>" +
       "<td>" + (r.first_wrong_at || "").slice(0, 10) + "</td>" +
-      "<td><span class='badge " + (badge[r.mastery] || "easy") + "'>" + (zh[r.mastery] || r.mastery) + "</span></td>" +
-      "<td><button class='btn ghost sm' data-id='" + r.question_id + "'" + (mastered ? " disabled" : "") + ">" + (mastered ? "已掌握" : "标记掌握") + "</button></td>";
+      "<td><span class='badge " + (badge[r.mastery] || "easy") + "'>" + escapeHtml(zh[r.mastery] || r.mastery || "") + "</span></td>" +
+      "<td><button class='btn ghost sm' data-id='" + escapeHtml(String(r.question_id)) + "'" + (mastered ? " disabled" : "") + ">" + (mastered ? "已掌握" : "标记掌握") + "</button></td>";
     body.appendChild(tr);
   });
   body.querySelectorAll("button[data-id]").forEach(b => {
@@ -1915,11 +2100,28 @@ async function exportWrongBookPDF() {
   if (cat) qs.push("category=" + encodeURIComponent(cat));
   if (only) qs.push("only_reviewing=true");
   const url = "/api/wrong-book/export-pdf?" + qs.join("&");
+  const bridge = globalThis.InterviewMobile;
+  if (bridge && typeof bridge.isNative === "function" && bridge.isNative() && typeof bridge.exportFile === "function") {
+    try {
+      const out = await bridge.exportFile(url, "wrong_book_export.pdf", "application/pdf");
+      if (out && out.empty) alert("当前筛选条件下暂无错题可导出。");
+    } catch (e) {
+      alert("导出失败：" + (e.message || e));
+    }
+    return;
+  }
   try {
     const res = await fetch(url);
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.detail || ("HTTP " + res.status));
+    }
+    const exportCount = res.headers && typeof res.headers.get === "function"
+      ? res.headers.get("X-Export-Count")
+      : null;
+    if (exportCount === "0") {
+      alert("当前筛选条件下暂无错题可导出。");
+      return;
     }
     const blob = await res.blob();
     const objUrl = URL.createObjectURL(blob);
@@ -1947,6 +2149,15 @@ async function exportWrongBookMD() {
   if (only) qs.push("only_reviewing=true");
   if (group) qs.push("group_by_reason=true");
   const url = "/api/wrong-book/export-md" + (qs.length ? "?" + qs.join("&") : "");
+  const bridge = globalThis.InterviewMobile;
+  if (bridge && typeof bridge.isNative === "function" && bridge.isNative() && typeof bridge.exportFile === "function") {
+    try {
+      await bridge.exportFile(url, "wrong_book_export.md", "text/markdown;charset=utf-8");
+    } catch (e) {
+      alert("导出 Markdown 失败：" + (e.message || e));
+    }
+    return;
+  }
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1988,7 +2199,8 @@ async function loadReview() {
       stage: it.stage,
       review_count: it.review_count,
       status: it.status,
-      version: it.version
+      version: it.version,
+      schedule_mode: it.active_schedule_mode || it.schedule_mode
     };
     el.querySelector("[data-r='1']").onclick = () => review(it.question_id, true, el, expected);
     el.querySelector("[data-r='0']").onclick = () => review(it.question_id, false, el, expected);
@@ -2008,11 +2220,17 @@ async function review(id, remembered, card, expected = {}) {
         expected_stage: expected?.stage,
         expected_review_count: expected?.review_count,
         expected_status: expected?.status,
-        expected_version: expected?.version
+        expected_version: expected?.version,
+        expected_schedule_mode: expected?.schedule_mode
       })
     });
     await loadReview();
-  } catch (e) { alert("复习结果保存失败：" + e.message + "。请重试。"); }
+  } catch (e) {
+    alert("复习结果保存失败：" + e.message + (e?.status === 409 ? "，已自动刷新最新列表。" : "。请重试。"));
+    if (e?.status === 409) {
+      try { await loadReview(); } catch (_) {}
+    }
+  }
   finally {
     reviewPending.delete(id);
     buttons.forEach(button => { button.disabled = false; });
@@ -2032,6 +2250,8 @@ async function loadHeatmap() {
     document.getElementById("hmRangeInfo").textContent = "";
     document.getElementById("heatmapDays").innerHTML = "";
     document.getElementById("heatmapGrid").innerHTML = "";
+    const tip = document.getElementById("tip");
+    if (tip) tip.style.opacity = 0;
     const note = document.getElementById("hmNote");
     note.textContent = "热力图加载失败：" + (e.message || e) + "。 ";
     const retryBtn = document.createElement("button");
@@ -2095,6 +2315,7 @@ async function loadHeatmap() {
   daysEl.innerHTML = "";
   grid.innerHTML = "";
   const tip = document.getElementById("tip");
+  if (tip) tip.style.opacity = 0;
   const lv = ["var(--lv0)", "var(--lv1)", "var(--lv2)", "var(--lv3)", "var(--lv4)"];
   const lvl = n => (n === 0 ? 0 : n <= 2 ? 1 : n <= 5 ? 2 : n <= 9 ? 3 : 4);
 
@@ -2200,9 +2421,9 @@ async function saveSettings() {
     email: document.getElementById("setEmail").value,
     push_time: document.getElementById("setPush").value,
     ebbinghaus_steps: document.getElementById("setSteps").value,
-    app_base_url: document.getElementById("setBase").value,
-    schedule_mode: modeEl ? modeEl.value : "ebbinghaus"
+    app_base_url: document.getElementById("setBase").value
   };
+  if (modeEl) payload.schedule_mode = modeEl.value;
   settingsSaving = true;
   const request = ++settingsRequest;
   setSettingsFormDisabled(true);
@@ -2633,13 +2854,20 @@ document.getElementById("addCancel").onclick = closeAddModal;
 document.getElementById("addMask").onclick = closeAddModal;
 document.getElementById("addSave").onclick = addSave;
 document.addEventListener("keydown", (e) => {
+  const mc = document.getElementById("mobileConnectModal");
   const add = document.getElementById("addModal");
   const drawer = document.getElementById("detailDrawer");
-  const modal = add.style.display === "flex" ? add : drawer.classList.contains("show") ? drawer : null;
+  const modal = (mc && (mc.classList.contains("show") || mc.style.display === "flex"))
+    ? mc
+    : add.style.display === "flex" ? add : drawer.classList.contains("show") ? drawer : null;
   if (!modal) return;
   if (e.key === "Escape") {
     e.preventDefault();
-    modal === add ? closeAddModal() : closeDetail();
+    if (modal === mc) {
+      if (typeof closeMobileConnectModal === "function") closeMobileConnectModal();
+    } else {
+      modal === add ? closeAddModal() : closeDetail();
+    }
   } else if (e.key === "Tab") {
     const controls = [...modal.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]")]
       .filter(el => el.getClientRects().length);
@@ -3062,6 +3290,7 @@ async function pomPhaseDone() {
     pomSetMode("focus", false);
     pomToast("休息结束，继续加油 💪");
   }
+  try { globalThis.InterviewMobile?.notifyPomodoroDone?.(kind, minutes); } catch (_) {}
   // Advance the clock immediately; a slow save must not overwrite a newer user action.
   await pomRecord(kind, minutes, true, todoId);
   await pomLoadStats();
@@ -3270,6 +3499,12 @@ async function loadArticles() {
   const frame = document.querySelector(".art-frame");
   const unavailable = document.getElementById("articlesUnavailable");
   if (!frame || !unavailable) return;
+  const articleUrl = _resolveAssetUrl("/articles/");
+  if (frame.getAttribute("src") !== articleUrl && frame.src !== articleUrl) {
+    frame.src = articleUrl;
+  }
+  const openLink = document.querySelector("#articles .art-open");
+  if (openLink) openLink.setAttribute("href", articleUrl);
   // 新版后端会显式说明文章资源是否已配置；旧版/网络失败时保留原 iframe，保证兼容。
   try {
     const response = await fetch("/api/articles/status");
@@ -3320,3 +3555,568 @@ if (document.readyState === "loading") {
     };
   }
 })();
+
+// ==================== 多端同步、连接管理与移动端手势 ====================
+const syncUiState = {
+  status: "idle",
+  lastSyncAt: "",
+  lastHealth: null,
+  syncing: false,
+};
+
+function formatSyncTime(value) {
+  if (!value) return "尚未同步";
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function setSyncStatusUI(status, customLabel, ts) {
+  syncUiState.status = status || "idle";
+  if (ts) syncUiState.lastSyncAt = ts;
+  const btn = document.getElementById("syncStatusBtn");
+  const txt = document.getElementById("syncStatusText");
+  const badge = document.getElementById("syncCardBadge");
+  const labels = {
+    synced: "已同步",
+    syncing: "同步中…",
+    offline: "离线",
+    auth: "需登录",
+    idle: "同源就绪",
+  };
+  const label = customLabel || labels[syncUiState.status] || "同步";
+  if (btn) {
+    btn.classList.remove("is-synced", "is-syncing", "is-offline", "is-auth");
+    if (syncUiState.status !== "idle") btn.classList.add("is-" + syncUiState.status);
+  }
+  if (txt) txt.textContent = label;
+  if (badge) {
+    badge.className = "sync-badge" + (syncUiState.status !== "idle" ? " is-" + syncUiState.status : "");
+    badge.textContent = label;
+  }
+}
+
+function renderSyncHealthInfo(health, errorMsg) {
+  const box = document.getElementById("syncHealthInfo");
+  if (!box) return;
+  if (errorMsg) {
+    box.innerHTML = "<div class='sync-health-err'>" + escapeHtml(errorMsg) + "</div>";
+    return;
+  }
+  if (!health) {
+    box.innerHTML = "<div class='muted'>尚未获取服务器状态，点击「测试连接并保存」检测连接。</div>";
+    return;
+  }
+  const c = health.counts || {};
+  const bridge = globalThis.InterviewMobile;
+  const serverLabel = (bridge && bridge.getServerUrl()) || "当前同源 (" + window.location.origin + ")";
+  const syncTime = formatSyncTime(syncUiState.lastSyncAt || health.server_time);
+  const items = [
+    ["题库总数", c.questions ?? "—"],
+    ["错题本", c.wrong_book ?? "—"],
+    ["待复习", c.review_due ?? "—"],
+    ["累计作答", c.submissions ?? "—"],
+    ["我的笔记", c.notes ?? "—"],
+    ["待办事项", c.todos_open ?? "—"],
+  ];
+  box.innerHTML =
+    "<div class='sync-health-meta'>" +
+      "<span><strong>服务地址：</strong>" + escapeHtml(serverLabel) + "</span>" +
+      "<span><strong>后端：</strong>" + escapeHtml((health.db_backend || "unknown") + (health.version ? " · v" + health.version : "")) + "</span>" +
+      "<span><strong>文章站：</strong>" + (health.articles_available ? "可用" : "未配置") + "</span>" +
+      "<span><strong>最近同步：</strong>" + escapeHtml(syncTime) + "</span>" +
+    "</div>" +
+    "<div class='sync-health-grid'>" +
+      items.map(([k, v]) =>
+        "<div class='sync-stat'><b>" + escapeHtml(String(v)) + "</b><span>" + escapeHtml(k) + "</span></div>"
+      ).join("") +
+    "</div>";
+}
+
+async function refreshSyncSettingsUI() {
+  const bridge = globalThis.InterviewMobile;
+  if (!bridge) return;
+  const urlIn = document.getElementById("syncServerUrl");
+  const devIn = document.getElementById("syncDeviceName");
+  if (urlIn && document.activeElement !== urlIn) {
+    urlIn.value = bridge.isNative() ? bridge.getServerUrl() : bridge.getStoredServerUrl();
+  }
+  if (devIn && document.activeElement !== devIn) {
+    devIn.value = bridge.getDeviceName();
+  }
+  const notifySec = document.getElementById("mobileNotifySection");
+  if (notifySec) {
+    const showNotify = bridge.isNative();
+    notifySec.hidden = !showNotify;
+    if (showNotify) {
+      const cfg = bridge.getReminderConfig();
+      const toggle = document.getElementById("mobileNotifyToggle");
+      const timeEl = document.getElementById("mobileNotifyTime");
+      if (toggle) toggle.checked = cfg.enabled;
+      if (timeEl) timeEl.value = cfg.time;
+    }
+  }
+  if (syncUiState.lastHealth) {
+    renderSyncHealthInfo(syncUiState.lastHealth);
+  } else {
+    try {
+      const health = await bridge.checkHealth();
+      syncUiState.lastHealth = health;
+      setSyncStatusUI("synced", "已同步", health && health.server_time);
+      renderSyncHealthInfo(health);
+    } catch (e) {
+      if (e && e.status === 401) {
+        setSyncStatusUI("auth", "需登录");
+        renderSyncHealthInfo(null, "当前服务需要登录鉴权，请输入账号密码后点击「测试连接并保存」。");
+      } else if (e && e.status === 404) {
+        renderSyncHealthInfo(null, "当前后端尚未开启移动端同步健康接口，基础题库功能仍可正常使用。");
+      }
+    }
+  }
+}
+
+async function performServerConnectAndSave({ url, deviceName, username, password, msgEl, errEl, btnEl }) {
+  const bridge = globalThis.InterviewMobile;
+  if (!bridge) return { ok: false };
+  const rawUrl = String(url || "").trim();
+  const normalized = rawUrl ? bridge.normalizeServerUrl(rawUrl) : "";
+  if (rawUrl && !normalized) {
+    const msg = "服务地址格式不正确，请输入 http:// 或 https:// 开头的地址";
+    if (errEl) errEl.textContent = msg;
+    if (msgEl) msgEl.textContent = msg;
+    return { ok: false };
+  }
+  if (bridge.isNative() && !normalized) {
+    const msg = "手机 App 必须填写后端服务地址，例如 http://127.0.0.1:8000";
+    if (errEl) errEl.textContent = msg;
+    if (msgEl) msgEl.textContent = msg;
+    return { ok: false };
+  }
+
+  const prevUrl = bridge.getServerUrl();
+  if (deviceName) bridge.setDeviceName(deviceName);
+  if (errEl) errEl.textContent = "";
+  if (msgEl) msgEl.textContent = "正在测试连接…";
+  if (btnEl) btnEl.disabled = true;
+  setSyncStatusUI("syncing", "连接中…");
+
+  try {
+    const ping = await bridge.pingServer(normalized);
+    if (username || password) {
+      await bridge.login(normalized, username, password);
+    } else if (ping && ping.auth_required) {
+      const switchingServer = prevUrl && normalized !== prevUrl;
+      if (switchingServer || !bridge.getAuthToken()) {
+        throw new Error("该后端开启了鉴权，请填写账号和密码后重试");
+      }
+    } else if (prevUrl && normalized !== prevUrl) {
+      bridge.clearAuthToken();
+    }
+
+    bridge.setServerUrl(normalized);
+    const health = await bridge.checkHealth(normalized);
+    bridge._connected = true;
+    syncUiState.lastHealth = health;
+    syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
+    setSyncStatusUI("synced", "已同步", syncUiState.lastSyncAt);
+    renderSyncHealthInfo(health);
+    if (msgEl) msgEl.textContent = "连接成功，配置已保存";
+    bridge.showToast("已连接服务器并保存配置");
+    return { ok: true, ping, health };
+  } catch (e) {
+    const detail = (e && e.message) || "无法连接到后端服务";
+    if (e && e.status === 401) {
+      setSyncStatusUI("auth", "需登录");
+    } else {
+      setSyncStatusUI("offline", "离线");
+    }
+    const hint = detail.includes("Failed to fetch") || detail.includes("NetworkError")
+      ? "无法连接服务器，请检查后端是否已启动、地址/端口是否正确或 USB 端口转发是否生效"
+      : detail;
+    if (errEl) errEl.textContent = hint;
+    if (msgEl) msgEl.textContent = "连接失败：" + hint;
+    renderSyncHealthInfo(null, "连接失败：" + hint);
+    return { ok: false, error: e };
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function openMobileConnectModal(options = {}) {
+  const modal = document.getElementById("mobileConnectModal");
+  const mask = document.getElementById("mcMask");
+  if (!modal || !mask) return;
+  const bridge = globalThis.InterviewMobile;
+  const { reason = "", dismissible = true } = options;
+  modal.dataset.dismissible = dismissible ? "true" : "false";
+
+  const intro = document.getElementById("mcIntro");
+  if (intro) {
+    if (reason === "auth") {
+      intro.textContent = "当前后端服务需要登录鉴权（401），请输入账号和密码完成认证。";
+    } else if (reason === "offline") {
+      intro.textContent = "暂未连接到后端服务，请确认电脑端或云端服务已启动，并核对下方连接地址。";
+    } else {
+      intro.textContent = "连接到你的面试八股文后端服务，手机与电脑将实时共享题库、背题进度、错题与复习记录。";
+    }
+  }
+  const urlIn = document.getElementById("mcServerUrl");
+  const devIn = document.getElementById("mcDeviceName");
+  const errEl = document.getElementById("mcErr");
+  if (urlIn && bridge) urlIn.value = bridge.getServerUrl() || bridge.DEFAULT_NATIVE_SERVER_URL;
+  if (devIn && bridge) devIn.value = bridge.getDeviceName();
+  if (errEl) errEl.textContent = "";
+
+  mask.classList.add("show");
+  modal.classList.add("show");
+  modal.style.display = "flex";
+  if (typeof focusOverlay === "function") {
+    focusOverlay(reason === "auth" ? (document.getElementById("mcUser") || urlIn || modal) : (urlIn || modal));
+  }
+}
+
+function closeMobileConnectModal() {
+  const modal = document.getElementById("mobileConnectModal");
+  const mask = document.getElementById("mcMask");
+  if (!modal || !mask) return;
+  mask.classList.remove("show");
+  modal.classList.remove("show");
+  modal.style.display = "none";
+  if (typeof releaseOverlay === "function") releaseOverlay();
+}
+
+async function refreshActiveViewData(options = {}) {
+  const active = document.querySelector(".view.active");
+  const id = active ? active.id : "bank";
+  if (id === "bank") {
+    loadCategoryGrid();
+    if (bank.inList) loadBank();
+  } else if (id === "memorize") {
+    await syncPullMemorizeProgress({ force: Boolean(options.forceMemorize), silent: true });
+  } else if (id === "wrong") {
+    loadWrongBook();
+  } else if (id === "review") {
+    loadReview();
+  } else if (id === "heatmap") {
+    loadHeatmap();
+  } else if (id === "pomodoro") {
+    pomLoadCats();
+    pomLoadTodos();
+    pomLoadStats();
+  } else if (id === "growth") {
+    loadGrowth();
+  } else if (id === "settings") {
+    refreshSyncSettingsUI();
+  }
+}
+
+async function syncNow(options = {}) {
+  const bridge = globalThis.InterviewMobile;
+  if (!bridge || syncUiState.syncing) return;
+  const { notify = false, forceMemorize = false } = options;
+  syncUiState.syncing = true;
+  setSyncStatusUI("syncing", "同步中…");
+  try {
+    let health = null;
+    try {
+      health = await bridge.checkHealth();
+      syncUiState.lastHealth = health;
+      bridge._connected = true;
+    } catch (he) {
+      if (he && he.status === 401) throw he;
+      if (!he || he.status !== 404) throw he;
+    }
+    const progress = await bridge.fetchSyncProgress().catch((pe) => {
+      if (pe && pe.status === 401) throw pe;
+      return null;
+    });
+    const ts = (progress && progress.server_time) || (health && health.server_time) || new Date().toISOString();
+    syncUiState.lastSyncAt = ts;
+    setSyncStatusUI("synced", "已同步", ts);
+    if (health) renderSyncHealthInfo(health);
+    await refreshActiveViewData({ forceMemorize });
+    if (notify) bridge.showToast("已完成多端进度同步");
+  } catch (e) {
+    if (e && e.status === 401) {
+      setSyncStatusUI("auth", "需登录");
+      if (bridge.isNative()) {
+        openMobileConnectModal({ reason: "auth", dismissible: false });
+      } else if (notify) {
+        bridge.showToast("服务需要登录，请在「设置」中输入账号密码");
+      }
+    } else {
+      setSyncStatusUI("offline", "离线");
+      if (notify) bridge.showToast("同步失败，请检查网络连接");
+    }
+  } finally {
+    syncUiState.syncing = false;
+  }
+}
+
+function setupMemSwipeGesture() {
+  const card = document.getElementById("memCard");
+  if (!card || card.__imSwipeBound) return;
+  card.__imSwipeBound = true;
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let tracking = false;
+  let cancelled = false;
+
+  card.addEventListener(
+    "touchstart",
+    (e) => {
+      if (!e.touches || e.touches.length !== 1) {
+        tracking = false;
+        return;
+      }
+      const target = e.target;
+      if (target && typeof target.closest === "function") {
+        if (target.closest("pre, code, table, textarea, input, select, button, a")) {
+          tracking = false;
+          return;
+        }
+      }
+      const sel = window.getSelection && window.getSelection();
+      if (sel && sel.toString()) {
+        tracking = false;
+        return;
+      }
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startTime = Date.now();
+      tracking = true;
+      cancelled = false;
+    },
+    { passive: true }
+  );
+
+  card.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!tracking || cancelled) return;
+      if (!e.touches || e.touches.length !== 1) {
+        cancelled = true;
+        return;
+      }
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 12) {
+        cancelled = true;
+      }
+    },
+    { passive: true }
+  );
+
+  card.addEventListener(
+    "touchend",
+    (e) => {
+      if (!tracking || cancelled) return;
+      tracking = false;
+      const touch = e.changedTouches && e.changedTouches[0];
+      if (!touch) return;
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+      const dt = Date.now() - startTime;
+      if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.4 || dt > 700) return;
+
+      const bridge = globalThis.InterviewMobile;
+      if (dx < 0) {
+        if (mem.idx + 1 < mem.total) memNext();
+        else if (bridge) bridge.showToast("已经是最后一题了", 1500);
+      } else {
+        if (mem.idx > 0) memPrev();
+        else if (bridge) bridge.showToast("已经是第一题了", 1500);
+      }
+    },
+    { passive: true }
+  );
+
+  card.addEventListener(
+    "touchcancel",
+    () => {
+      tracking = false;
+      cancelled = true;
+    },
+    { passive: true }
+  );
+}
+
+async function initMobileSyncBridge() {
+  const bridge = globalThis.InterviewMobile;
+  if (!bridge) return;
+
+  setupMemSwipeGesture();
+
+  const statusBtn = document.getElementById("syncStatusBtn");
+  if (statusBtn) {
+    statusBtn.onclick = () => {
+      if (syncUiState.status === "offline" || syncUiState.status === "auth") {
+        if (bridge.isNative()) {
+          openMobileConnectModal({ reason: syncUiState.status, dismissible: true });
+        } else {
+          switchView("settings");
+          const card = document.getElementById("syncSettingsCard");
+          if (card && typeof card.scrollIntoView === "function") {
+            setTimeout(() => card.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+          }
+        }
+      } else {
+        syncNow({ notify: true, forceMemorize: true });
+      }
+    };
+  }
+
+  document.querySelectorAll("#syncPresetChips [data-preset]").forEach((chip) => {
+    chip.onclick = () => {
+      const input = document.getElementById("syncServerUrl");
+      if (input) input.value = chip.dataset.preset || "";
+    };
+  });
+
+  document.querySelectorAll("#mcPresetChips [data-mc-preset]").forEach((chip) => {
+    chip.onclick = () => {
+      const input = document.getElementById("mcServerUrl");
+      if (input) input.value = chip.dataset.mcPreset || "";
+    };
+  });
+
+  const testSaveBtn = document.getElementById("syncTestSaveBtn");
+  if (testSaveBtn) {
+    testSaveBtn.onclick = async () => {
+      const res = await performServerConnectAndSave({
+        url: document.getElementById("syncServerUrl")?.value,
+        deviceName: document.getElementById("syncDeviceName")?.value,
+        username: document.getElementById("syncAuthUser")?.value,
+        password: document.getElementById("syncAuthPass")?.value,
+        msgEl: document.getElementById("syncActionMsg"),
+        btnEl: testSaveBtn,
+      });
+      if (res.ok) {
+        const passEl = document.getElementById("syncAuthPass");
+        if (passEl) passEl.value = "";
+        await refreshActiveViewData();
+      }
+    };
+  }
+
+  const syncNowBtn = document.getElementById("syncNowBtn");
+  if (syncNowBtn) {
+    syncNowBtn.onclick = () => syncNow({ notify: true, forceMemorize: true });
+  }
+
+  const notifyToggle = document.getElementById("mobileNotifyToggle");
+  const notifyTime = document.getElementById("mobileNotifyTime");
+  const onNotifyChange = async () => {
+    if (!notifyToggle || !notifyTime) return;
+    const msgEl = document.getElementById("mobileNotifyMsg");
+    const due = syncUiState.lastHealth?.counts?.review_due || 0;
+    const out = await bridge.scheduleDailyReminder(notifyToggle.checked, notifyTime.value || "20:00", due);
+    if (out.denied) {
+      notifyToggle.checked = false;
+      if (msgEl) msgEl.textContent = "未授予通知权限";
+    } else if (out.enabled) {
+      if (msgEl) msgEl.textContent = "已开启每日 " + out.time + " 提醒";
+    } else {
+      if (msgEl) msgEl.textContent = "已关闭每日提醒";
+    }
+  };
+  if (notifyToggle) notifyToggle.onchange = onNotifyChange;
+  if (notifyTime) notifyTime.onchange = () => {
+    if (notifyToggle && notifyToggle.checked) onNotifyChange();
+    else bridge.setReminderConfig(false, notifyTime.value || "20:00");
+  };
+
+  const mcClose = document.getElementById("mcClose");
+  const mcLater = document.getElementById("mcLater");
+  const mcMask = document.getElementById("mcMask");
+  const mcConnectBtn = document.getElementById("mcConnectBtn");
+  if (mcClose) mcClose.onclick = closeMobileConnectModal;
+  if (mcLater) mcLater.onclick = closeMobileConnectModal;
+  if (mcMask) mcMask.onclick = () => {
+    const modal = document.getElementById("mobileConnectModal");
+    if (!modal || modal.dataset.dismissible !== "false") closeMobileConnectModal();
+  };
+  if (mcConnectBtn) {
+    mcConnectBtn.onclick = async () => {
+      const res = await performServerConnectAndSave({
+        url: document.getElementById("mcServerUrl")?.value,
+        deviceName: document.getElementById("mcDeviceName")?.value,
+        username: document.getElementById("mcUser")?.value,
+        password: document.getElementById("mcPass")?.value,
+        errEl: document.getElementById("mcErr"),
+        btnEl: mcConnectBtn,
+      });
+      if (res.ok) {
+        const passEl = document.getElementById("mcPass");
+        if (passEl) passEl.value = "";
+        closeMobileConnectModal();
+        await syncNow({ notify: false, forceMemorize: false });
+      }
+    };
+  }
+
+  window.addEventListener("im:sync-refresh", () => {
+    syncNow({ notify: false, forceMemorize: false });
+  });
+
+  window.addEventListener("im:auth-required", () => {
+    setSyncStatusUI("auth", "需登录");
+    if (bridge.isNative()) {
+      openMobileConnectModal({ reason: "auth", dismissible: false });
+    }
+  });
+
+  if (bridge.isNative()) {
+    await bridge.ready;
+    setSyncStatusUI("syncing", "连接中…");
+    try {
+      const ping = await bridge.pingServer();
+      if (ping && ping.auth_required && !bridge.getAuthToken()) {
+        setSyncStatusUI("auth", "需登录");
+        openMobileConnectModal({ reason: "auth", dismissible: false });
+        return;
+      }
+      const health = await bridge.checkHealth();
+      bridge._connected = true;
+      syncUiState.lastHealth = health;
+      syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
+      setSyncStatusUI("synced", "已同步", syncUiState.lastSyncAt);
+      await refreshActiveViewData();
+      const rem = bridge.getReminderConfig();
+      if (rem.enabled) {
+        bridge.scheduleDailyReminder(true, rem.time, health?.counts?.review_due || 0).catch(() => {});
+      }
+    } catch (e) {
+      bridge._connected = false;
+      if (e && e.status === 401) {
+        setSyncStatusUI("auth", "需登录");
+        openMobileConnectModal({ reason: "auth", dismissible: false });
+      } else {
+        setSyncStatusUI("offline", "离线");
+        openMobileConnectModal({ reason: "offline", dismissible: false });
+      }
+    }
+  } else {
+    // 桌面浏览器静默探测，若新版后端支持同步接口则更新顶部状态胶囊
+    try {
+      const health = await bridge.checkHealth();
+      if (health && health.ok) {
+        bridge._connected = true;
+        syncUiState.lastHealth = health;
+        syncUiState.lastSyncAt = health.server_time || new Date().toISOString();
+        setSyncStatusUI("synced", "已同步", syncUiState.lastSyncAt);
+      }
+    } catch (e) {
+      if (e && e.status === 401) {
+        setSyncStatusUI("auth", "需登录");
+      }
+    }
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initMobileSyncBridge);
+} else {
+  initMobileSyncBridge();
+}

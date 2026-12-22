@@ -2,10 +2,10 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>面试八股文 · 长期记忆训练</title>
   <meta name="theme-color" content="#17695f">
-  <link rel="stylesheet" href="styles.css?v=20261118">
+  <link rel="stylesheet" href="styles.css?v=20261222">
   <link rel="stylesheet" href="/vendor/highlight-11.9.0/atom-one-dark.min.css">
 </head>
 <body>
@@ -47,19 +47,25 @@
   <main class="main" id="mainContent" tabindex="-1">
     <header class="topbar">
       <div><span id="viewTitle">题库</span><span class="sub" id="viewSub"></span></div>
-      <span class="workspace-label">我的学习空间</span>
-      <details class="mobile-menu" id="mobileMenu">
-        <summary>全部功能</summary>
-        <nav aria-label="全部功能">
-          <button data-view="bank">题库</button><button data-view="practice">练习</button>
-          <button data-view="memorize">背题</button><button data-view="wrong">错题本</button>
-          <button data-view="review">复习</button><button data-view="quiz">智能组卷</button>
-          <button data-view="exp">面经</button><button data-view="heatmap">热力图</button>
-          <button data-view="pomodoro">番茄待办</button><button data-view="growth">成长中心</button>
-          <button data-view="articles">技术文章摘抄</button><button data-view="settings">设置</button>
-          <button data-view="admin">题库管理</button>
-        </nav>
-      </details>
+      <div class="topbar-right">
+        <button type="button" class="sync-pill" id="syncStatusBtn" title="点击立即同步多端进度，离线时打开连接设置">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span class="sync-text" id="syncStatusText">同源就绪</span>
+        </button>
+        <span class="workspace-label">我的学习空间</span>
+        <details class="mobile-menu" id="mobileMenu">
+          <summary>全部功能</summary>
+          <nav aria-label="全部功能">
+            <button data-view="bank">题库</button><button data-view="practice">练习</button>
+            <button data-view="memorize">背题</button><button data-view="wrong">错题本</button>
+            <button data-view="review">复习</button><button data-view="quiz">智能组卷</button>
+            <button data-view="exp">面经</button><button data-view="heatmap">热力图</button>
+            <button data-view="pomodoro">番茄待办</button><button data-view="growth">成长中心</button>
+            <button data-view="articles">技术文章摘抄</button><button data-view="settings">设置</button>
+            <button data-view="admin">题库管理</button>
+          </nav>
+        </details>
+      </div>
     </header>
     <div class="content">
 
@@ -139,8 +145,10 @@
             <option value="2">中等</option>
             <option value="3">困难</option>
           </select>
-          <span class="muted">选中后自动加载，← / → 或按钮逐题翻阅</span>
+          <span class="muted mem-key-hint">选中后自动加载，← / → 或按钮逐题翻阅</span>
+          <span class="muted mem-swipe-hint">左右滑动或点击下方按钮翻题</span>
         </div>
+        <div class="mem-sync-banner" id="memSyncBanner" role="status" aria-live="polite" hidden></div>
         <div class="mem-card" id="memCard">
           <div class="empty">请选择左侧分类开始背题</div>
         </div>
@@ -332,6 +340,71 @@
             <span id="setMsg" class="muted" role="status" style="margin-left:10px"></span>
           </div>
           <p class="muted" style="margin-top:10px">推送时间以服务所在时区为准。邮箱服务配置完成后，将按此时间发送到期复习提醒。</p>
+        </div>
+
+        <div class="card sync-card" id="syncSettingsCard">
+          <div class="sync-card-head">
+            <div>
+              <h2>📱 多端同步与服务器连接</h2>
+              <p class="muted" style="margin:0">手机 App 与电脑浏览器连接同一后端，题库、背题进度、错题本、复习计划与成长数据自动互通。</p>
+            </div>
+            <span class="sync-badge" id="syncCardBadge">未检测</span>
+          </div>
+
+          <div class="preset-chips" id="syncPresetChips" aria-label="常用地址预设">
+            <button type="button" class="chip" data-preset="http://127.0.0.1:8000">本机 / USB调试 http://127.0.0.1:8000</button>
+            <button type="button" class="chip web-only-chip" data-preset="">当前同源</button>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="syncServerUrl">后端服务地址</label>
+              <input id="syncServerUrl" type="url" placeholder="留空表示当前同源，如 http://127.0.0.1:8000 或 https://...">
+            </div>
+            <div>
+              <label for="syncDeviceName">本机设备名称</label>
+              <input id="syncDeviceName" type="text" maxlength="40" placeholder="如 电脑浏览器 / 我的安卓手机">
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="syncAuthUser">登录账号（云端鉴权时可选）</label>
+              <input id="syncAuthUser" type="text" autocomplete="username" placeholder="留空表示免密服务">
+            </div>
+            <div>
+              <label for="syncAuthPass">登录密码（云端鉴权时可选）</label>
+              <input id="syncAuthPass" type="password" autocomplete="current-password" placeholder="服务开启认证时填写">
+            </div>
+          </div>
+
+          <div class="sync-actions">
+            <button type="button" class="btn" id="syncTestSaveBtn">测试连接并保存</button>
+            <button type="button" class="btn ghost" id="syncNowBtn">立即同步进度</button>
+            <span id="syncActionMsg" class="muted" role="status"></span>
+          </div>
+
+          <div class="sync-health-box" id="syncHealthInfo">
+            <div class="muted">点击「测试连接并保存」查看服务器后端、题库总量、待复习数与错题概览。</div>
+          </div>
+
+          <div class="mobile-notify-box" id="mobileNotifySection" hidden>
+            <div class="mobile-notify-head">
+              <div>
+                <strong>🔔 每日复习本地提醒</strong>
+                <div class="muted">通过 Android 本地通知定时提醒复习，不依赖邮件服务器。</div>
+              </div>
+              <label class="switch-inline" for="mobileNotifyToggle">
+                <input type="checkbox" id="mobileNotifyToggle" style="width:auto">
+                <span>开启提醒</span>
+              </label>
+            </div>
+            <div class="mobile-notify-row">
+              <label for="mobileNotifyTime" style="margin:0">提醒时间</label>
+              <input type="time" id="mobileNotifyTime" value="20:00">
+              <span id="mobileNotifyMsg" class="muted" role="status"></span>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -656,8 +729,52 @@
   </div>
 </div>
 
+<!-- 移动端服务器连接 / 登录弹窗 -->
+<div class="drawer-mask" id="mcMask"></div>
+<div class="modal mobile-connect-modal" id="mobileConnectModal" role="dialog" aria-modal="true" aria-labelledby="mcTitle">
+  <div class="modal-head">
+    <h3 id="mcTitle">连接后端服务</h3>
+    <button type="button" class="close" id="mcClose" aria-label="关闭连接弹窗">×</button>
+  </div>
+  <div class="modal-body">
+    <p class="muted mc-intro" id="mcIntro">连接到你的面试八股文后端服务，手机与电脑将实时共享题库、背题进度、错题与复习记录。</p>
+    <div class="mc-guide">
+      <div><strong>USB 调试：</strong>电脑运行 <code>adb reverse tcp:8000 tcp:8000</code> 后使用 <code>http://127.0.0.1:8000</code></div>
+      <div><strong>局域网 / Tailscale：</strong>填写电脑或内网穿透 IP，例如 <code>http://192.168.1.100:8000</code></div>
+      <div><strong>云端 HTTPS：</strong>填写公网域名，并在下方输入账号密码完成登录</div>
+    </div>
+    <div class="preset-chips" id="mcPresetChips">
+      <button type="button" class="chip" data-mc-preset="http://127.0.0.1:8000">USB / 本机 http://127.0.0.1:8000</button>
+    </div>
+    <div class="form-row">
+      <label for="mcServerUrl">后端服务地址 <span class="req">*</span></label>
+      <input id="mcServerUrl" type="url" placeholder="http://127.0.0.1:8000">
+    </div>
+    <div class="form-row">
+      <label for="mcDeviceName">本机设备名称</label>
+      <input id="mcDeviceName" type="text" maxlength="40" placeholder="Android 手机">
+    </div>
+    <div class="form-row two">
+      <div>
+        <label for="mcUser">账号（开启鉴权时填写）</label>
+        <input id="mcUser" type="text" autocomplete="username" placeholder="可选">
+      </div>
+      <div>
+        <label for="mcPass">密码（开启鉴权时填写）</label>
+        <input id="mcPass" type="password" autocomplete="current-password" placeholder="可选">
+      </div>
+    </div>
+    <div class="modal-err" id="mcErr" role="alert"></div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="btn ghost" id="mcLater">稍后再说</button>
+    <button type="button" class="btn" id="mcConnectBtn">测试连接并保存</button>
+  </div>
+</div>
+
 <div class="tooltip" id="tip"></div>
 <script src="/vendor/highlight-11.9.0/highlight.min.js"></script>
-<script src="app.js?v=20261118"></script>
+<script src="mobile-bridge.js?v=20261222"></script>
+<script src="app.js?v=20261222"></script>
 </body>
 </html>

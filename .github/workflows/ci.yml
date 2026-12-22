@@ -100,4 +100,4 @@ jobs:
           print('PostgreSQL dialect and idempotent init_db() verified.')"
 
       - name: Run pytest suite (PostgreSQL)
-        run: python -m pytest tests/test_api.py tests/test_scheduler.py tests/test_ops_jobs.py tests/test_web_boundary.py tests/test_postgres_compat.py -q
+        run: python -m pytest tests/test_api.py tests/test_scheduler.py tests/test_ops_jobs.py tests/test_web_boundary.py tests/test_ebbinghaus_sm2.py tests/test_correctness_regressions.py tests/test_heatmap_wrongbook.py tests/test_retry.py tests/test_postgres_compat.py tests/test_mobile_sync.py -q

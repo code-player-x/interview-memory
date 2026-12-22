@@ -1,0 +1,27 @@
+{
+  "name": "interview-memory-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capacitor 7 Android wrapper for 面试八股文 (Interview Memory)",
+  "scripts": {
+    "sync:web": "node scripts/sync-web.mjs",
+    "sync": "npm run sync:web && npx cap sync android",
+    "build:debug": "npm run sync && node scripts/build-apk.mjs debug",
+    "build:release": "npm run sync && node scripts/build-apk.mjs release"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/app": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor/haptics": "^7.0.0",
+    "@capacitor/keyboard": "^7.0.0",
+    "@capacitor/local-notifications": "^7.0.0",
+    "@capacitor/preferences": "^7.0.0",
+    "@capacitor/share": "^7.0.0",
+    "@capacitor/status-bar": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

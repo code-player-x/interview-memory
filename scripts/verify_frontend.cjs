@@ -9,13 +9,13 @@ const elements = new Map();
 function element() {
   const classes = new Set();
   return {
-    innerHTML: '', textContent: '', value: '', disabled: false, style: {},
+    innerHTML: '', textContent: '', value: '', disabled: false, style: {}, dataset: {},
     classList: {
       add: name => classes.add(name), remove: name => classes.delete(name),
       toggle(name, forced = !classes.has(name)) { if (forced) classes.add(name); else classes.delete(name); },
       contains: name => classes.has(name),
     },
-    querySelectorAll: () => [], appendChild() {}, setAttribute() {}, focus() {},
+    querySelectorAll: () => [], appendChild() {}, append() {}, setAttribute() {}, focus() {},
     click() {}, remove() {},
     addEventListener(type, callback) { this["on" + type] = callback; },
   };
@@ -407,6 +407,7 @@ async function check() {
   hmGrid.innerHTML = '<div class="week">stale</div>';
 
   hmNoteChildren.length = 0;
+  sandbox.document.getElementById('tip').style.opacity = 1;
   sandbox.fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'activity unavailable' }) });
   await run('loadHeatmap()');
   assert.equal(sandbox.document.getElementById('hmTotal').textContent, '—');
@@ -415,6 +416,7 @@ async function check() {
   assert.equal(sandbox.document.getElementById('hmRangeInfo').textContent, '');
   assert.equal(sandbox.document.getElementById('heatmapDays').innerHTML, '');
   assert.equal(sandbox.document.getElementById('heatmapGrid').innerHTML, '');
+  assert.equal(sandbox.document.getElementById('tip').style.opacity, 0, 'heatmap failure must hide stale tooltip');
   assert.match(hmNote.textContent, /热力图加载失败/);
   assert.equal(hmNoteChildren.length, 1, 'heatmap error state should render a retry button');
   assert.equal(typeof hmNoteChildren[0].onclick, 'function');
@@ -425,7 +427,7 @@ async function check() {
   assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1);
   assert.doesNotMatch(hmNote.textContent, /热力图加载失败/);
 
-  // 2) Out-of-order: slow request A fails after fast request B succeeds -> B's data stays intact
+  // 2) Out-of-order: slow request A fails or succeeds after fast request B -> B's data stays intact
   const hmPending = [];
   sandbox.fetch = () => new Promise(resolve => hmPending.push(resolve));
   const slowHmA = run('loadHeatmap()');
@@ -439,6 +441,16 @@ async function check() {
   assert.equal(sandbox.document.getElementById('hmTotal').textContent, 5, 'stale heatmap error must not overwrite newer data');
   assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1);
   assert.doesNotMatch(hmNote.textContent, /热力图加载失败/);
+
+  hmPending.length = 0;
+  const slowSuccessA = run('loadHeatmap()');
+  const fastSuccessB = run('loadHeatmap()');
+  hmPending[1](response([{ day: yDay, answered: 7, correct: 7, wrong: 0 }]));
+  await fastSuccessB;
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 7);
+  hmPending[0](response([{ day: yDay, answered: 1, correct: 0, wrong: 1 }]));
+  await slowSuccessA;
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 7, 'late older heatmap success must not overwrite newer stats');
 
   // Settings: duplicate submit guard & read/save concurrency
   const settingsCalls = [];
@@ -550,19 +562,432 @@ async function check() {
   await run('exportWrongBookPDF()');
   assert.match(alerts.at(-1), /未找到可用的中文字体/);
 
+  // P2-08: Empty filtered PDF export notifies user clearly and does not trigger a download.
+  let emptyDownloadClicked = false;
+  sandbox.document.body.appendChild = node => {
+    node.click = () => { emptyDownloadClicked = true; };
+  };
+  sandbox.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: name => name.toLowerCase() === 'x-export-count' ? '0' : null },
+    blob: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+  });
+  await run('exportWrongBookPDF()');
+  assert.equal(emptyDownloadClicked, false, 'empty PDF export must not trigger download');
+  assert.match(alerts.at(-1), /暂无错题可导出/);
+  sandbox.document.body.appendChild = origBodyAppend;
+
+  // P3-01: Old cached HTML without #setScheduleMode must omit schedule_mode so SM-2 is preserved.
+  const origGetById = sandbox.document.getElementById;
+  const legacySettingsBodies = [];
+  sandbox.document.getElementById = id => (id === 'setScheduleMode' ? null : origGetById(id));
+  sandbox.fetch = async (url, opts) => {
+    if (url === '/api/settings' && opts?.method === 'POST') {
+      legacySettingsBodies.push(JSON.parse(opts.body));
+      return response({ status: 'updated' });
+    }
+    return response({ email: 'keep@example.com', push_time: '09:00', ebbinghaus_steps: '1,2,4', app_base_url: '', schedule_mode: 'sm2' });
+  };
+  try {
+    await run('saveSettings()');
+  } finally {
+    sandbox.document.getElementById = origGetById;
+  }
+  assert.equal(legacySettingsBodies.length, 1);
+  assert.equal('schedule_mode' in legacySettingsBodies[0], false, 'missing #setScheduleMode control must omit schedule_mode');
+
+  // P1-04: Review feedback sends expected_schedule_mode and auto-reloads list on 409 conflict.
+  const reviewFetchLog = [];
+  sandbox.fetch = async (url, opts) => {
+    reviewFetchLog.push({ url, opts });
+    if (url === '/api/review/42') {
+      return { ok: false, status: 409, json: async () => ({ detail: '复习记录或调度策略已更新，请刷新后重试' }) };
+    }
+    if (url === '/api/review/due') {
+      return response([]);
+    }
+    return response({});
+  };
+  await run('review(42, true, null, { stage: 8, review_count: 7, status: "pending", version: 7, schedule_mode: "sm2" })');
+  assert.equal(reviewFetchLog[0].url, '/api/review/42');
+  const reviewBody = JSON.parse(reviewFetchLog[0].opts.body);
+  assert.equal(reviewBody.expected_schedule_mode, 'sm2');
+  assert.equal(reviewBody.expected_version, 7);
+  assert.equal(reviewFetchLog[1]?.url, '/api/review/due', '409 conflict must trigger loadReview() reload');
+  assert.match(alerts.at(-1), /已自动刷新/);
+
   const wbBody = sandbox.document.getElementById('wbBody');
   wbBody.parentElement = { style: {} };
   const appendedRows = [];
   wbBody.appendChild = node => appendedRows.push(node);
+  const wbGroups = sandbox.document.getElementById('wbGroups');
+  const appendedGroups = [];
+  wbGroups.appendChild = node => appendedGroups.push(node);
   sandbox.document.getElementById('wbCategory').value = '';
   sandbox.document.getElementById('wbOnlyReviewing').checked = false;
   sandbox.document.getElementById('wbGroupReason').checked = false;
-  sandbox.fetch = async () => response([{ question_id: 1, question_text: 'Q', category: 'Redis', error_reason: '错因', wrong_count: 2, first_wrong_at: '2026-01-01', mastery: 'reviewing', last_user_answer: 'A' }]);
+  sandbox.fetch = async () => response([
+    { question_id: 1, question_text: 'Q', category: 'Redis', error_reason: '错因', wrong_count: 2, first_wrong_at: '2026-01-01', mastery: 'reviewing', last_user_answer: 'A' },
+    { question_id: "2' onclick='alert(1)", question_text: 'Legacy', category: '', error_reason: '', wrong_count: null, first_wrong_at: '2026-01-02', mastery: '<img src=x onerror=alert(1)>', last_user_answer: '' },
+  ]);
   await run('loadWrongBook()');
-  assert.equal(appendedRows.length, 1);
+  assert.equal(appendedRows.length, 2);
   assert.doesNotMatch(appendedRows[0].innerHTML, /class='badge badge /);
   assert.match(appendedRows[0].innerHTML, /class='badge hard'/);
+  assert.match(appendedRows[1].innerHTML, /<td>1<\/td>/, 'flat wrong-book must normalize legacy null wrong_count to 1');
+  assert.doesNotMatch(appendedRows[1].innerHTML, /<td>null<\/td>/);
+  assert.match(appendedRows[1].innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/, 'flat wrong-book must escape untrusted mastery');
+  assert.doesNotMatch(appendedRows[1].innerHTML, /<img/);
+  assert.match(appendedRows[1].innerHTML, /data-id='2&#39; onclick=&#39;alert\(1\)'/, 'flat wrong-book must escape data-id attribute');
+  assert.doesNotMatch(appendedRows[1].innerHTML, /data-id='2' onclick=/);
 
-  console.log('Frontend checks passed: Markdown, timers, review, navigation, retries, grade refresh, quiz scores, settings, goals, heatmap, wrong-book and admin dialogs.');
+  // Grouped wrong-book view: fallback category/wrong_count and escape untrusted mastery.
+  appendedGroups.length = 0;
+  sandbox.document.getElementById('wbGroupReason').checked = true;
+  sandbox.fetch = async () => response({
+    groups: [{
+      reason: '概念混淆',
+      items: [{
+        question_id: 3,
+        question_text: 'Grouped Q',
+        category: '',
+        wrong_count: null,
+        mastery: '<img src=x onerror=alert(1)>',
+      }],
+    }],
+  });
+  await run('loadWrongBook()');
+  assert.equal(appendedGroups.length, 1);
+  assert.match(appendedGroups[0].innerHTML, /未分类/);
+  assert.match(appendedGroups[0].innerHTML, /错 1 次/, 'grouped wrong-book must normalize legacy null wrong_count to 1');
+  assert.doesNotMatch(appendedGroups[0].innerHTML, /错\s*null\s*次/);
+  assert.match(appendedGroups[0].innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/, 'grouped wrong-book must escape untrusted mastery');
+  assert.doesNotMatch(appendedGroups[0].innerHTML, /<img/);
+
+  // HTML structure checks for mobile bridge & sync UI
+  assert.match(html, /viewport-fit=cover/);
+  const bridgeScriptIdx = html.indexOf('src="mobile-bridge.js');
+  const appScriptIdx = html.indexOf('src="app.js');
+  assert.ok(bridgeScriptIdx > 0 && appScriptIdx > bridgeScriptIdx, 'mobile-bridge.js must load before app.js');
+  assert.match(html, /id="syncStatusBtn"/);
+  assert.match(html, /id="syncSettingsCard"/);
+  assert.match(html, /id="mobileConnectModal"/);
+
+  // Mobile bridge unit checks (web mode + Capacitor native mode)
+  const bridgeSource = fs.readFileSync(path.join(__dirname, '../frontend/mobile-bridge.js'), 'utf8');
+  function createStorage() {
+    const map = new Map();
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)); },
+      removeItem: k => { map.delete(k); },
+      _map: map,
+    };
+  }
+
+  // 1) Web mode (non-native): empty default serverBaseUrl, same-origin paths preserved
+  const webCalls = [];
+  const webStorage = createStorage();
+  const webWin = {
+    location: { origin: 'http://localhost:8000' },
+    fetch: async (url, init) => {
+      webCalls.push({ url, init });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    dispatchEvent() {},
+    addEventListener() {},
+  };
+  const webCtx = vm.createContext({
+    window: webWin,
+    localStorage: webStorage,
+    fetch: webWin.fetch,
+    location: webWin.location,
+    URL, Headers, AbortController, CustomEvent: function CustomEvent(type, opts) { this.type = type; this.detail = opts?.detail; },
+    Date, setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(bridgeSource, webCtx);
+  const webBridge = webWin.InterviewMobile;
+  assert.equal(webBridge.isNative(), false);
+  assert.equal(webBridge.getServerUrl(), '');
+  assert.equal(webBridge.resolveUrl('/data/images/abc.png'), '/data/images/abc.png');
+  assert.equal(webBridge.normalizeServerUrl('http://192.168.1.9:8000///'), 'http://192.168.1.9:8000');
+  webBridge.setServerUrl('http://192.168.1.9:8000/');
+  assert.equal(webBridge.getServerUrl(), 'http://192.168.1.9:8000');
+  assert.equal(webBridge.resolveUrl('/data/images/abc.png'), 'http://192.168.1.9:8000/data/images/abc.png');
+  assert.equal(webBridge.resolveUrl('https://example.com/a.png'), 'https://example.com/a.png');
+  webBridge.setServerUrl('');
+  assert.equal(webBridge.getServerUrl(), '');
+  webBridge.setAuthToken('web-tok-1');
+  await webWin.fetch('/api/questions?limit=5');
+  assert.equal(webCalls[0].url, '/api/questions?limit=5');
+  assert.equal(webCalls[0].init.headers.get('Authorization'), 'Bearer web-tok-1');
+  assert.equal(webCalls[0].init.headers.get('X-Device-Name'), 'Desktop-Web');
+
+  // 2) Native Capacitor mode: default 127.0.0.1:8000, Preferences hydration, URL rewrite, 401 event, login, sync, export, notifications, back button
+  const nativeCalls = [];
+  const nativeEvents = [];
+  const prefsStore = new Map([
+    ['im_server_url', 'http://10.0.0.8:8000/'],
+    ['im_device_name', '我的安卓手机'],
+  ]);
+  const statusBarLog = [];
+  const fsWrites = [];
+  const sharedItems = [];
+  const scheduledNotifs = [];
+  let exitedApp = false;
+  const nativeStorage = createStorage();
+  const nativeElMap = new Map();
+  const nativeDoc = {
+    documentElement: element(),
+    body: element(),
+    visibilityState: 'visible',
+    addEventListener() {},
+    createElement: element,
+    querySelector: () => null,
+    getElementById(id) {
+      if (!nativeElMap.has(id)) nativeElMap.set(id, element());
+      return nativeElMap.get(id);
+    },
+  };
+  let nextNativeStatus = 200;
+  let nextNativePayload = { ok: true };
+  let nextNativeExportCount = null;
+  const nativeWin = {
+    location: { origin: 'https://localhost' },
+    Capacitor: {
+      isNativePlatform: () => true,
+      Plugins: {
+        Preferences: {
+          get: async ({ key }) => ({ value: prefsStore.has(key) ? prefsStore.get(key) : null }),
+          set: async ({ key, value }) => { prefsStore.set(key, value); },
+          remove: async ({ key }) => { prefsStore.delete(key); },
+        },
+        StatusBar: {
+          setOverlaysWebView: async o => statusBarLog.push(['overlay', o]),
+          setBackgroundColor: async o => statusBarLog.push(['bg', o]),
+          setStyle: async o => statusBarLog.push(['style', o]),
+        },
+        App: {
+          addListener: async () => ({ remove() {} }),
+          exitApp: () => { exitedApp = true; },
+        },
+        Filesystem: {
+          writeFile: async opts => { fsWrites.push(opts); return { uri: 'file:///cache/' + opts.path }; },
+        },
+        Share: {
+          share: async opts => { sharedItems.push(opts); },
+        },
+        Haptics: { impact: async () => {} },
+        LocalNotifications: {
+          checkPermissions: async () => ({ display: 'granted' }),
+          requestPermissions: async () => ({ display: 'granted' }),
+          cancel: async () => {},
+          schedule: async opts => { scheduledNotifs.push(opts); },
+        },
+      },
+    },
+    fetch: async (url, init) => {
+      nativeCalls.push({ url, init });
+      return {
+        ok: nextNativeStatus >= 200 && nextNativeStatus < 300,
+        status: nextNativeStatus,
+        headers: { get: name => (name.toLowerCase() === 'x-export-count' ? nextNativeExportCount : null) },
+        json: async () => nextNativePayload,
+        blob: async () => ({ type: 'application/pdf', _bytes: 'PDFDATA' }),
+      };
+    },
+    dispatchEvent: ev => nativeEvents.push(ev),
+    addEventListener() {},
+  };
+  class MockFileReader {
+    readAsDataURL() {
+      this.result = 'data:application/pdf;base64,UERG';
+      if (this.onloadend) this.onloadend();
+    }
+  }
+  const nativeCtx = vm.createContext({
+    window: nativeWin,
+    document: nativeDoc,
+    localStorage: nativeStorage,
+    fetch: nativeWin.fetch,
+    location: nativeWin.location,
+    FileReader: MockFileReader,
+    URL, Headers, AbortController,
+    CustomEvent: function CustomEvent(type, opts) { this.type = type; this.detail = opts?.detail; },
+    Date, setTimeout, clearTimeout, console,
+  });
+  vm.runInContext(bridgeSource, nativeCtx);
+  const nativeBridge = nativeWin.InterviewMobile;
+  assert.equal(nativeBridge.isNative(), true);
+  assert.equal(nativeBridge.getServerUrl(), 'http://127.0.0.1:8000', 'before Preferences hydrate, native defaults to 127.0.0.1:8000');
+  await nativeBridge.ready;
+  assert.equal(nativeBridge.getServerUrl(), 'http://10.0.0.8:8000', 'Preferences must hydrate empty localStorage on boot');
+  assert.equal(nativeBridge.getDeviceName(), '我的安卓手机');
+  assert.equal(nativeBridge.getAsciiDeviceName(), 'Android-App');
+  assert.ok(nativeDoc.body.classList.contains('is-native-app'));
+  assert.ok(statusBarLog.some(([k, v]) => k === 'bg' && v.color === '#17695f'));
+
+  // Login stores bearer token and sends UTF-8 Chinese device name in JSON body
+  nextNativeStatus = 200;
+  nextNativePayload = { ok: true, auth_required: true, token: 'tok-xyz', expires_at: '2027-01-01T00:00:00Z' };
+  const loginRes = await nativeBridge.login('http://10.0.0.8:8000/', 'alice', 'secret');
+  assert.equal(loginRes.token, 'tok-xyz');
+  assert.equal(nativeBridge.getAuthToken(), 'tok-xyz');
+  assert.equal(prefsStore.get('im_auth_token'), 'tok-xyz');
+  assert.equal(JSON.parse(nativeCalls.at(-1).init.body).device_name, '我的安卓手机');
+  assert.equal(nativeCalls.at(-1).init.headers['X-Device-Name'], 'Android-App');
+
+  // Relative and same-origin URLs rewrite to serverUrl and attach Authorization + ASCII X-Device-Name
+  await nativeWin.fetch('/api/questions?limit=2');
+  assert.equal(nativeCalls.at(-1).url, 'http://10.0.0.8:8000/api/questions?limit=2');
+  assert.equal(nativeCalls.at(-1).init.headers.get('Authorization'), 'Bearer tok-xyz');
+  assert.equal(nativeCalls.at(-1).init.headers.get('X-Device-Name'), 'Android-App');
+
+  await nativeWin.fetch('https://localhost/data/images/aaa.png');
+  assert.equal(nativeCalls.at(-1).url, 'http://10.0.0.8:8000/data/images/aaa.png');
+
+  // 401 in native mode dispatches im:auth-required
+  nextNativeStatus = 401;
+  nextNativePayload = { detail: 'unauthorized' };
+  await nativeWin.fetch('/api/wrong-book');
+  assert.ok(nativeEvents.some(e => e.type === 'im:auth-required'), '401 in native mode must fire im:auth-required');
+
+  // Native file export uses Filesystem + Share
+  nextNativeStatus = 200;
+  nextNativeExportCount = '3';
+  const expRes = await nativeBridge.exportFile('/api/wrong-book/export-pdf?download=true', 'wrong_book_export.pdf', 'application/pdf');
+  assert.equal(expRes.shared, true);
+  assert.equal(fsWrites.length, 1);
+  assert.equal(fsWrites[0].path, 'wrong_book_export.pdf');
+  assert.equal(sharedItems[0].url, 'file:///cache/wrong_book_export.pdf');
+
+  // LocalNotifications daily reminder & pomodoro done
+  const remRes = await nativeBridge.scheduleDailyReminder(true, '21:15', 4);
+  assert.equal(remRes.enabled, true);
+  assert.equal(remRes.hour, 21);
+  assert.equal(remRes.minute, 15);
+  assert.equal(scheduledNotifs.length, 1);
+  await nativeBridge.notifyPomodoroDone('focus', 25);
+  assert.equal(scheduledNotifs.length, 2);
+
+  // Back button hierarchy: detailDrawer -> mobileMenu -> bank view -> double-tap exit
+  let drawerClosed = false;
+  nativeDoc.getElementById('detailDrawer').classList.add('show');
+  nativeDoc.getElementById('drawerClose').click = () => {
+    drawerClosed = true;
+    nativeDoc.getElementById('detailDrawer').classList.remove('show');
+  };
+  nativeBridge.handleBackButton();
+  assert.equal(drawerClosed, true);
+
+  const bankEl = nativeDoc.getElementById('bank');
+  bankEl.classList.add('active');
+  nativeDoc.getElementById('bankCatHeader').style.display = 'none';
+  nativeBridge.handleBackButton();
+  assert.equal(exitedApp, false, 'first back tap on root shows toast only');
+  nativeBridge.handleBackButton();
+  assert.equal(exitedApp, true, 'second back tap within 2s exits app');
+
+  // 3) app.js integration with globalThis.InterviewMobile
+  sandbox.InterviewMobile = {
+    isNative: () => false,
+    getServerUrl: () => 'http://127.0.0.1:8000',
+    resolveUrl: u => (typeof u === 'string' && u.startsWith('/') ? 'http://127.0.0.1:8000' + u : u),
+    hapticLight() {},
+    notifyPomodoroDone: (kind, minutes) => { pomNotified.push({ kind, minutes }); },
+    fetchSyncProgress: async () => ({
+      server_time: '2026-12-22T12:00:00Z',
+      scopes: {
+        memorize: {
+          payload: { category: 'Redis', level: 2, qid: 102, idx: 1, total: 2 },
+          device_name: '电脑浏览器',
+          version: 3,
+          updated_at: '2099-01-01T00:00:00Z',
+        },
+      },
+    }),
+    saveSyncProgress: async (scope, payload) => {
+      savedSyncs.push({ scope, payload });
+      return { scope_key: scope, payload, updated_at: '2026-12-22T12:01:00Z' };
+    },
+  };
+  const pomNotified = [];
+  const savedSyncs = [];
+
+  // renderMarkdown prefixes /data/images/... ONLY when serverBaseUrl is non-empty, still blocks traversal
+  const remoteImgHtml = run(`renderMarkdown('![diagram](/data/images/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png) ![bad](/data/images/../secret.pdf)')`);
+  assert.match(remoteImgHtml, /src='http:\/\/127\.0\.0\.1:8000\/data\/images\/a{32}\.png'/);
+  assert.match(remoteImgHtml, /src='#'/);
+
+  // Memorize sync pull restores category, level, qid/idx and displays banner
+  sandbox.fetch = async url => {
+    if (url.startsWith('/api/questions?')) {
+      return response({
+        total: 2,
+        items: [
+          { id: 101, category: 'Redis', difficulty: 3, question_text: 'Q101', reference_answer: 'A101' },
+          { id: 102, category: 'Redis', difficulty: 3, question_text: 'Q102', reference_answer: 'A102' },
+        ],
+      });
+    }
+    return response([]);
+  };
+  run('memCategoryPicker.items = [{value:"",name:"全部分类",count:null},{value:"Redis",name:"Redis",count:2}];');
+  const pullRes = await run('syncPullMemorizeProgress({ force: true, silent: true })');
+  assert.equal(pullRes.applied, true);
+  assert.equal(run('mem.category'), 'Redis');
+  assert.equal(run('mem.level'), 2);
+  assert.equal(run('mem.idx'), 1);
+  assert.match(elements.get('memSyncBanner').textContent, /电脑浏览器/);
+
+  // Memorize sync push sends current qid/idx payload
+  await run('memPushSyncProgress()');
+  assert.equal(savedSyncs.length, 1);
+  assert.equal(savedSyncs[0].scope, 'memorize');
+  assert.equal(savedSyncs[0].payload.qid, 102);
+  assert.equal(savedSyncs[0].payload.idx, 1);
+
+  // Native wrong-book PDF export delegates to InterviewMobile.exportFile
+  let delegatedExport = null;
+  sandbox.InterviewMobile.isNative = () => true;
+  sandbox.InterviewMobile.exportFile = async (apiPath, filename, mimeType) => {
+    delegatedExport = { apiPath, filename, mimeType };
+    return { ok: true, shared: true };
+  };
+  await run('exportWrongBookPDF()');
+  assert.equal(delegatedExport.filename, 'wrong_book_export.pdf');
+  assert.equal(delegatedExport.mimeType, 'application/pdf');
+
+  // loadArticles resolves iframe src and open link via serverBaseUrl when set
+  const artFrame = Object.assign(element(), {
+    src: '/articles/',
+    getAttribute(name) { return name === 'src' ? this.src : null; },
+  });
+  const artOpen = Object.assign(element(), {
+    href: '/articles/',
+    setAttribute(name, val) { if (name === 'href') this.href = val; },
+  });
+  const savedQuerySel = sandbox.document.querySelector;
+  sandbox.document.querySelector = sel => {
+    if (sel === '.art-frame') return artFrame;
+    if (sel === '#articles .art-open') return artOpen;
+    return savedQuerySel(sel);
+  };
+  sandbox.fetch = async () => response({ available: true });
+  await run('loadArticles()');
+  assert.equal(artFrame.src, 'http://127.0.0.1:8000/articles/');
+  assert.equal(artOpen.href, 'http://127.0.0.1:8000/articles/');
+  sandbox.document.querySelector = savedQuerySel;
+
+  // Pomodoro phase done notifies InterviewMobile safely
+  sandbox.fetch = async () => response({});
+  run('pom.durations.focus = 25; pomSetMode("focus", false);');
+  await run('pomPhaseDone()');
+  assert.deepEqual(pomNotified.at(-1), { kind: 'focus', minutes: 25 });
+
+  delete sandbox.InterviewMobile;
+
+  console.log('Frontend checks passed: Markdown, timers, review, navigation, retries, grade refresh, quiz scores, settings, goals, heatmap, wrong-book, admin dialogs, mobile-bridge and cross-device sync.');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

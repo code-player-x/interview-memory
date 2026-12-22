@@ -11,8 +11,9 @@ data/
 *.db
 *.db-wal
 *.db-shm
-# 技术文章摘抄 book 目录的本地目录联接（第三方资源，体积大，不入库）
+# 技术文章摘抄 book 目录与 vLLM 课程归档（第三方资源，体积大，不入库）
 articles_book/
+vllm_classroom/
 
 # ---- Python ----
 __pycache__/
@@ -71,3 +72,18 @@ crawler/questions_v2/_chunks/
 # 沿用既有约定：下划线开头的脚本视为中间产物。本地文件保留，仅不进版本库。
 crawler/scripts/_*
 crawler/scripts/xhs_probe*.py
+
+# ---- Android / Capacitor 移动端构建产物（不入库）----
+mobile/node_modules/
+mobile/www/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/android/app/src/main/assets/public/
+mobile/android/capacitor-cordova-android-plugins/
+mobile/android/app/release/
+*.keystore
+*.jks
+*.apk
+*.aab

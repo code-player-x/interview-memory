@@ -959,3 +959,206 @@ mark.kw {
 .mem-note-del:focus-visible { outline: none; border-radius: 3px; box-shadow: var(--ring); }
 .mem-note-text { font-size: 13px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
 
+/* ============================================================
+   多端同步、服务器连接弹窗、Toast 与移动端/原生 App 体验精修
+   ============================================================ */
+html, body { overflow-x: clip; }
+.dbody, .modal-body, .pomo-list, #heatmapScroll, .md-pre, .cat-grid-sm, .mem-category-options {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 顶部同步状态胶囊 */
+.topbar-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.topbar-right .workspace-label { margin-left: 0; }
+
+.sync-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 32px; padding: 5px 12px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2);
+  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+  white-space: nowrap; transition: background .15s, border-color .15s, color .15s;
+}
+.sync-pill:hover { border-color: var(--brand-2); color: var(--brand-ink); background: var(--brand-soft); }
+.sync-pill .sync-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+  background: var(--muted-2); transition: background .2s;
+}
+.sync-pill.is-synced { background: var(--brand-soft); border-color: #c5e0d6; color: var(--brand-ink); }
+.sync-pill.is-synced .sync-dot { background: var(--ok); }
+.sync-pill.is-syncing { background: var(--brand-soft); border-color: var(--brand-2); color: var(--brand-ink); }
+.sync-pill.is-syncing .sync-dot { background: var(--brand); animation: imSyncPulse 1.1s infinite ease-in-out; }
+.sync-pill.is-offline { background: var(--bad-soft); border-color: #fecaca; color: var(--bad); }
+.sync-pill.is-offline .sync-dot { background: var(--bad); }
+.sync-pill.is-auth { background: var(--warn-soft); border-color: #fde68a; color: #92400e; }
+.sync-pill.is-auth .sync-dot { background: var(--warn); }
+@keyframes imSyncPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.75); }
+}
+
+/* 设置页：多端同步与服务器连接卡片 */
+.sync-card-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; margin-bottom: 14px; flex-wrap: wrap;
+}
+.sync-card-head h2 { margin: 0 0 4px; font-size: 16px; }
+.sync-badge {
+  display: inline-flex; align-items: center; padding: 4px 11px; border-radius: 999px;
+  font-size: 12px; font-weight: 700; background: var(--surface-3); color: var(--muted);
+  white-space: nowrap;
+}
+.sync-badge.is-synced { background: var(--brand-soft); color: var(--brand-ink); }
+.sync-badge.is-syncing { background: var(--brand-soft); color: var(--brand); }
+.sync-badge.is-offline { background: var(--bad-soft); color: var(--bad); }
+.sync-badge.is-auth { background: var(--warn-soft); color: #92400e; }
+
+.preset-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.preset-chips .chip { font-size: 12px; padding: 6px 12px; }
+.sync-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+
+.sync-health-box {
+  margin-top: 16px; padding: 14px 16px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-md);
+}
+.sync-health-meta {
+  display: flex; flex-wrap: wrap; gap: 8px 18px;
+  font-size: 12.5px; color: var(--ink-2); margin-bottom: 12px;
+}
+.sync-health-meta strong { color: var(--muted); font-weight: 600; }
+.sync-health-grid {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px;
+}
+.sync-stat {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm);
+  padding: 10px 8px; text-align: center;
+}
+.sync-stat b {
+  display: block; font-size: 18px; font-weight: 800; color: var(--brand);
+  font-variant-numeric: tabular-nums; line-height: 1.25;
+}
+.sync-stat span { display: block; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+.sync-health-err { color: var(--bad); font-size: 13px; line-height: 1.6; }
+
+/* 移动端本地每日复习提醒（仅原生 App 可见） */
+.mobile-notify-box {
+  margin-top: 18px; padding-top: 16px; border-top: 1px dashed var(--border-strong);
+}
+.mobile-notify-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.switch-inline {
+  display: inline-flex; align-items: center; gap: 8px; margin: 0;
+  color: var(--ink); font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.mobile-notify-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.mobile-notify-row input[type="time"] { width: auto; min-width: 132px; }
+
+/* 移动端连接 / 登录弹窗 */
+.mobile-connect-modal.show { display: flex; }
+.mc-intro { margin: 0 0 12px; line-height: 1.65; }
+.mc-guide {
+  background: var(--brand-soft); border: 1px solid #cce3da; border-radius: var(--r-sm);
+  padding: 11px 13px; margin-bottom: 14px; font-size: 12.5px; color: var(--brand-ink);
+  display: flex; flex-direction: column; gap: 6px; line-height: 1.55;
+}
+.mc-guide code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; background: rgba(255,255,255,.78); padding: 1px 5px;
+  border-radius: 4px; color: var(--ink); word-break: break-all;
+}
+
+/* 背题进度同步提示条与手势提示 */
+.mem-sync-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 12px; padding: 9px 14px; border-radius: var(--r-sm);
+  background: var(--brand-soft); border: 1px solid #cce3da;
+  color: var(--brand-ink); font-size: 12.5px; font-weight: 600;
+}
+.mem-swipe-hint { display: none; }
+
+/* 通用底部轻提示 Toast */
+.im-toast {
+  position: fixed; left: 50%; bottom: calc(28px + env(safe-area-inset-bottom));
+  transform: translateX(-50%) translateY(18px);
+  max-width: calc(100vw - 32px); padding: 10px 18px; border-radius: 999px;
+  background: #183538; color: #fff; font-size: 13px; font-weight: 600;
+  text-align: center; box-shadow: var(--shadow);
+  opacity: 0; pointer-events: none; z-index: 1200;
+  transition: opacity .2s ease, transform .2s ease;
+}
+.im-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+@media (max-width: 1080px) {
+  .sync-health-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* 移动端安全区、触控热区与防横向溢出精修 */
+@media (max-width: 860px) {
+  .topbar {
+    padding: env(safe-area-inset-top) 14px 0;
+    height: calc(62px + env(safe-area-inset-top));
+    gap: 8px;
+  }
+  .topbar > div:first-child { min-width: 0; overflow: hidden; }
+  .topbar #viewTitle {
+    display: block; font-size: 16.5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .topbar-right { gap: 8px; }
+  .mobile-menu summary { min-height: 40px; display: inline-flex; align-items: center; padding: 6px 11px; }
+  .mobile-menu nav { top: calc(58px + env(safe-area-inset-top)); }
+
+  .content { padding: 18px 14px calc(88px + env(safe-area-inset-bottom)); max-width: 100%; overflow-x: clip; }
+  .art-frame { height: calc(100dvh - 180px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .bottom-nav { padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+  .bottom-nav button { min-height: 44px; padding: 4px 2px; }
+
+  .btn, .chip, .cat-chip, .opt-pill, .qmode, .sync-pill, .pager button { min-height: 40px; }
+  .drawer .close, .modal-head .close { width: 40px; height: 40px; }
+  .drawer .dhead { padding-top: calc(18px + env(safe-area-inset-top)); }
+  .drawer .dfoot { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+  .modal { max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+
+  .mem-key-hint { display: none; }
+  .mem-swipe-hint { display: inline; }
+  .im-toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
+}
+
+@media (max-width: 600px) {
+  .card, .qbox, .mem-card, .report, .review-item, .exp-card { min-width: 0; max-width: 100%; }
+  .toolbar { gap: 8px; }
+  .toolbar select.diff { min-width: 0; flex: 1 1 auto; max-width: 100%; }
+  .qcfg { flex-direction: column; gap: 10px; }
+  .qcfg label, .qcfg .diff, .qcfg input { width: 100%; min-width: 0; }
+  .md-pre-wrap { max-width: 100%; overflow: hidden; }
+  .md-pre, .mem-a-body pre { max-width: 100%; overflow-x: auto; font-size: 12px; }
+  .heatmap-surface { margin: 0; padding: 12px 8px 10px; min-width: 0; max-width: 100%; }
+  #heatmapScroll { min-width: 0; max-width: 100%; }
+  .heatmap-stats { min-width: 0; }
+  .heatmap-stats strong { font-size: 17px; }
+  .pomo-ring { width: min(210px, 62vw); height: min(210px, 62vw); }
+  .pomo-time { font-size: 40px; }
+  .pomo-add-row input#pomDue { min-width: 0; }
+  .sync-health-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sync-actions .btn { flex: 1 1 auto; }
+  .modal { width: calc(100vw - 20px); max-width: calc(100vw - 20px); }
+  .modal-head, .modal-body, .modal-foot { padding-left: 16px; padding-right: 16px; }
+  .drawer .dhead, .drawer .dtags, .drawer .dbody, .drawer .dfoot { padding-left: 16px; padding-right: 16px; }
+  .mem-nav .btn { min-height: 44px; padding: 10px 14px; }
+  .mem-nav #memProgress { font-size: 13px; text-align: center; }
+  .sync-pill { padding: 5px 10px; font-size: 11.5px; }
+}
+
+/* Android Capacitor 原生 App 专属微调 */
+body.is-native-app .web-only-chip,
+body.is-native-app .mem-key-hint { display: none !important; }
+body.is-native-app .mem-swipe-hint { display: inline; }
+body.is-native-app .topbar,
+body.is-native-app .bottom-nav { -webkit-user-select: none; user-select: none; }
+body.is-native-app .bottom-nav { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+@media (max-width: 860px) {
+  body.is-native-app .drawer { width: 100vw; max-width: 100vw; }
+}
+
+

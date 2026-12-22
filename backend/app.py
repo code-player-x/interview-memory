@@ -45,9 +45,12 @@ from .ebbinghaus import MAX_REVIEW_DAYS, MAX_REVIEW_STAGES
 from .retry import enqueue_pending
 from .retry_models import JudgmentRetry
 from .storage import get_storage
-from .web_boundary import MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, WebBoundary, validate_image
+from .web_boundary import (
+    MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, MOBILE_APP_ORIGINS, WebBoundary, validate_image,
+)
 from .notes_routes import router as notes_router
 from .ops_routes import router as ops_router
+from .sync_routes import router as sync_router
 from .timeutil import utc_to_local, utcnow_naive
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -96,15 +99,10 @@ app = FastAPI(
 )
 
 _CORS_ALLOW_ORIGINS = _csv_env("CORS_ALLOW_ORIGINS")
-if _CORS_ALLOW_ORIGINS:
-    # 单服务同源访问不需要 CORS。只有明确配置的前端来源才被允许，避免默认把
-    # 题库、学习记录和管理接口暴露给任意网页。
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_CORS_ALLOW_ORIGINS,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization"],
-    )
+_ALLOW_MOBILE_ORIGINS = os.getenv("ALLOW_MOBILE_ORIGINS", "1").strip() != "0"
+_EFFECTIVE_ORIGINS = list(dict.fromkeys(
+    _CORS_ALLOW_ORIGINS + (list(MOBILE_APP_ORIGINS) if _ALLOW_MOBILE_ORIGINS else [])
+))
 
 
 # ----------------------------- 技术文章摘抄（lianglianglee 静态站 · 单服务融合） -----------------------------
@@ -294,8 +292,18 @@ class ArticleRewriteMiddleware(BaseHTTPMiddleware):
 app.add_middleware(ArticleRewriteMiddleware)
 
 
-app.add_middleware(WebBoundary, origins=_CORS_ALLOW_ORIGINS)
+app.add_middleware(WebBoundary, origins=_EFFECTIVE_ORIGINS)
+if _EFFECTIVE_ORIGINS:
+    # 单服务同源访问不需要 CORS。仅对显式配置的前端来源以及 Capacitor 本地 WebView
+    # 来源开启，并放在 WebBoundary 外层，确保 401/403 等鉴权响应也能携带 CORS 响应头。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_EFFECTIVE_ORIGINS,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Device-Name"],
+    )
 app.include_router(ops_router)
+app.include_router(sync_router)
 
 
 # ----------------------------- Pydantic 模型 -----------------------------

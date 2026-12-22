@@ -3,6 +3,7 @@
 所有字段 nullable 与默认值对齐原库，保证 app.py 的读写与现有数据兼容。
 """
 from sqlalchemy import Column, Integer, Double, String, Text, DateTime, Date, Boolean, UniqueConstraint
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.sql import func as sqlfunc
 from .db import Base
 from .timeutil import utcnow_naive
@@ -150,3 +151,14 @@ class QuestionNote(Base):
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=sqlfunc.now())
     updated_at = Column(DateTime, server_default=sqlfunc.now(), onupdate=sqlfunc.now())
+
+
+class StudyProgress(Base):
+    """跨设备学习进度与游标同步（按 scope_key 唯一存储 JSON 状态）。"""
+    __tablename__ = "study_progress"
+    id = Column(Integer, primary_key=True)
+    scope_key = Column(String(64), nullable=False, unique=True)
+    payload_json = Column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=False, default="{}")
+    device_name = Column(String(100), default="")
+    version = Column(Integer, nullable=False, default=1)
+    updated_at = Column(DateTime, nullable=False, default=utcnow_naive)
