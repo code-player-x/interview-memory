@@ -17,7 +17,10 @@ def job_status(request: Request, db: Session = Depends(get_db)):
     running = bool(getattr(worker, "running", False))
     count, oldest = db.query(func.count(JudgmentRetry.submission_id),
                              func.min(JudgmentRetry.next_attempt_at)).one()
-    delivery = db.query(DailyReviewDelivery).order_by(DailyReviewDelivery.claimed_at.desc()).first()
+    delivery = db.query(DailyReviewDelivery).order_by(
+        DailyReviewDelivery.claimed_at.desc(),
+        DailyReviewDelivery.delivery_key.desc(),
+    ).first()
     pending, oldest_pending = db.query(func.count(Submission.id), func.min(Submission.submitted_at)).filter(
         Submission.is_correct.is_(None), Submission.judge_by == "pending"
     ).one()
@@ -27,6 +30,11 @@ def job_status(request: Request, db: Session = Depends(get_db)):
         "next_runs": {job.id: job.next_run_time for job in worker.get_jobs()} if running else {},
         "queued_judgments": count, "oldest_scheduled_retry_utc": oldest,
         "pending_submissions": pending, "oldest_pending_submission_utc": oldest_pending,
-        "latest_delivery": {"day": delivery.delivery_day, "status": delivery.status,
-                            "items": delivery.item_count} if delivery else None,
+        "latest_delivery": {
+            "day": delivery.delivery_day,
+            "status": delivery.status,
+            "items": delivery.item_count,
+            "claimed_at_utc": delivery.claimed_at,
+            "finished_at_utc": delivery.finished_at,
+        } if delivery else None,
     }
