@@ -1363,7 +1363,7 @@ def export_wrong_book_pdf(db: Session = Depends(get_db)):
         pdf.set_text_color(60, 60, 60)
         pdf.set_font("Custom", "B", 12)
         pdf.set_x(pdf.l_margin)
-        pdf.cell(0, TITLE_H, f"第 {idx} 题 · [{q.category}] · 错误 {wb.wrong_count} 次",
+        pdf.cell(0, TITLE_H, f"第 {idx} 题 · [{q.category or '未分类'}] · 错误 {wb.wrong_count or 1} 次",
                  new_x="LMARGIN", new_y="NEXT")
         pdf.ln(1)
 
@@ -1455,9 +1455,9 @@ def export_wrong_book_md(
 
 def _md_item(idx: int, q, wb, zh: dict) -> list:
     out = [
-        f"## {idx}. [{q.category}] {q.question_text}",
+        f"## {idx}. [{q.category or '未分类'}] {q.question_text}",
         "",
-        f"- **错误次数**：{wb.wrong_count}",
+        f"- **错误次数**：{wb.wrong_count or 1}",
         f"- **掌握状态**：{zh.get(wb.mastery, wb.mastery)}",
         f"- **你的答案**：{wb.last_user_answer or '（空）'}",
     ]
@@ -1898,8 +1898,8 @@ def admin_stats(db: Session = Depends(get_db)):
     ).count()
     since = date.today() - timedelta(days=29)
     acts = db.query(models.Activity).filter(models.Activity.day >= since).all()
-    activity = [{"day": a.day.isoformat(), "answered": a.answered,
-                 "correct": a.correct, "wrong": a.wrong} for a in acts]
+    activity = [{"day": a.day.isoformat(), "answered": a.answered or 0,
+                 "correct": a.correct or 0, "wrong": a.wrong or 0} for a in acts]
     by_category = [
         {"name": r[0] or "未分类", "count": r[1]}
         for r in db.query(QUESTION_CATEGORY, func.count(models.Question.id))
@@ -2231,7 +2231,7 @@ def wrong_book_pdf():
     pdf_path = os.path.join(BASE_DIR, "data", "wrong_book_export.pdf")
     if not os.path.isfile(pdf_path):
         raise HTTPException(status_code=404, detail="尚未生成错题本导出")
-    return FileResponse(pdf_path, filename="wrong_book_export.pdf")
+    return FileResponse(pdf_path, filename="wrong_book_export.pdf", headers={"Cache-Control": "no-store"})
 
 if os.path.isdir(FRONTEND_DIR):
     app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="static")

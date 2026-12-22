@@ -377,6 +377,41 @@ async function check() {
   const html = fs.readFileSync(path.join(__dirname, '../frontend/index.html'), 'utf8');
   assert.match(html, /sandbox="allow-same-origin"/);
   assert.doesNotMatch(html, /<script[^>]+src="https?:/);
-  console.log('Frontend checks passed: Markdown, timers, review, navigation, retries, grade refresh, quiz scores, settings, goals and admin dialogs.');
+
+  // Heatmap error handling and yesterday-anchored streak consistency
+  sandbox.fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'activity unavailable' }) });
+  await run('loadHeatmap()');
+  assert.match(sandbox.document.getElementById('hmNote').textContent, /热力图加载失败/);
+
+  const yesterday = new Date();
+  yesterday.setHours(0, 0, 0, 0);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yDay = yesterday.getFullYear() + '-' + String(yesterday.getMonth() + 1).padStart(2, '0') + '-' + String(yesterday.getDate()).padStart(2, '0');
+  sandbox.document.getElementById('hmRange').value = '1';
+  sandbox.fetch = async () => response([{ day: yDay, answered: 3, correct: 2, wrong: 1 }]);
+  await run('loadHeatmap()');
+  assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1, 'yesterday activity should preserve active streak');
+
+  // Wrong book badge class deduplication & PDF export error reporting
+  const alerts = [];
+  sandbox.alert = msg => alerts.push(String(msg));
+  sandbox.fetch = async () => ({ ok: false, status: 500, json: async () => ({ detail: '未找到可用的中文字体' }) });
+  await run('exportWrongBookPDF()');
+  assert.match(alerts.at(-1), /未找到可用的中文字体/);
+
+  const wbBody = sandbox.document.getElementById('wbBody');
+  wbBody.parentElement = { style: {} };
+  const appendedRows = [];
+  wbBody.appendChild = node => appendedRows.push(node);
+  sandbox.document.getElementById('wbCategory').value = '';
+  sandbox.document.getElementById('wbOnlyReviewing').checked = false;
+  sandbox.document.getElementById('wbGroupReason').checked = false;
+  sandbox.fetch = async () => response([{ question_id: 1, question_text: 'Q', category: 'Redis', error_reason: '错因', wrong_count: 2, first_wrong_at: '2026-01-01', mastery: 'reviewing', last_user_answer: 'A' }]);
+  await run('loadWrongBook()');
+  assert.equal(appendedRows.length, 1);
+  assert.doesNotMatch(appendedRows[0].innerHTML, /class='badge badge /);
+  assert.match(appendedRows[0].innerHTML, /class='badge hard'/);
+
+  console.log('Frontend checks passed: Markdown, timers, review, navigation, retries, grade refresh, quiz scores, settings, goals, heatmap, wrong-book and admin dialogs.');
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1852,11 +1852,15 @@ async function loadWrongBook() {
   if (request !== wrongBookRequest) return;
   body.innerHTML = "";
   groups.innerHTML = "";
-  const badge = { mastered: "badge easy", learning: "badge medium", reviewing: "badge hard" };
+  const badge = { mastered: "easy", learning: "medium", reviewing: "hard" };
   const zh = { mastered: "已掌握", learning: "学习中", reviewing: "复习中" };
 
   if (group && data.groups) {
     body.parentElement.style.display = "none";
+    if (!data.groups.length) {
+      groups.innerHTML = "<div class='empty'>当前筛选条件下暂无错题。</div>";
+      return;
+    }
     data.groups.forEach(g => {
       const wrap = document.createElement("div");
       wrap.className = "reason-group";
@@ -1871,18 +1875,24 @@ async function loadWrongBook() {
     return;
   }
 
+  if (!data.length) {
+    body.parentElement.style.display = "none";
+    groups.innerHTML = "<div class='empty'>当前筛选条件下暂无错题。</div>";
+    return;
+  }
   body.parentElement.style.display = "";
   data.forEach(r => {
     const tr = document.createElement("tr");
+    const mastered = r.mastery === "mastered";
     tr.innerHTML =
       "<td>" + escapeHtml(r.question_text) +
         "<div class='muted'>曾答：" + escapeHtml(r.last_user_answer || "") + "</div></td>" +
-      "<td>" + escapeHtml(r.category) + "</td>" +
+      "<td>" + escapeHtml(r.category || "未分类") + "</td>" +
       "<td>" + escapeHtml(r.error_reason || "—") + "</td>" +
-      "<td>" + r.wrong_count + "</td>" +
+      "<td>" + (r.wrong_count || 1) + "</td>" +
       "<td>" + (r.first_wrong_at || "").slice(0, 10) + "</td>" +
       "<td><span class='badge " + (badge[r.mastery] || "easy") + "'>" + (zh[r.mastery] || r.mastery) + "</span></td>" +
-      "<td><button class='btn ghost sm' data-id='" + r.question_id + "'>标记掌握</button></td>";
+      "<td><button class='btn ghost sm' data-id='" + r.question_id + "'" + (mastered ? " disabled" : "") + ">" + (mastered ? "已掌握" : "标记掌握") + "</button></td>";
     body.appendChild(tr);
   });
   body.querySelectorAll("button[data-id]").forEach(b => {
@@ -1901,14 +1911,17 @@ async function loadWrongBook() {
 async function exportWrongBookPDF() {
   try {
     const res = await fetch("/api/wrong-book/export-pdf");
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || ("HTTP " + res.status));
+    }
     if (data.download_url) {
       window.open(data.download_url, "_blank");
     } else {
       alert("导出失败");
     }
   } catch (e) {
-    alert("导出失败：" + e);
+    alert("导出失败：" + (e.message || e));
   }
 }
 
@@ -1984,7 +1997,10 @@ async function review(id, remembered, card, expected = {}) {
 // ---------------- 热力图（GitHub 风格 + 多年历史） ----------------
 async function loadHeatmap() {
   let data = [];
-  try { data = await requestJson("/api/activity"); } catch (e) { data = []; }
+  try { data = await requestJson("/api/activity"); } catch (e) {
+    document.getElementById("hmNote").textContent = "热力图加载失败：" + (e.message || e) + "。请刷新重试。";
+    return;
+  }
   const map = {};
   data.forEach(d => { map[d.day] = d; });
 
@@ -2018,6 +2034,9 @@ async function loadHeatmap() {
   const judged = correct + wrong;
   let streak = 0;
   const cursor = new Date(today);
+  if (!((map[formatDate(cursor)] || {}).answered > 0)) {
+    cursor.setDate(cursor.getDate() - 1);
+  }
   while ((map[formatDate(cursor)] || {}).answered > 0) {
     streak++;
     cursor.setDate(cursor.getDate() - 1);
