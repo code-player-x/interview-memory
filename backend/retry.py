@@ -14,9 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from . import models
 from .db import SessionLocal
 from .judge import has_remote_judge, judge
-from .learning import _ensure_review_schedule, _update_wrong_book
+from .learning import (
+    _ensure_review_schedule,
+    _update_wrong_book,
+    record_pending_completion_activity,
+)
 from .retry_models import JudgmentRetry
-from .timeutil import utcnow_naive
+from .timeutil import utc_to_local, utcnow_naive
 
 log = logging.getLogger(__name__)
 RETRY_BATCH_SIZE = 10
@@ -24,9 +28,9 @@ LEASE_SECONDS = 120
 
 
 def enqueue_pending(db, submission, activity_day=None, judge_input=None):
-    """调用方的提交事务内入队，不另增答题次数；旧数据按服务器本地日回填。"""
+    """调用方的提交事务内入队，不另增答题次数；旧数据按业务本地日回填。"""
     submitted_at = submission.submitted_at or utcnow_naive()
-    activity_day = activity_day or submitted_at.replace(tzinfo=timezone.utc).astimezone().date()
+    activity_day = activity_day or utc_to_local(submitted_at).date()
     question_text, reference_answer = judge_input or (None, None)
     try:
         with db.begin_nested():
@@ -106,7 +110,8 @@ def _claim(submission_id, now):
             retry.question_text = question.question_text
             retry.reference_answer = question.reference_answer or ""
         data = {
-            "id": submission_id, "token": token, "attempts": retry.attempts,
+            "id": submission_id, "question_id": submission.question_id,
+            "token": token, "attempts": retry.attempts,
             "question_created_at": question.created_at,
             "question": retry.question_text, "reference": retry.reference_answer or "",
             "answer": submission.user_answer or "",
@@ -134,11 +139,21 @@ def _complete(claim, result, now):
         _defer(claim, now)
         return False
     with SessionLocal() as db:
-        submission = db.get(models.Submission, claim["id"])
-        # 与删题路径采用相同锁顺序：先锁题，再锁队列/提交。
-        exists = submission is not None and db.query(models.Question).filter_by(
-            id=submission.question_id,
-        ).update({"id": models.Question.id}, synchronize_session=False)
+        # 与删题/作答路径采用相同锁顺序：先写锁题目（同时在 SQLite 上提前升级写事务，
+        # 避免并发时读锁升写锁触发 SQLITE_BUSY），再读/锁提交与队列。
+        claimed_qid = claim.get("question_id")
+        if claimed_qid is not None:
+            exists = bool(db.query(models.Question).filter_by(
+                id=claimed_qid,
+            ).update({"id": models.Question.id}, synchronize_session=False))
+            submission = db.get(models.Submission, claim["id"])
+            if submission is None or submission.question_id != claimed_qid:
+                exists = False
+        else:
+            submission = db.get(models.Submission, claim["id"])
+            exists = submission is not None and bool(db.query(models.Question).filter_by(
+                id=submission.question_id,
+            ).update({"id": models.Question.id}, synchronize_session=False))
         current = (db.query(models.Question.created_at).filter_by(id=submission.question_id)
                    .with_for_update().one()) if exists else None
         # 锁定仍属于本次领取的队列行，过期 worker 不能覆盖新领取者。
@@ -160,57 +175,9 @@ def _complete(claim, result, now):
         ).update({"is_correct": is_correct, "explanation": explanation, "judge_by": source},
                  synchronize_session=False)
         if changed:
-            # 原提交已计入 answered；仅补充当时日期的正误计数，并维护 answered >= correct + wrong。
-            field = models.Activity.correct if is_correct else models.Activity.wrong
-            new_graded = (
-                func.coalesce(models.Activity.correct, 0)
-                + func.coalesce(models.Activity.wrong, 0)
-                + 1
+            record_pending_completion_activity(
+                db, retry.activity_day, is_correct, submission=submission,
             )
-            cur_answered = func.coalesce(models.Activity.answered, 0)
-            activity_update = {
-                models.Activity.answered: case((cur_answered < new_graded, new_graded), else_=cur_answered),
-                field: func.coalesce(field, 0) + 1,
-            }
-            updated = db.query(models.Activity).filter_by(day=retry.activity_day).update(
-                activity_update, synchronize_session=False,
-            )
-            if not updated:
-                # Fallback for legacy databases missing the original activity row:
-                # rebuild that local day's exact totals from submissions (the current
-                # submission has already been updated in this transaction).
-                local_tz = datetime.now().astimezone().tzinfo
-                day_start = datetime(
-                    retry.activity_day.year, retry.activity_day.month, retry.activity_day.day,
-                    tzinfo=local_tz,
-                )
-                utc_start = day_start.astimezone(timezone.utc).replace(tzinfo=None)
-                utc_end = (day_start + timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
-                answered_cnt, correct_cnt, wrong_cnt = db.query(
-                    func.count(models.Submission.id),
-                    func.coalesce(func.sum(case((models.Submission.is_correct.is_(True), 1), else_=0)), 0),
-                    func.coalesce(func.sum(case((models.Submission.is_correct.is_(False), 1), else_=0)), 0),
-                ).filter(
-                    models.Submission.submitted_at >= utc_start,
-                    models.Submission.submitted_at < utc_end,
-                ).one()
-                answered_cnt = int(answered_cnt or 0)
-                correct_cnt = max(int(correct_cnt or 0), 1 if is_correct else 0)
-                wrong_cnt = max(int(wrong_cnt or 0), 0 if is_correct else 1)
-                answered_cnt = max(answered_cnt, correct_cnt + wrong_cnt, 1)
-                try:
-                    with db.begin_nested():
-                        db.add(models.Activity(
-                            day=retry.activity_day,
-                            answered=answered_cnt,
-                            correct=correct_cnt,
-                            wrong=wrong_cnt,
-                        ))
-                        db.flush()
-                except IntegrityError:
-                    db.query(models.Activity).filter_by(day=retry.activity_day).update(
-                        activity_update, synchronize_session=False,
-                    )
             if is_correct is False:
                 # 晚到的旧错只更新历史次数和首错时间，保留近期掌握状态。
                 wrong_at = submission.submitted_at or now

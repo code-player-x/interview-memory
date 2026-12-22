@@ -481,6 +481,58 @@ def test_postgres_sm2_review_feedback_and_pending_retry_recovery(pg_isolated_eng
 
                 rs_retry = db.query(models.ReviewSchedule).filter_by(question_id=q_retry_id).one()
                 assert rs_retry.status == "pending"
+
+            # 3. Missing Activity rebuild on real PostgreSQL when historical correct + pending
+            #    coexist and a new answer arrives before pending recovery.
+            missing_day = date(2026, 5, 2)
+            from backend.timeutil import local_day_utc_bounds
+            day_start, _day_end = local_day_utc_bounds(missing_day)
+            noon_utc = day_start + timedelta(hours=12)
+            with sessions() as db:
+                q_miss = models.Question(
+                    category="PostgreSQL",
+                    question_text="PostgreSQL Activity 重建验证题",
+                    reference_answer="提交聚合一致性",
+                    created_at=noon_utc - timedelta(days=1),
+                )
+                db.add(q_miss)
+                db.flush()
+                q_miss_id = q_miss.id
+                db.add(models.Submission(
+                    question_id=q_miss_id, user_answer="ok", is_correct=True,
+                    judge_by="agent", submitted_at=noon_utc,
+                ))
+                sub_p = models.Submission(
+                    question_id=q_miss_id, user_answer="pending", is_correct=None,
+                    judge_by="pending", submitted_at=noon_utc + timedelta(minutes=1),
+                )
+                db.add(sub_p)
+                db.flush()
+                sub_p_id = sub_p.id
+                db.add(JudgmentRetry(
+                    submission_id=sub_p_id,
+                    activity_day=missing_day,
+                    question_text=q_miss.question_text,
+                    reference_answer=q_miss.reference_answer,
+                    attempts=0,
+                    next_attempt_at=now - timedelta(seconds=10),
+                ))
+                db.commit()
+                assert db.get(models.Activity, missing_day) is None
+
+            monkeypatch.setattr(appmod, "utcnow_naive", lambda: noon_utc + timedelta(minutes=2))
+            with sessions() as db:
+                q_obj = db.get(models.Question, q_miss_id)
+                appmod._persist_answer_result(db, q_obj, "new ok", True, "good", "", "agent")
+                db.commit()
+                mid_act = db.get(models.Activity, missing_day)
+                assert mid_act is not None
+                assert (mid_act.answered, mid_act.correct, mid_act.wrong) == (3, 2, 0)
+
+            assert retry_mod.run_pending_retries() == 1
+            with sessions() as db:
+                final_act = db.get(models.Activity, missing_day)
+                assert (final_act.answered, final_act.correct, final_act.wrong) == (3, 2, 1)
     finally:
         appmod.app.state.scheduler = previous_scheduler
         appmod.app.dependency_overrides.pop(get_db, None)

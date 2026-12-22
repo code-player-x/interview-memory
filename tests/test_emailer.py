@@ -139,3 +139,46 @@ def test_review_email_uses_consistent_explicit_timezone_across_midnight():
     )
     assert "（2026-11-18）" in sh_body
     assert "首次错误：2026-11-18" in sh_body
+
+
+def test_review_email_and_timeutil_use_zoneinfo_for_historical_dst_dates(monkeypatch):
+    """P2-03: ZoneInfo preserves historical DST offsets across summer/winter and 23h/25h transitions."""
+    from datetime import date, datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from backend import timeutil
+
+    ny = ZoneInfo("America/New_York")
+    # 2026-05-11 04:30 UTC is 2026-05-11 00:30 EDT (UTC-4).
+    # A frozen winter offset (EST, UTC-5) would misclassify it as 2026-05-10 23:30.
+    summer_utc = datetime(2026, 5, 11, 4, 30, 0)
+    body = emailer.render_review_email(
+        [{"question_text": "DST 题", "first_wrong_at": summer_utc, "wrong_count": 1}],
+        "http://localhost:8000",
+        review_date=date(2026, 1, 15),
+        tz=ny,
+    )
+    assert "（2026-01-15）" in body
+    assert "首次错误：2026-05-11" in body
+
+    # Env TZ=America/New_York without explicit tz arg must also resolve ZoneInfo (not fixed offset).
+    monkeypatch.setenv("TZ", "America/New_York")
+    monkeypatch.delenv("APP_TIMEZONE", raising=False)
+    env_body = emailer.render_review_email(
+        [{"question_text": "DST 题", "first_wrong_at": "2026-05-11T04:30:00Z", "wrong_count": 1}],
+        "http://localhost:8000",
+        review_date=date(2026, 1, 15),
+    )
+    assert "首次错误：2026-05-11" in env_body
+
+    # 2026-03-08 (US spring forward) is a 23-hour local day; 2026-11-01 (US fall back) is 25 hours.
+    spring_start, spring_end = timeutil.local_day_utc_bounds(date(2026, 3, 8), tz=ny)
+    assert (spring_start, spring_end) == (datetime(2026, 3, 8, 5, 0), datetime(2026, 3, 9, 4, 0))
+    assert spring_end - spring_start == timedelta(hours=23)
+
+    fall_start, fall_end = timeutil.local_day_utc_bounds(date(2026, 11, 1), tz=ny)
+    assert (fall_start, fall_end) == (datetime(2026, 11, 1, 4, 0), datetime(2026, 11, 2, 5, 0))
+    assert fall_end - fall_start == timedelta(hours=25)
+
+    may_start, may_end = timeutil.local_day_utc_bounds(date(2026, 5, 11), tz=ny)
+    assert may_start <= summer_utc < may_end
+

@@ -17,14 +17,17 @@ from .db import SessionLocal
 from . import models
 from .emailer import send_review_email
 from .scheduler_models import DailyReviewDelivery
-from .timeutil import utcnow_naive
+from .timeutil import local_now as _timeutil_local_now, resolve_timezone, utcnow_naive
 
 logger = logging.getLogger(__name__)
 
 
 def _local_now() -> datetime:
-    """Match the host/container timezone used by the existing schedule and email."""
-    return datetime.now().astimezone()
+    """Match the configured/host timezone using ZoneInfo when available."""
+    return _timeutil_local_now()
+
+
+_DEFAULT_LOCAL_NOW = _local_now
 
 
 def _smtp_configured() -> bool:
@@ -71,9 +74,16 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
     A claimed or unknown attempt is intentionally not retried: SMTP acceptance
     and recording success cannot be made atomic. The next local day has a new key.
     """
-    local_now = now or _local_now()
-    if local_now.tzinfo is None:
-        local_now = local_now.astimezone()
+    if now is None:
+        local_now = _local_now()
+        email_tz = resolve_timezone() if _local_now is _DEFAULT_LOCAL_NOW else local_now.tzinfo
+    elif now.tzinfo is None:
+        resolved_tz = resolve_timezone()
+        local_now = now.replace(tzinfo=resolved_tz) if resolved_tz is not None else now.astimezone()
+        email_tz = resolved_tz
+    else:
+        local_now = now
+        email_tz = local_now.tzinfo
     utc_now = local_now.astimezone(timezone.utc).replace(tzinfo=None)
     db = SessionLocal()
     claim = None
@@ -126,7 +136,7 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
             db.rollback()
             return 0
         try:
-            sent = send_review_email(recipient, items, base_url, local_now.date(), local_now.tzinfo)
+            sent = send_review_email(recipient, items, base_url, local_now.date(), email_tz)
         except Exception:
             sent = False
             logger.exception("Daily review SMTP attempt raised an error")

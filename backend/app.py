@@ -38,7 +38,7 @@ from .ebbinghaus import (
     normalize_schedule_mode, sm2_next,
 )
 from .todo_routes import router as todo_router
-from .learning import _update_wrong_book, _ensure_review_schedule
+from .learning import _update_wrong_book, _ensure_review_schedule, record_submission_activity
 from .idempotency import begin_request, finish_request, judge_with_lease, release_request
 from .focus import completed_focus, local_started_at, FOCUS_KINDS
 from .ebbinghaus import MAX_REVIEW_DAYS, MAX_REVIEW_STAGES
@@ -48,7 +48,7 @@ from .storage import get_storage
 from .web_boundary import MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, WebBoundary, validate_image
 from .notes_routes import router as notes_router
 from .ops_routes import router as ops_router
-from .timeutil import utcnow_naive
+from .timeutil import utc_to_local, utcnow_naive
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
@@ -548,37 +548,15 @@ def _validated_schedule_settings(payload: SettingsIn) -> tuple[str, str, Optiona
     return push_time, ",".join(str(step) for step in steps), schedule_mode
 
 
-def _increment_activity(db: Session, is_correct: Optional[bool], day: Optional[date] = None):
-    """原子增加当天热力图计数，避免并发请求读改写导致丢计数。"""
-    activity_day = day or date.today()
-    values = {
-        "answered": func.coalesce(models.Activity.answered, 0) + 1,
-    }
-    if is_correct is True:
-        values["correct"] = func.coalesce(models.Activity.correct, 0) + 1
-    elif is_correct is False:
-        values["wrong"] = func.coalesce(models.Activity.wrong, 0) + 1
-
-    updated = (db.query(models.Activity)
-               .filter(models.Activity.day == activity_day)
-               .update(values, synchronize_session=False))
-    if updated:
-        return
-
-    try:
-        # 唯一主键保证两个首答请求不会各自插入一行；竞争失败者回退到原子 UPDATE。
-        with db.begin_nested():
-            db.add(models.Activity(
-                day=activity_day,
-                answered=1,
-                correct=1 if is_correct is True else 0,
-                wrong=1 if is_correct is False else 0,
-            ))
-            db.flush()
-    except IntegrityError:
-        (db.query(models.Activity)
-           .filter(models.Activity.day == activity_day)
-           .update(values, synchronize_session=False))
+def _increment_activity(
+    db: Session,
+    is_correct: Optional[bool],
+    day: Optional[date] = None,
+    *,
+    submission: Optional[models.Submission] = None,
+):
+    """原子增加当天热力图计数；若当天 Activity 缺失则先从 submissions 重建完整历史。"""
+    record_submission_activity(db, is_correct, day, submission=submission)
 
 
 def _persist_answer_result(
@@ -606,12 +584,12 @@ def _persist_answer_result(
         submitted_at=now,
     )
     db.add(submission)
-    activity_day = now.replace(tzinfo=timezone.utc).astimezone().date()
+    db.flush()
+    activity_day = utc_to_local(now).date()
     if source == "pending" and is_correct is None:
-        db.flush()
         enqueue_pending(db, submission, activity_day=activity_day,
                         judge_input=judge_input or (question.question_text, question.reference_answer))
-    _increment_activity(db, is_correct, activity_day)
+    _increment_activity(db, is_correct, activity_day, submission=submission)
     if is_correct is False:
         _update_wrong_book(db, question.id, user_answer, error_reason or "", now)
         _ensure_review_schedule(db, question.id, now)

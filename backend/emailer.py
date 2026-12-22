@@ -8,23 +8,19 @@ from datetime import date, datetime, timezone, tzinfo
 from email.mime.text import MIMEText
 from typing import Iterable, Mapping, Optional
 
-
-def _target_tz(tz: Optional[tzinfo]) -> tzinfo:
-    return tz if tz is not None else datetime.now().astimezone().tzinfo
+from .timeutil import local_now, resolve_timezone, utc_to_local
 
 
 def _format_date(value, tz: Optional[tzinfo] = None) -> str:
-    target_tz = _target_tz(tz)
     if isinstance(value, datetime):
-        aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-        return aware.astimezone(target_tz).date().isoformat()
+        return utc_to_local(value, tz=tz).date().isoformat()
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return "未知"
-        # Pure YYYY-MM-DD date string is preserved; ISO datetime strings convert to target_tz.
+        # Pure YYYY-MM-DD date string is preserved; ISO datetime strings convert to target tz.
         if len(text) == 10:
             try:
                 return date.fromisoformat(text).isoformat()
@@ -32,8 +28,7 @@ def _format_date(value, tz: Optional[tzinfo] = None) -> str:
                 return text
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            aware = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-            return aware.astimezone(target_tz).date().isoformat()
+            return utc_to_local(parsed, tz=tz).date().isoformat()
         except ValueError:
             return text
     return str(value or "未知")
@@ -47,8 +42,8 @@ def render_review_email(
 ) -> str:
     """用固定纯文本模板渲染当天的待复习题目（绝不经由 Agent 生成）。"""
     rows = list(items)
-    target_tz = _target_tz(tz)
-    today = (review_date or datetime.now(target_tz).date()).isoformat()
+    target_tz = resolve_timezone(tz)
+    today = (review_date or local_now(target_tz).date()).isoformat()
     lines = [
         f"早上好 👋 根据你的复习计划，今天有 {len(rows)} 道题到了复习时间（{today}）：",
         "",
@@ -95,8 +90,8 @@ def send_review_email(
     use_ssl = os.getenv("SMTP_USE_SSL", "1").strip().lower() not in {"0", "false", "no"}
     rows = list(items)
     base_url = (heatmap_link or os.getenv("APP_BASE_URL", "http://localhost:8000")).rstrip("/")
-    target_tz = _target_tz(tz)
-    day_label = (review_date or datetime.now(target_tz).date()).isoformat()
+    target_tz = resolve_timezone(tz)
+    day_label = (review_date or local_now(target_tz).date()).isoformat()
     message = MIMEText(
         render_review_email(rows, base_url, review_date=review_date, tz=target_tz),
         "plain",

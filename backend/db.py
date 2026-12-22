@@ -8,6 +8,7 @@ Web 请求的并发写入会比命令行脚本更容易撞到锁。这里统一�
 busy timeout，避免把这些环境差异散落到各个接口里。
 """
 import os
+import time
 from collections import defaultdict
 from urllib.parse import unquote
 
@@ -68,7 +69,16 @@ if make_url(DATABASE_URL).get_backend_name() == "sqlite":
             cursor.execute("PRAGMA busy_timeout=30000")
             # ``:memory:`` 不支持/不需要 WAL，避免测试库行为被意外改变。
             if _SQLITE_FILE_PATH:
-                cursor.execute("PRAGMA journal_mode=WAL")
+                mode = cursor.execute("PRAGMA journal_mode").fetchone()
+                if not mode or str(mode[0]).lower() != "wal":
+                    for attempt in range(5):
+                        try:
+                            cursor.execute("PRAGMA journal_mode=WAL")
+                            break
+                        except Exception as exc:
+                            if "locked" not in str(exc).lower() or attempt == 4:
+                                raise
+                            time.sleep(0.05 * (attempt + 1))
         finally:
             cursor.close()
 
