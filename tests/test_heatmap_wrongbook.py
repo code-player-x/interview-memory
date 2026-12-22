@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import backend.app as appmod
+import backend.timeutil as timeutil
 from backend import models, retry
 from backend.db import Base, get_db
 from backend.retry_models import JudgmentRetry
@@ -38,6 +39,13 @@ def hw_api(tmp_path):
 
 def test_activity_daily_aggregation_matches_submissions_across_normal_and_recovered_pending(hw_api, monkeypatch):
     client, sessions, _db_path = hw_api
+    # Pin UTC clock deterministically to avoid ever crossing local midnight during test execution.
+    fixed_now = datetime(2026, 5, 10, 12, 0, 0)
+    clock = [fixed_now - timedelta(minutes=10)]
+    monkeypatch.setattr(timeutil, "utcnow_naive", lambda: clock[0])
+    monkeypatch.setattr(appmod, "utcnow_naive", lambda: clock[0])
+    monkeypatch.setattr(retry, "utcnow_naive", lambda: clock[0])
+
     q1 = client.post("/api/questions/import", json={
         "category": "Java", "question_text": "HashMap 扩容机制？",
         "reference_answer": "HashMap 负载因子 0.75，扩容为原容量两倍。",
@@ -47,6 +55,7 @@ def test_activity_daily_aggregation_matches_submissions_across_normal_and_recove
         "reference_answer": "内存屏障保证可见性与有序性，不保证原子性。",
     }).json()["id"]
 
+    clock[0] = fixed_now
     # 1) Correct answer (heuristic)
     assert client.post("/api/answer", json={
         "question_id": q1, "user_answer": "HashMap 负载因子 0.75，扩容为原容量两倍。",
@@ -70,7 +79,7 @@ def test_activity_daily_aggregation_matches_submissions_across_normal_and_recove
 
     with sessions() as db:
         queued = db.get(JudgmentRetry, pending_resp["submission_id"])
-        queued.next_attempt_at = utcnow_naive() - timedelta(minutes=1)
+        queued.next_attempt_at = fixed_now - timedelta(minutes=1)
         db.commit()
 
     monkeypatch.setattr(retry, "SessionLocal", sessions)
@@ -97,6 +106,81 @@ def test_activity_daily_aggregation_matches_submissions_across_normal_and_recove
     assert (row["answered"], row["correct"], row["wrong"]) == (
         expected["answered"], expected["correct"], expected["wrong"]
     ) == (3, 1, 2)
+
+
+def test_activity_daily_aggregation_across_local_midnight(hw_api, monkeypatch):
+    client, sessions, _db_path = hw_api
+    local_tz = datetime.now().astimezone().tzinfo
+    day1_utc = datetime(2026, 5, 10, 23, 55, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
+    day2_utc = datetime(2026, 5, 11, 0, 5, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
+    clock = [day1_utc - timedelta(hours=1)]
+    monkeypatch.setattr(timeutil, "utcnow_naive", lambda: clock[0])
+    monkeypatch.setattr(appmod, "utcnow_naive", lambda: clock[0])
+    monkeypatch.setattr(retry, "utcnow_naive", lambda: clock[0])
+
+    q1 = client.post("/api/questions/import", json={
+        "category": "Java", "question_text": "HashMap 扩容机制？",
+        "reference_answer": "HashMap 负载因子 0.75，扩容为原容量两倍。",
+    }).json()["id"]
+    q2 = client.post("/api/questions/import", json={
+        "category": "并发", "question_text": "volatile 原理？",
+        "reference_answer": "内存屏障保证可见性与有序性，不保证原子性。",
+    }).json()["id"]
+
+    # Day 1 (23:55 local): 1 correct + 1 pending
+    clock[0] = day1_utc
+    assert client.post("/api/answer", json={
+        "question_id": q1, "user_answer": "HashMap 负载因子 0.75，扩容为原容量两倍。",
+    }).json()["is_correct"] is True
+
+    async def offline(*_args):
+        return None, "offline", "judge_error", "pending"
+
+    async def recovered(*_args):
+        return False, "遗漏要点", "概念混淆", "agent"
+
+    orig_judge = appmod.judge
+    monkeypatch.setattr(appmod, "judge", offline)
+    pending_resp = client.post("/api/answer", json={
+        "question_id": q1, "user_answer": "跨午夜待判作答",
+    }).json()
+    assert pending_resp["source"] == "pending"
+
+    # Day 2 (00:05 local): 1 wrong + recover Day 1 pending (must still credit Day 1)
+    monkeypatch.setattr(appmod, "judge", orig_judge)
+    clock[0] = day2_utc
+    assert client.post("/api/answer", json={
+        "question_id": q2, "user_answer": "完全无关的错误回答",
+    }).json()["is_correct"] is False
+
+    monkeypatch.setattr(retry, "SessionLocal", sessions)
+    monkeypatch.setattr(retry, "has_remote_judge", lambda: True)
+    monkeypatch.setattr(retry, "judge", recovered)
+    assert retry.run_pending_retries() == 1
+
+    activity = client.get("/api/activity").json()
+    with sessions() as db:
+        subs = db.query(models.Submission).all()
+    by_day = {}
+    for s in subs:
+        day = s.submitted_at.replace(tzinfo=timezone.utc).astimezone().date().isoformat()
+        bucket = by_day.setdefault(day, {"answered": 0, "correct": 0, "wrong": 0})
+        bucket["answered"] += 1
+        if s.is_correct is True:
+            bucket["correct"] += 1
+        elif s.is_correct is False:
+            bucket["wrong"] += 1
+
+    assert [row["day"] for row in activity] == ["2026-05-10", "2026-05-11"]
+    assert set(by_day) == {"2026-05-10", "2026-05-11"}
+    actual = {row["day"]: (row["answered"], row["correct"], row["wrong"]) for row in activity}
+    expected_from_subs = {
+        day: (b["answered"], b["correct"], b["wrong"]) for day, b in by_day.items()
+    }
+    assert actual == expected_from_subs == {
+        "2026-05-10": (2, 1, 1),
+        "2026-05-11": (1, 0, 1),
+    }
 
 
 def test_wrong_book_filters_and_reason_clustering(hw_api):
@@ -162,14 +246,49 @@ def test_pdf_export_excluded_from_backup_snapshot_and_regeneratable(hw_api, tmp_
     assert not (snapshot_dir / "wrong_book_export.pdf").exists()
     assert not list(snapshot_dir.rglob("*.pdf"))
 
-    # Restore to a fresh directory and confirm PDF can be deleted and regenerated cleanly.
+    # Restore to a fresh directory, switch app to the restored DB + fresh root, remove original DB,
+    # and confirm wrong-book data and PDF export regenerate cleanly from the restored database.
     restored_dir = tmp_path / "restored"
     restore_snapshot(snapshot_dir, restored_dir)
     assert not list(restored_dir.rglob("*.pdf"))
+    restored_db = restored_dir / "interview_memory.db"
+    assert restored_db.is_file()
 
-    pdf_file.unlink()
-    assert client.get("/data/wrong_book_export.pdf").status_code == 404
-    regen = client.get("/api/wrong-book/export-pdf")
-    assert regen.status_code == 200 and regen.json()["count"] == 1
-    assert pdf_file.is_file()
-    assert re.search(rb"/Type\s*/Page\b", pdf_file.read_bytes())
+    restored_root = tmp_path / "restored_root"
+    (restored_root / "data").mkdir(parents=True)
+    restored_engine = create_engine(
+        "sqlite:///" + restored_db.as_posix(),
+        connect_args={"check_same_thread": False},
+    )
+    restored_sessions = sessionmaker(bind=restored_engine, autoflush=False)
+
+    def restored_dependency():
+        with restored_sessions() as db:
+            yield db
+
+    try:
+        appmod.app.dependency_overrides[get_db] = restored_dependency
+        monkeypatch.setattr(appmod, "BASE_DIR", str(restored_root))
+        with sessions() as db:
+            original_engine = db.get_bind()
+        original_engine.dispose()
+        db_path.unlink()
+        assert not db_path.exists()
+
+        restored_pdf = restored_root / "data" / "wrong_book_export.pdf"
+        assert not restored_pdf.exists()
+        assert client.get("/data/wrong_book_export.pdf").status_code == 404
+
+        wb_rows = client.get("/api/wrong-book").json()
+        assert len(wb_rows) == 1
+        assert wb_rows[0]["question_id"] == qid
+        assert wb_rows[0]["question_text"] == "无分类错题 PDF 测试"
+
+        regen = client.get("/api/wrong-book/export-pdf")
+        assert regen.status_code == 200 and regen.json()["count"] == 1
+        assert restored_pdf.is_file()
+        regen_bytes = restored_pdf.read_bytes()
+        assert regen_bytes.startswith(b"%PDF")
+        assert re.search(rb"/Type\s*/Page\b", regen_bytes)
+    finally:
+        restored_engine.dispose()

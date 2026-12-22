@@ -16,16 +16,22 @@ function element() {
       contains: name => classes.has(name),
     },
     querySelectorAll: () => [], appendChild() {}, setAttribute() {}, focus() {},
+    click() {}, remove() {},
     addEventListener(type, callback) { this["on" + type] = callback; },
   };
 }
 const sandbox = {
   document: {
+    body: element(),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, element());
       return elements.get(id);
     },
     querySelector: () => element(), querySelectorAll: () => [], createElement: element,
+  },
+  URL: {
+    createObjectURL: () => 'blob:mock',
+    revokeObjectURL() {},
   },
   setInterval: () => 1, clearInterval() {}, setTimeout() {}, clearTimeout() {},
   alert() {}, confirm: () => true, Date, console, AbortController,
@@ -335,9 +341,11 @@ async function check() {
     if (options?.method === 'POST') { reviewPayload = JSON.parse(options.body); return response({}); }
     return response([]);
   };
-  await run('review(5, true, null, {stage: 2, review_count: 4})');
+  await run('review(5, true, null, {stage: 2, review_count: 4, status: "pending", version: 3})');
   assert.equal(reviewPayload.expected_stage, 2);
   assert.equal(reviewPayload.expected_review_count, 4);
+  assert.equal(reviewPayload.expected_status, 'pending');
+  assert.equal(reviewPayload.expected_version, 3);
 
   const adminSource = fs.readFileSync(path.join(__dirname, '../frontend/admin/admin.js'), 'utf8');
   const adminElements = new Map();
@@ -378,23 +386,145 @@ async function check() {
   assert.match(html, /sandbox="allow-same-origin"/);
   assert.doesNotMatch(html, /<script[^>]+src="https?:/);
 
-  // Heatmap error handling and yesterday-anchored streak consistency
-  sandbox.fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'activity unavailable' }) });
-  await run('loadHeatmap()');
-  assert.match(sandbox.document.getElementById('hmNote').textContent, /热力图加载失败/);
-
+  // Heatmap error handling, retry recovery, out-of-order sequencing, and yesterday-anchored streak consistency
   const yesterday = new Date();
   yesterday.setHours(0, 0, 0, 0);
   yesterday.setDate(yesterday.getDate() - 1);
   const yDay = yesterday.getFullYear() + '-' + String(yesterday.getMonth() + 1).padStart(2, '0') + '-' + String(yesterday.getDate()).padStart(2, '0');
   sandbox.document.getElementById('hmRange').value = '1';
+  const hmNote = sandbox.document.getElementById('hmNote');
+  const hmNoteChildren = [];
+  hmNote.appendChild = node => hmNoteChildren.push(node);
+  const hmGrid = sandbox.document.getElementById('heatmapGrid');
+  hmGrid.innerHTML = '';
+
+  // 1) Success -> Failure clears stale stats/grid & shows retry button -> Recovery restores values
   sandbox.fetch = async () => response([{ day: yDay, answered: 3, correct: 2, wrong: 1 }]);
   await run('loadHeatmap()');
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 3);
+  assert.equal(sandbox.document.getElementById('hmAccuracy').textContent, '67%');
   assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1, 'yesterday activity should preserve active streak');
+  hmGrid.innerHTML = '<div class="week">stale</div>';
 
-  // Wrong book badge class deduplication & PDF export error reporting
+  hmNoteChildren.length = 0;
+  sandbox.fetch = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'activity unavailable' }) });
+  await run('loadHeatmap()');
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, '—');
+  assert.equal(sandbox.document.getElementById('hmAccuracy').textContent, '—');
+  assert.equal(sandbox.document.getElementById('hmStreak').textContent, '—');
+  assert.equal(sandbox.document.getElementById('hmRangeInfo').textContent, '');
+  assert.equal(sandbox.document.getElementById('heatmapDays').innerHTML, '');
+  assert.equal(sandbox.document.getElementById('heatmapGrid').innerHTML, '');
+  assert.match(hmNote.textContent, /热力图加载失败/);
+  assert.equal(hmNoteChildren.length, 1, 'heatmap error state should render a retry button');
+  assert.equal(typeof hmNoteChildren[0].onclick, 'function');
+
+  sandbox.fetch = async () => response([{ day: yDay, answered: 3, correct: 2, wrong: 1 }]);
+  await hmNoteChildren[0].onclick();
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 3);
+  assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1);
+  assert.doesNotMatch(hmNote.textContent, /热力图加载失败/);
+
+  // 2) Out-of-order: slow request A fails after fast request B succeeds -> B's data stays intact
+  const hmPending = [];
+  sandbox.fetch = () => new Promise(resolve => hmPending.push(resolve));
+  const slowHmA = run('loadHeatmap()');
+  const fastHmB = run('loadHeatmap()');
+  hmPending[1](response([{ day: yDay, answered: 5, correct: 4, wrong: 1 }]));
+  await fastHmB;
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 5);
+  assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1);
+  hmPending[0]({ ok: false, status: 500, json: async () => ({ detail: 'late failure' }) });
+  await slowHmA;
+  assert.equal(sandbox.document.getElementById('hmTotal').textContent, 5, 'stale heatmap error must not overwrite newer data');
+  assert.equal(sandbox.document.getElementById('hmStreak').textContent, 1);
+  assert.doesNotMatch(hmNote.textContent, /热力图加载失败/);
+
+  // Settings: duplicate submit guard & read/save concurrency
+  const settingsCalls = [];
+  sandbox.fetch = (url, options) => new Promise(resolve => settingsCalls.push({ url, options, resolve }));
+  sandbox.document.getElementById('setEmail').value = 'new@example.com';
+  sandbox.document.getElementById('setPush').value = '08:30';
+  sandbox.document.getElementById('setSteps').value = '1,2,4';
+  sandbox.document.getElementById('setBase').value = 'http://localhost:8000';
+  sandbox.document.getElementById('setScheduleMode').value = 'sm2';
+
+  const firstSaveSettings = run('saveSettings()');
+  await run('saveSettings()');
+  assert.equal(settingsCalls.length, 1, 'rapid double saveSettings must send only 1 POST request');
+  assert.equal(settingsCalls[0].options.method, 'POST');
+  assert.equal(sandbox.document.getElementById('saveSettings').disabled, true);
+  assert.equal(sandbox.document.getElementById('setMsg').textContent, '保存中…');
+
+  // Re-entering settings tab while POST is in flight must not send stale GET or overwrite form
+  await run('loadSettings()');
+  assert.equal(settingsCalls.length, 1, 'concurrent loadSettings during save must not overwrite in-flight state');
+  assert.equal(sandbox.document.getElementById('setEmail').value, 'new@example.com');
+
+  settingsCalls[0].resolve(response({}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settingsCalls.length, 2, 'saveSettings should reload confirmed server settings after POST');
+  assert.equal(settingsCalls[1].url, '/api/settings');
+  settingsCalls[1].resolve(response({
+    email: 'new@example.com', push_time: '08:30', ebbinghaus_steps: '1,2,4',
+    app_base_url: 'http://localhost:8000', schedule_mode: 'sm2',
+  }));
+  await firstSaveSettings;
+  assert.equal(sandbox.document.getElementById('setEmail').value, 'new@example.com');
+  assert.equal(sandbox.document.getElementById('setMsg').textContent, '已保存');
+  assert.equal(sandbox.document.getElementById('saveSettings').disabled, false);
+
+  // Stale GET started before POST finishes late -> must not overwrite newer saved state
+  settingsCalls.length = 0;
+  const staleLoad = run('loadSettings()');
+  sandbox.document.getElementById('setEmail').value = 'saved@example.com';
+  const saveOverStale = run('saveSettings()');
+  assert.equal(settingsCalls.length, 2);
+  settingsCalls[1].resolve(response({}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settingsCalls.length, 3);
+  settingsCalls[2].resolve(response({
+    email: 'saved@example.com', push_time: '09:00', ebbinghaus_steps: '1,2,4',
+    app_base_url: '', schedule_mode: 'ebbinghaus',
+  }));
+  await saveOverStale;
+  settingsCalls[0].resolve(response({
+    email: 'stale@example.com', push_time: '07:00', ebbinghaus_steps: '1',
+    app_base_url: '', schedule_mode: 'ebbinghaus',
+  }));
+  await staleLoad;
+  assert.equal(sandbox.document.getElementById('setEmail').value, 'saved@example.com', 'late pre-save GET must not overwrite saved settings');
+
+  // Wrong book badge class deduplication & PDF export filters / binary download / error reporting
   const alerts = [];
   sandbox.alert = msg => alerts.push(String(msg));
+  sandbox.document.getElementById('wbCategory').value = 'Redis';
+  sandbox.document.getElementById('wbOnlyReviewing').checked = true;
+  let pdfFetchUrl = '';
+  let clickedAnchor = null;
+  let revokedUrl = '';
+  const origBodyAppend = sandbox.document.body.appendChild;
+  sandbox.document.body.appendChild = node => {
+    const origClick = node.click;
+    node.click = () => { clickedAnchor = node; if (origClick) origClick.call(node); };
+  };
+  sandbox.URL = {
+    createObjectURL: () => 'blob:wrong-book-pdf',
+    revokeObjectURL: url => { revokedUrl = url; },
+  };
+  sandbox.fetch = async url => {
+    pdfFetchUrl = url;
+    return { ok: true, status: 200, blob: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]) };
+  };
+  await run('exportWrongBookPDF()');
+  assert.match(pdfFetchUrl, /^\/api\/wrong-book\/export-pdf\?/);
+  assert.match(pdfFetchUrl, /download=true/);
+  assert.match(pdfFetchUrl, /category=Redis/);
+  assert.match(pdfFetchUrl, /only_reviewing=true/);
+  assert.equal(clickedAnchor?.download, 'wrong_book_export.pdf');
+  assert.equal(revokedUrl, 'blob:wrong-book-pdf');
+  sandbox.document.body.appendChild = origBodyAppend;
+
   sandbox.fetch = async () => ({ ok: false, status: 500, json: async () => ({ detail: '未找到可用的中文字体' }) });
   await run('exportWrongBookPDF()');
   assert.match(alerts.at(-1), /未找到可用的中文字体/);

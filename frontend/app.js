@@ -1909,16 +1909,29 @@ async function loadWrongBook() {
 }
 
 async function exportWrongBookPDF() {
+  const cat = (document.getElementById("wbCategory").value || "").trim();
+  const only = !!document.getElementById("wbOnlyReviewing").checked;
+  const qs = ["download=true"];
+  if (cat) qs.push("category=" + encodeURIComponent(cat));
+  if (only) qs.push("only_reviewing=true");
+  const url = "/api/wrong-book/export-pdf?" + qs.join("&");
   try {
-    const res = await fetch("/api/wrong-book/export-pdf");
-    const data = await res.json().catch(() => ({}));
+    const res = await fetch(url);
     if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
       throw new Error(data.detail || ("HTTP " + res.status));
     }
-    if (data.download_url) {
-      window.open(data.download_url, "_blank");
-    } else {
-      alert("导出失败");
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = "wrong_book_export.pdf";
+    try {
+      document.body.appendChild(a);
+      a.click();
+    } finally {
+      if (typeof a.remove === "function") a.remove();
+      URL.revokeObjectURL(objUrl);
     }
   } catch (e) {
     alert("导出失败：" + (e.message || e));
@@ -1971,8 +1984,14 @@ async function loadReview() {
       "<div class='acts'><button class='btn sm' data-r='1'>记住了</button>" +
       "<button class='btn ghost sm' data-r='0'>还没记住</button></div>";
     list.appendChild(el);
-    el.querySelector("[data-r='1']").onclick = () => review(it.question_id, true, el, it);
-    el.querySelector("[data-r='0']").onclick = () => review(it.question_id, false, el, it);
+    const expected = {
+      stage: it.stage,
+      review_count: it.review_count,
+      status: it.status,
+      version: it.version
+    };
+    el.querySelector("[data-r='1']").onclick = () => review(it.question_id, true, el, expected);
+    el.querySelector("[data-r='0']").onclick = () => review(it.question_id, false, el, expected);
   });
 }
 const reviewPending = new Set();
@@ -1984,7 +2003,13 @@ async function review(id, remembered, card, expected = {}) {
   try {
     await requestJson("/api/review/" + id, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ remembered, expected_stage: expected.stage, expected_review_count: expected.review_count })
+      body: JSON.stringify({
+        remembered,
+        expected_stage: expected?.stage,
+        expected_review_count: expected?.review_count,
+        expected_status: expected?.status,
+        expected_version: expected?.version
+      })
     });
     await loadReview();
   } catch (e) { alert("复习结果保存失败：" + e.message + "。请重试。"); }
@@ -1995,12 +2020,29 @@ async function review(id, remembered, card, expected = {}) {
 }
 
 // ---------------- 热力图（GitHub 风格 + 多年历史） ----------------
+let heatmapRequest = 0;
 async function loadHeatmap() {
+  const request = ++heatmapRequest;
   let data = [];
   try { data = await requestJson("/api/activity"); } catch (e) {
-    document.getElementById("hmNote").textContent = "热力图加载失败：" + (e.message || e) + "。请刷新重试。";
+    if (request !== heatmapRequest) return;
+    document.getElementById("hmTotal").textContent = "—";
+    document.getElementById("hmAccuracy").textContent = "—";
+    document.getElementById("hmStreak").textContent = "—";
+    document.getElementById("hmRangeInfo").textContent = "";
+    document.getElementById("heatmapDays").innerHTML = "";
+    document.getElementById("heatmapGrid").innerHTML = "";
+    const note = document.getElementById("hmNote");
+    note.textContent = "热力图加载失败：" + (e.message || e) + "。 ";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn ghost sm";
+    retryBtn.textContent = "重试";
+    retryBtn.onclick = () => loadHeatmap();
+    note.appendChild(retryBtn);
     return;
   }
+  if (request !== heatmapRequest) return;
   const map = {};
   data.forEach(d => { map[d.day] = d; });
 
@@ -2104,6 +2146,7 @@ async function loadHeatmap() {
 
   // 自动滚动到最右侧（今天）
   setTimeout(() => {
+    if (request !== heatmapRequest) return;
     const scroll = document.getElementById("heatmapScroll");
     if (scroll) scroll.scrollLeft = scroll.scrollWidth;
   }, 0);
@@ -2119,14 +2162,20 @@ function formatDate(d) {
 }
 
 // ---------------- 设置 ----------------
+let settingsRequest = 0;
+let settingsSaving = false;
 async function loadSettings() {
+  if (settingsSaving) return false;
+  const request = ++settingsRequest;
   let s = {};
   const save = document.getElementById("saveSettings");
   save.disabled = true;
   try { s = await requestJson("/api/settings"); } catch (e) {
+    if (request !== settingsRequest || settingsSaving) return false;
     document.getElementById("setMsg").textContent = "设置加载失败：" + e.message + "。请重新进入本页重试。";
-    return;
+    return false;
   }
+  if (request !== settingsRequest || settingsSaving) return false;
   document.getElementById("setEmail").value = s.email || "";
   document.getElementById("setPush").value = s.push_time || "09:00";
   document.getElementById("setSteps").value = s.ebbinghaus_steps || "1,2,4,7,15,30,60";
@@ -2135,8 +2184,12 @@ async function loadSettings() {
   if (modeEl) modeEl.value = s.schedule_mode === "sm2" ? "sm2" : "ebbinghaus";
   document.getElementById("setMsg").textContent = "";
   save.disabled = false;
+  return true;
 }
 async function saveSettings() {
+  if (settingsSaving) return;
+  const save = document.getElementById("saveSettings");
+  const msg = document.getElementById("setMsg");
   const modeEl = document.getElementById("setScheduleMode");
   const payload = {
     email: document.getElementById("setEmail").value,
@@ -2145,6 +2198,10 @@ async function saveSettings() {
     app_base_url: document.getElementById("setBase").value,
     schedule_mode: modeEl ? modeEl.value : "ebbinghaus"
   };
+  settingsSaving = true;
+  const request = ++settingsRequest;
+  save.disabled = true;
+  msg.textContent = "保存中…";
   try {
     const response = await fetch("/api/settings", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
@@ -2153,9 +2210,21 @@ async function saveSettings() {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || ("HTTP " + response.status));
     }
-    document.getElementById("setMsg").textContent = "已保存";
+    settingsSaving = false;
+    if (request === settingsRequest) {
+      const expectedAfterReload = request + 1;
+      await loadSettings();
+      if (settingsRequest === expectedAfterReload) {
+        msg.textContent = "已保存";
+        save.disabled = false;
+      }
+    }
   } catch (e) {
-    document.getElementById("setMsg").textContent = "保存失败：" + (e.message || "请检查后端服务");
+    settingsSaving = false;
+    if (request === settingsRequest) {
+      msg.textContent = "保存失败：" + (e.message || "请检查后端服务");
+      save.disabled = false;
+    }
   }
 }
 
