@@ -8,6 +8,9 @@
 data/
 /backups/
 /restored-data/
+*.db
+*.db-wal
+*.db-shm
 # 技术文章摘抄 book 目录的本地目录联接（第三方资源，体积大，不入库）
 articles_book/
 
@@ -21,6 +24,8 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
 # ---- 编辑器 / OS ----
 .vscode/

@@ -1,0 +1,103 @@
+# Official CI matrix: SQLite + PostgreSQL only.
+# MySQL is experimental and intentionally excluded from CI.
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  sqlite-and-frontend:
+    name: SQLite & Frontend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements.lock
+            requirements-dev.txt
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install CJK font for PDF export tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run pytest suite (SQLite)
+        run: pytest tests/ -q
+
+      - name: Run end-to-end flow verification
+        run: python verify_flows.py
+
+      - name: Run frontend isolated behavior checks
+        run: node scripts/verify_frontend.cjs
+
+  postgresql:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: interview_memory_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d interview_memory_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/interview_memory_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements.lock
+            requirements-dev.txt
+
+      - name: Install CJK font for PDF export tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Verify PostgreSQL dialect and idempotent init_db()
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+          PYTHON_DOTENV_DISABLED: "1"
+          SCHEDULER_ENABLED: "0"
+        run: >-
+          python -c "from backend.db import engine, init_db;
+          assert engine.dialect.name == 'postgresql', engine.dialect.name;
+          init_db(); init_db(); engine.dispose();
+          print('PostgreSQL dialect and idempotent init_db() verified.')"
+
+      - name: Run pytest suite (PostgreSQL)
+        run: pytest tests/test_api.py tests/test_scheduler.py tests/test_ops_jobs.py tests/test_web_boundary.py -q

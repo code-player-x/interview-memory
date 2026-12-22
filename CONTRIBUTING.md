@@ -2,7 +2,7 @@
 
 感谢你对「面试八股文 · 长期记忆训练系统」感兴趣！本文档说明如何在本仓库跑起来、如何提 Issue / PR，以及数据库与图片存储的约定。
 
-> 完整设计方案见 [`docs/design.html`](docs/design.html)。项目整体说明请读 [`README.md`](README.md)。
+> 完整设计方案见 [`docs/design.html`](docs/design.html)，部署与运维指南见 [`docs/deploy.md`](docs/deploy.md)。项目整体说明请读 [`README.md`](README.md)。
 
 ---
 
@@ -86,6 +86,8 @@ python -m http.server 8088 --directory frontend
   python scripts/import_questions_v2.py
   ```
 
+  > 已有本地 SQLite 数据库需要增量同步 `questions_v2` 题库更新时，请使用 `scripts/sync_questions_v2.py`：**务必先运行默认只读预览**（`python scripts/sync_questions_v2.py --database data/interview_memory.db`）核对变更，再决定是否追加 `--write` 或 `--prune`。
+
 - **方式 B（批量 JSON）**：把你的题目 JSON 通过接口导入
 
   ```bash
@@ -115,7 +117,8 @@ curl -X POST http://localhost:8000/api/questions/import-batch \
 | **MySQL**（实验性） | 团队已熟悉 MySQL 时可选 | `DATABASE_URL=mysql+pymysql://user:pass@localhost:3306/interview_memory`，驱动随项目依赖安装 |
 
 - 默认 SQLite 已开启 **WAL** 模式，读写可并发。
-- PostgreSQL 是生产推荐；MySQL 未纳入官方测试矩阵，欢迎 PR 补全。
+- PostgreSQL 是生产推荐，自托管 Compose 编排与云托管配置示例见 [`docker-compose.postgres.yml`](docker-compose.postgres.yml) 和 [`docs/deploy.md`](docs/deploy.md)；MySQL 为实验性支持，未纳入官方 CI 测试矩阵，欢迎 PR 补全。
+- 后台任务（每日邮件调度、判题重试队列等）的运行状态可通过 `GET /api/admin/jobs` 查看，排查异步作业问题时可优先检查该接口。
 - 依赖版本固定在 `requirements.txt` / `requirements.lock`，升级时重新解析依赖并运行测试；不要只单独升级顶层框架。
 - SQLite 工具遵循 `--db` > 进程 `DATABASE_URL` > 项目 `.env`，不支持的数据库会拒绝操作。
 - 不要直接复制活跃的 SQLite 主文件作为备份；使用 `scripts/backup_data.py` 同时备份本地配图，恢复步骤见 README。
@@ -147,12 +150,15 @@ curl -X POST http://localhost:8000/api/questions/import-batch \
 
 ## 测试
 
-核心模块有 `pytest` 单测，覆盖 API、复习、判题、存储、迁移和题库导入：
+核心模块有 `pytest` 单测（覆盖 API、复习、判题、存储、迁移和题库导入），同时配有全流程回归脚本和无构建前端隔离校验（需 Node.js 20+）：
 
 ```bash
 pytest tests/ -q
 python verify_flows.py
+node scripts/verify_frontend.cjs
 ```
+
+GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的官方测试矩阵覆盖 **SQLite + 前端脚本** 与 **PostgreSQL**（`postgres:16-alpine`）；**MySQL** 属于实验性后端，不纳入 CI 矩阵。
 
 提交前请保证本地测试通过。新增功能建议同步补测试。
 
@@ -161,7 +167,7 @@ python verify_flows.py
 ## PR 流程
 
 1. Fork 本仓库，从 `master` 切出功能分支。
-2. 本地开发与自测（含 `pytest`）。
+2. 本地开发与自测（含 `pytest`、`verify_flows.py` 与 `node scripts/verify_frontend.cjs`）。
 3. 提交（遵循上面的 commit 规范），推送你的 fork。
 4. 在 GitHub 开 PR 到本仓库 `master`，PR 描述写清楚：
    - 改了什么、为什么改

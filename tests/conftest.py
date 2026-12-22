@@ -13,7 +13,10 @@ TEST_DIR = tempfile.mkdtemp(prefix="im_tests_")
 os.environ["SCHEDULER_ENABLED"] = "0"
 os.environ["APP_AUTH_USER"] = os.environ["APP_AUTH_PASSWORD"] = ""
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
-os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TEST_DIR, "test.db")
+os.environ["DATABASE_URL"] = (
+    os.environ.get("TEST_DATABASE_URL", "").strip()
+    or ("sqlite:///" + os.path.join(TEST_DIR, "test.db"))
+)
 for key in (
     "AGENT_JUDGE_URL", "AGENT_JUDGE_TOKEN", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
     "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "SMTP_HOST", "SMTP_USER",
