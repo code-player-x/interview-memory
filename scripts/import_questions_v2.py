@@ -121,6 +121,69 @@ def load_questions(source: Path, *, with_source_id: bool = False, allow_idless_b
     yield from questions
 
 
+def _replace_existing_v2(
+    db,
+    *,
+    Question,
+    Submission,
+    WrongBook,
+    ReviewSchedule,
+    QuestionNote,
+    dialect_name: str | None = None,
+) -> None:
+    """在当前事务中先加写锁再校验学习记录依赖并删除旧的 questions_v2 题目。
+
+    必须早于任何只读查询执行，避免 SQLite/PG/MySQL 上出现检查与删除之间的 TOCTOU 竞态。
+    """
+    dialect = dialect_name or db.get_bind().dialect.name
+    if dialect == "sqlite":
+        # 同表写锁会立刻把 SQLite 事务升级为写事务（RESERVED 锁），阻止并发写入
+        # 在依赖检查与删除之间插入学习记录。
+        locked_count = (
+            db.query(Question)
+            .filter(Question.platform == "questions_v2")
+            .update({"id": Question.id}, synchronize_session=False)
+        )
+        if not locked_count:
+            return
+        locked_ids = None
+    else:
+        # PostgreSQL/MySQL 按主键顺序加行级排他锁，与笔记/作答等写路径的锁顺序一致。
+        locked_ids = [
+            row_id
+            for (row_id,) in (
+                db.query(Question.id)
+                .filter(Question.platform == "questions_v2")
+                .order_by(Question.id)
+                .with_for_update()
+                .all()
+            )
+        ]
+        if not locked_ids:
+            return
+
+    v2_ids = db.query(Question.id).filter(Question.platform == "questions_v2")
+    dependent_count = sum((
+        db.query(Submission).filter(Submission.question_id.in_(v2_ids)).count(),
+        db.query(WrongBook).filter(WrongBook.question_id.in_(v2_ids)).count(),
+        db.query(ReviewSchedule).filter(ReviewSchedule.question_id.in_(v2_ids)).count(),
+        db.query(QuestionNote).filter(QuestionNote.question_id.in_(v2_ids)).count(),
+    ))
+    if dependent_count:
+        raise ValueError(
+            "拒绝替换 questions_v2：已有学习记录关联这些题目，请先完成迁移。"
+        )
+    if locked_ids is None:
+        db.query(Question).filter(Question.platform == "questions_v2").delete(
+            synchronize_session=False
+        )
+    else:
+        for start in range(0, len(locked_ids), 500):
+            db.query(Question).filter(
+                Question.id.in_(locked_ids[start:start + 500])
+            ).delete(synchronize_session=False)
+
+
 def import_questions(
     source: Path, dry_run: bool = False, replace: bool = False,
 ) -> tuple[int, int, int]:
@@ -152,28 +215,21 @@ def import_questions(
     db = SessionLocal()
     try:
         if replace:
-            v2_ids = db.query(Question.id).filter(Question.platform == "questions_v2")
-            if v2_ids.first() is not None:
-                dependent_count = sum((
-                    db.query(Submission).filter(Submission.question_id.in_(v2_ids)).count(),
-                    db.query(WrongBook).filter(WrongBook.question_id.in_(v2_ids)).count(),
-                    db.query(ReviewSchedule).filter(ReviewSchedule.question_id.in_(v2_ids)).count(),
-                    db.query(QuestionNote).filter(QuestionNote.question_id.in_(v2_ids)).count(),
-                ))
-                if dependent_count:
-                    raise ValueError(
-                        "拒绝替换 questions_v2：已有学习记录关联这些题目，请先完成迁移。"
-                    )
-                db.query(Question).filter(Question.platform == "questions_v2").delete(
-                    synchronize_session=False
-                )
+            _replace_existing_v2(
+                db,
+                Question=Question,
+                Submission=Submission,
+                WrongBook=WrongBook,
+                ReviewSchedule=ReviewSchedule,
+                QuestionNote=QuestionNote,
+            )
         # 替换批次后，其他来源已有的同题仍须复用，避免重复导入。
         existing = {text for (text,) in db.query(Question.question_text).all()}
         new_rows = [item for item in questions if item["question_text"] not in existing]
         db.add_all(Question(**item) for item in new_rows)
         db.commit()
         return total, len(new_rows), total - len(new_rows)
-    except Exception:
+    except BaseException:
         db.rollback()
         raise
     finally:

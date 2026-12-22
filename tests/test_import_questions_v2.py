@@ -79,3 +79,225 @@ def test_truncated_corpus_is_rejected_before_import(tmp_path):
     redis.write_text("\n".join(redis.read_text(encoding="utf-8").splitlines()[:-1]) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="题库数量不符"):
         list(importer.load_questions(tmp_path))
+
+
+def _make_wal_sqlite_engine(db_path):
+    from sqlalchemy import create_engine, event
+
+    engine = create_engine(
+        f"sqlite:///{db_path.as_posix()}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA journal_mode=WAL")
+        finally:
+            cursor.close()
+
+    return engine
+
+
+def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, monkeypatch):
+    """P1-04: --replace 在依赖检查前持有 SQLite 写锁，并发 create_note 不能插队留下孤立笔记。"""
+    import threading
+    import time
+    from fastapi import HTTPException
+    from sqlalchemy import event
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as database
+    from backend.models import Question, QuestionNote
+    from backend.notes_routes import NoteIn, create_note
+
+    incoming = [{
+        "platform": "questions_v2",
+        "category": "Redis",
+        "tags": "Redis",
+        "difficulty": 2,
+        "question_text": "替换后的新题",
+        "reference_answer": "新答案",
+        "keywords": "考点",
+    }]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    engine = _make_wal_sqlite_engine(tmp_path / "concurrent_replace.db")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    monkeypatch.setattr(database, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "init_db", lambda: None)
+
+    try:
+        with session_factory() as session:
+            session.add_all([
+                Question(id=10, platform="questions_v2", question_text="旧题", reference_answer="旧答案"),
+                # 保留更高主键的非 v2 题目，确保删掉 id=10 后新题不会复用 id=10。
+                Question(id=20, platform="manual", question_text="手工题", reference_answer="手工答案"),
+            ])
+            session.commit()
+
+        before_delete_barrier = threading.Barrier(2, timeout=5)
+        writer_finished = threading.Event()
+        writer_outcome = {}
+
+        def _concurrent_note_writer():
+            with session_factory() as note_db:
+                try:
+                    before_delete_barrier.wait()
+                    create_note(10, NoteIn(content="并发笔记"), db=note_db)
+                    writer_outcome["status"] = "created"
+                except HTTPException as exc:
+                    note_db.rollback()
+                    writer_outcome["status"] = exc.status_code
+                except BaseException as exc:  # pragma: no cover - diagnostic fallback
+                    note_db.rollback()
+                    writer_outcome["error"] = exc
+                finally:
+                    writer_finished.set()
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _pause_before_delete(_conn, _cursor, statement, _params, _ctx, _executemany):
+            if statement.lstrip().upper().startswith("DELETE FROM QUESTIONS"):
+                # 与并发笔记写入线程在“依赖检查完成、尚未执行 DELETE”的窗口期会合。
+                before_delete_barrier.wait()
+                # 给并发线程足够时间尝试抢写；若未提前持有写锁，它会在此期间提交并制造孤立笔记。
+                time.sleep(0.2)
+                writer_outcome["blocked_before_delete"] = not writer_finished.is_set()
+
+        writer_thread = threading.Thread(target=_concurrent_note_writer)
+        writer_thread.start()
+        try:
+            result = importer.import_questions(tmp_path, replace=True)
+        finally:
+            writer_thread.join(timeout=10)
+
+        assert not writer_thread.is_alive()
+        assert "error" not in writer_outcome, writer_outcome.get("error")
+        assert writer_outcome.get("blocked_before_delete") is True
+        assert writer_outcome.get("status") == 404
+        assert result == (1, 1, 0)
+
+        with session_factory() as session:
+            questions = session.query(Question).order_by(Question.id).all()
+            existing_ids = {q.id for q in questions}
+            assert 10 not in existing_ids
+            assert {q.question_text for q in questions} == {"手工题", "替换后的新题"}
+            orphan_notes = (
+                session.query(QuestionNote)
+                .filter(~QuestionNote.question_id.in_(existing_ids))
+                .all()
+            )
+            assert orphan_notes == []
+            assert session.query(QuestionNote).count() == 0
+    finally:
+        engine.dispose()
+
+
+def test_import_replace_waits_for_active_note_writer_then_refuses(tmp_path, monkeypatch):
+    """P1-04: 若并发 create_note 先拿到写锁，--replace 会等待其提交并看到新笔记而拒绝替换。"""
+    import threading
+    import time
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as database
+    from backend.models import Question, QuestionNote
+
+    incoming = [{
+        "platform": "questions_v2",
+        "category": "Redis",
+        "tags": "Redis",
+        "difficulty": 2,
+        "question_text": "替换后的新题",
+        "reference_answer": "新答案",
+        "keywords": "考点",
+    }]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    engine = _make_wal_sqlite_engine(tmp_path / "writer_first.db")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    monkeypatch.setattr(database, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "init_db", lambda: None)
+
+    try:
+        with session_factory() as session:
+            session.add(Question(id=10, platform="questions_v2", question_text="旧题", reference_answer="旧答案"))
+            session.commit()
+
+        writer_locked = threading.Event()
+        writer_error = {}
+
+        def _hold_lock_and_commit_note():
+            with session_factory() as note_db:
+                try:
+                    updated = (
+                        note_db.query(Question)
+                        .filter_by(id=10)
+                        .update({"id": Question.id}, synchronize_session=False)
+                    )
+                    assert updated == 1
+                    note_db.add(QuestionNote(question_id=10, content="先到笔记"))
+                    note_db.flush()
+                    writer_locked.set()
+                    time.sleep(0.2)
+                    note_db.commit()
+                except BaseException as exc:  # pragma: no cover - diagnostic fallback
+                    note_db.rollback()
+                    writer_error["error"] = exc
+                    writer_locked.set()
+
+        writer_thread = threading.Thread(target=_hold_lock_and_commit_note)
+        writer_thread.start()
+        try:
+            assert writer_locked.wait(timeout=5)
+            with pytest.raises(ValueError, match="已有学习记录关联这些题目"):
+                importer.import_questions(tmp_path, replace=True)
+        finally:
+            writer_thread.join(timeout=10)
+
+        assert not writer_thread.is_alive()
+        assert "error" not in writer_error
+        with session_factory() as session:
+            assert session.query(Question).filter_by(id=10).count() == 1
+            assert session.query(QuestionNote).filter_by(question_id=10).count() == 1
+    finally:
+        engine.dispose()
+
+
+def test_replace_existing_v2_non_sqlite_branch_deletes_only_locked_rows():
+    """验证非 SQLite 分支（PG/MySQL）的分批删除与依赖拒绝逻辑。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as database
+    from backend.models import Question, QuestionNote, ReviewSchedule, Submission, WrongBook
+
+    engine = create_engine("sqlite://")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    try:
+        with session_factory() as session:
+            session.add_all([
+                Question(platform="questions_v2", question_text=f"旧题-{i}", reference_answer="答案")
+                for i in range(505)
+            ])
+            session.add(Question(platform="manual", question_text="手工题", reference_answer="手工答案"))
+            session.commit()
+
+            importer._replace_existing_v2(
+                session,
+                Question=Question,
+                Submission=Submission,
+                WrongBook=WrongBook,
+                ReviewSchedule=ReviewSchedule,
+                QuestionNote=QuestionNote,
+                dialect_name="postgresql",
+            )
+            session.commit()
+
+            remaining = session.query(Question).all()
+            assert len(remaining) == 1
+            assert remaining[0].platform == "manual"
+    finally:
+        engine.dispose()

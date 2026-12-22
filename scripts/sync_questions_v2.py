@@ -122,25 +122,35 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
 
         backup_dir = path.parent / "backups"
         backup_dir.mkdir(exist_ok=True)
-        fd, raw_backup_path = tempfile.mkstemp(prefix="before-corpus-sync-", suffix=".db", dir=backup_dir)
+        fd, raw_partial_path = tempfile.mkstemp(
+            prefix="before-corpus-sync-", suffix=".db.partial", dir=backup_dir
+        )
         os.close(fd)
-        backup_path = Path(raw_backup_path)
+        partial_path = Path(raw_partial_path)
+        final_path = partial_path.with_name(partial_path.name.removesuffix(".partial"))
+        published = False
         try:
             # A separate read connection snapshots the pre-write DB while this
             # connection holds the reserved write lock; backing up it would block.
             with contextlib.closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as reader, \
-                 contextlib.closing(sqlite3.connect(backup_path)) as destination:
+                 contextlib.closing(sqlite3.connect(partial_path)) as destination:
                 reader.backup(destination)
-                destination.execute("PRAGMA journal_mode=DELETE").fetchone()
+                mode_row = destination.execute("PRAGMA journal_mode=DELETE").fetchone()
+                if not mode_row or str(mode_row[0]).lower() != "delete":
+                    raise RuntimeError(
+                        f"备份日志模式切换失败: {mode_row[0] if mode_row else None}"
+                    )
                 check = destination.execute("PRAGMA integrity_check").fetchone()
                 if not check or check[0] != "ok":
                     raise RuntimeError(f"备份完整性检查失败: {check[0] if check else None}")
-        except Exception:
-            backup_path.unlink(missing_ok=True)
-            Path(f"{backup_path}-wal").unlink(missing_ok=True)
-            Path(f"{backup_path}-shm").unlink(missing_ok=True)
-            raise
-        backup = str(backup_path)
+            os.replace(partial_path, final_path)
+            published = True
+            backup = str(final_path)
+        finally:
+            if not published:
+                partial_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{partial_path}{suffix}").unlink(missing_ok=True)
         conn.execute(f"CREATE TABLE IF NOT EXISTS {MAP_TABLE} (source_id TEXT PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE)")
         # Legacy app deletes and --replace must also detach source identity.
         # Otherwise SQLite could reuse a row ID and map it to the wrong source.

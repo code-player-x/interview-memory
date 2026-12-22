@@ -208,6 +208,71 @@ def test_backup_integrity_check_failure_cleans_up_file_and_leaves_db_untouched(c
     assert list((path.parent / "backups").glob("*")) == []
 
 
+def test_backup_keyboard_interrupt_cleans_up_partial_and_sidecars_and_leaves_db_untouched(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    before = snapshot(path)
+    real_connect = sqlite3.connect
+    partial_paths = []
+
+    class InterruptingBackupConnection(sqlite3.Connection):
+        def backup(self, target, *args, **kwargs):
+            # 模拟备份写到一半且生成了 sidecar 文件时收到 Ctrl-C。
+            target.execute("CREATE TABLE partial_data (x INTEGER)")
+            target.commit()
+            assert partial_paths
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{partial_paths[-1]}{suffix}").write_bytes(b"sidecar")
+            raise KeyboardInterrupt("simulated interrupt during backup")
+
+    def fake_connect(database, *args, **kwargs):
+        if isinstance(database, Path) and database.parent == path.parent / "backups":
+            assert database.name.endswith(".db.partial")
+            partial_paths.append(database)
+        if isinstance(database, str) and database.endswith("?mode=ro"):
+            kwargs["factory"] = InterruptingBackupConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", fake_connect)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt during backup"):
+        sync.sync_database(path, write=True)
+
+    assert len(partial_paths) == 1
+    assert snapshot(path) == before
+    assert list((path.parent / "backups").glob("*")) == []
+
+
+def test_backup_journal_mode_failure_cleans_up_partial_and_leaves_db_untouched(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    before = snapshot(path)
+    real_connect = sqlite3.connect
+    partial_paths = []
+
+    class BadJournalModeCursor:
+        def fetchone(self):
+            return ("wal",)
+
+    class BadJournalModeConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper() == "PRAGMA JOURNAL_MODE=DELETE":
+                return BadJournalModeCursor()
+            return super().execute(sql, *args, **kwargs)
+
+    def fake_connect(database, *args, **kwargs):
+        if isinstance(database, Path) and database.parent == path.parent / "backups":
+            assert database.name.endswith(".db.partial")
+            partial_paths.append(database)
+            kwargs["factory"] = BadJournalModeConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", fake_connect)
+    with pytest.raises(RuntimeError, match="备份日志模式切换失败"):
+        sync.sync_database(path, write=True)
+
+    assert len(partial_paths) == 1
+    assert snapshot(path) == before
+    assert list((path.parent / "backups").glob("*")) == []
+
+
 def test_sync_rejects_directory_path_with_file_not_found(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "load_questions", lambda *a, **k: iter([]))
     monkeypatch.setattr(sync, "historical_titles", lambda _: {})
