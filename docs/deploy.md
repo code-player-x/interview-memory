@@ -154,7 +154,7 @@ CORS_ALLOW_ORIGINS=
   uvicorn backend.app:app --host 127.0.0.1 --port 8000 \
     --proxy-headers --forwarded-allow-ips=127.0.0.1
   ```
-- **Docker Compose 容器部署**（宿主机 Caddy / Nginx 经 Docker 网桥访问容器，或同网段反代容器转发）：先确认实际可信反代 IP / Docker 网桥网关 IP（例如 `docker network inspect <compose网络名> --format '{{(index .IPAM.Config 0).Gateway}}'`），再通过 `docker-compose.override.yml` 覆盖 `app` 启动命令：
+- **Docker Compose 容器部署**（宿主机 Caddy / Nginx 经 Docker 网桥访问容器，或同网段反代容器转发）：先确认实际可信反代 IP / Docker 网桥网关 IP（例如 `docker network inspect <compose网络名> --format '{{(index .IPAM.Config 0).Gateway}}'`），再创建 `docker-compose.override.yml` 覆盖 `app` 启动命令：
   ```yaml
   services:
     app:
@@ -165,6 +165,25 @@ CORS_ALLOW_ORIGINS=
           "--proxy-headers",
           "--forwarded-allow-ips=<实际可信反代IP或Docker网桥网关IP>"
         ]
+  ```
+  > **重要（Compose 多文件合并规则）**：只有不带 `-f` 运行 `docker compose up -d --build`（SQLite 默认部署）时，Compose 才会自动加载 `docker-compose.override.yml`。一旦显式使用 `-f`（例如 PostgreSQL 组合部署），**必须**把 `-f docker-compose.override.yml` 一并列入命令，并先用 `config` 核对最终生效参数：
+  ```bash
+  # 1. SQLite 默认部署（自动合并 docker-compose.override.yml）
+  docker compose config | grep -A 8 "command:"
+  docker compose up -d --build
+
+  # 2. PostgreSQL 组合部署（显式包含 override，否则反代配置不会生效）
+  docker compose \
+    -f docker-compose.yml \
+    -f docker-compose.postgres.yml \
+    -f docker-compose.override.yml \
+    config
+
+  docker compose \
+    -f docker-compose.yml \
+    -f docker-compose.postgres.yml \
+    -f docker-compose.override.yml \
+    up -d --build
   ```
 
 > **安全警告**：切勿在不可信网络中使用 `--forwarded-allow-ips=*`（允许任意来源伪造 `X-Forwarded-Proto` / `X-Forwarded-For`）。请始终只填写实际反向代理 IP 或对应的 Docker 网桥网关 IP。

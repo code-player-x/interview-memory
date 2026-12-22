@@ -454,6 +454,8 @@ async function check() {
   assert.equal(settingsCalls.length, 1, 'rapid double saveSettings must send only 1 POST request');
   assert.equal(settingsCalls[0].options.method, 'POST');
   assert.equal(sandbox.document.getElementById('saveSettings').disabled, true);
+  assert.equal(sandbox.document.getElementById('setEmail').disabled, true, 'form controls must be frozen during save');
+  assert.equal(sandbox.document.getElementById('setScheduleMode').disabled, true);
   assert.equal(sandbox.document.getElementById('setMsg').textContent, '保存中…');
 
   // Re-entering settings tab while POST is in flight must not send stale GET or overwrite form
@@ -465,6 +467,7 @@ async function check() {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(settingsCalls.length, 2, 'saveSettings should reload confirmed server settings after POST');
   assert.equal(settingsCalls[1].url, '/api/settings');
+  assert.equal(sandbox.document.getElementById('setEmail').disabled, true, 'form controls stay frozen during confirm GET');
   settingsCalls[1].resolve(response({
     email: 'new@example.com', push_time: '08:30', ebbinghaus_steps: '1,2,4',
     app_base_url: 'http://localhost:8000', schedule_mode: 'sm2',
@@ -473,6 +476,24 @@ async function check() {
   assert.equal(sandbox.document.getElementById('setEmail').value, 'new@example.com');
   assert.equal(sandbox.document.getElementById('setMsg').textContent, '已保存');
   assert.equal(sandbox.document.getElementById('saveSettings').disabled, false);
+  assert.equal(sandbox.document.getElementById('setEmail').disabled, false);
+
+  // P2-01: POST succeeds, but confirmation GET fails (503) -> must NOT claim "已保存"
+  settingsCalls.length = 0;
+  sandbox.document.getElementById('setEmail').value = 'saved@example.com';
+  const saveReloadFail = run('saveSettings()');
+  assert.equal(settingsCalls.length, 1);
+  assert.equal(sandbox.document.getElementById('setEmail').disabled, true);
+  settingsCalls[0].resolve(response({}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settingsCalls.length, 2);
+  settingsCalls[1].resolve({ ok: false, status: 503, json: async () => ({ detail: 'temporary outage' }) });
+  await saveReloadFail;
+  assert.notEqual(sandbox.document.getElementById('setMsg').textContent, '已保存', 'reload failure must not display 已保存');
+  assert.match(sandbox.document.getElementById('setMsg').textContent, /重新加载确认失败/);
+  assert.equal(sandbox.document.getElementById('saveSettings').disabled, false);
+  assert.equal(sandbox.document.getElementById('setEmail').disabled, false);
+  assert.equal(sandbox.document.getElementById('setEmail').value, 'saved@example.com');
 
   // Stale GET started before POST finishes late -> must not overwrite newer saved state
   settingsCalls.length = 0;

@@ -156,25 +156,104 @@ def test_rename_category_preserves_meta_under_case_insensitive_same_row(isolated
         assert row.icon == "☕"
 
 
-def test_pdf_export_supports_filters_and_direct_binary_download(isolated_api):
-    """P2-10: Filtered PDF export with download=true returns binary PDF directly without shared file."""
+def test_pdf_export_supports_filters_and_direct_binary_download(isolated_api, monkeypatch):
+    """P2-10 & P3-01: Filtered PDF export renders only matching questions, supports empty filters, and isolates downloads."""
     client, sessions, _engine = isolated_api
-    q1 = client.post("/api/questions/import", json={"category": "Redis", "question_text": "Redis 题"}).json()["id"]
-    q2 = client.post("/api/questions/import", json={"category": "MySQL", "question_text": "MySQL 题"}).json()["id"]
+    q1 = client.post("/api/questions/import", json={
+        "category": "Redis", "question_text": "REDIS_REVIEWING_Q1", "reference_answer": "Redis 复习答案",
+    }).json()["id"]
+    q2 = client.post("/api/questions/import", json={
+        "category": "Redis", "question_text": "REDIS_MASTERED_Q2", "reference_answer": "Redis 已掌握答案",
+    }).json()["id"]
+    q3 = client.post("/api/questions/import", json={
+        "category": "MySQL", "question_text": "MYSQL_REVIEWING_Q3", "reference_answer": "MySQL 复习答案",
+    }).json()["id"]
     with sessions() as db:
         db.add_all([
-            models.WrongBook(question_id=q1, wrong_count=2, mastery="reviewing", last_user_answer="错1"),
-            models.WrongBook(question_id=q2, wrong_count=1, mastery="mastered", last_user_answer="错2"),
+            models.WrongBook(
+                question_id=q1, wrong_count=3, mastery="reviewing",
+                last_user_answer="错1", error_reason="缓存击穿",
+            ),
+            models.WrongBook(
+                question_id=q2, wrong_count=2, mastery="mastered",
+                last_user_answer="错2", error_reason="缓存穿透",
+            ),
+            models.WrongBook(
+                question_id=q3, wrong_count=1, mastery="reviewing",
+                last_user_answer="错3", error_reason="索引失效",
+            ),
         ])
         db.commit()
 
-    direct = client.get("/api/wrong-book/export-pdf", params={
+    rendered_batches: list[list[str]] = []
+    real_pdf_cls = appmod.PDF
+
+    class RecordingPDF(real_pdf_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._captured: list[str] = []
+            rendered_batches.append(self._captured)
+
+        def cell(self, *args, **kwargs):
+            text_val = kwargs.get("text") if "text" in kwargs else (args[2] if len(args) > 2 else "")
+            if text_val:
+                self._captured.append(str(text_val))
+            return super().cell(*args, **kwargs)
+
+        def multi_cell(self, *args, **kwargs):
+            text_val = kwargs.get("text") if "text" in kwargs else (args[2] if len(args) > 2 else "")
+            if text_val:
+                self._captured.append(str(text_val))
+            return super().multi_cell(*args, **kwargs)
+
+    monkeypatch.setattr(appmod, "PDF", RecordingPDF)
+
+    # 1) Category + only_reviewing filter returns only REDIS_REVIEWING_Q1.
+    r_redis_rev = client.get("/api/wrong-book/export-pdf", params={
         "category": "Redis", "only_reviewing": "true", "download": "true",
     })
-    assert direct.status_code == 200
-    assert direct.headers["content-type"] == "application/pdf"
-    assert "no-store" in direct.headers.get("cache-control", "")
-    assert direct.content.startswith(b"%PDF")
+    assert r_redis_rev.status_code == 200
+    assert r_redis_rev.headers["content-type"] == "application/pdf"
+    assert "no-store" in r_redis_rev.headers.get("cache-control", "")
+    assert r_redis_rev.content.startswith(b"%PDF")
+    batch1 = "\n".join(rendered_batches[-1])
+    assert "REDIS_REVIEWING_Q1" in batch1
+    assert "REDIS_MASTERED_Q2" not in batch1
+    assert "MYSQL_REVIEWING_Q3" not in batch1
+
+    # 2) Category without only_reviewing includes both Redis reviewing & mastered, excludes MySQL.
+    r_redis_all = client.get("/api/wrong-book/export-pdf", params={
+        "category": "Redis", "only_reviewing": "false", "download": "true",
+    })
+    assert r_redis_all.status_code == 200 and r_redis_all.content.startswith(b"%PDF")
+    batch2 = "\n".join(rendered_batches[-1])
+    assert "REDIS_REVIEWING_Q1" in batch2
+    assert "REDIS_MASTERED_Q2" in batch2
+    assert "MYSQL_REVIEWING_Q3" not in batch2
+
+    # 3) error_reason filter isolates MYSQL_REVIEWING_Q3 and differs from Redis PDF payload.
+    r_mysql = client.get("/api/wrong-book/export-pdf", params={
+        "error_reason": "索引失效", "download": "true",
+    })
+    assert r_mysql.status_code == 200 and r_mysql.content.startswith(b"%PDF")
+    batch3 = "\n".join(rendered_batches[-1])
+    assert "MYSQL_REVIEWING_Q3" in batch3
+    assert "REDIS_REVIEWING_Q1" not in batch3
+    assert r_mysql.content != r_redis_rev.content
+
+    # 4) Empty filter renders zero questions in both binary and JSON modes.
+    r_empty_bin = client.get("/api/wrong-book/export-pdf", params={
+        "category": "不存在的分类", "download": "true",
+    })
+    assert r_empty_bin.status_code == 200 and r_empty_bin.content.startswith(b"%PDF")
+    batch4 = "\n".join(rendered_batches[-1])
+    assert "第 1 题" not in batch4
+    assert "REDIS_REVIEWING_Q1" not in batch4
+    assert "MYSQL_REVIEWING_Q3" not in batch4
+
+    r_empty_json = client.get("/api/wrong-book/export-pdf", params={"category": "不存在的分类"})
+    assert r_empty_json.status_code == 200
+    assert r_empty_json.json()["count"] == 0
 
 
 def test_random_question_dialect_uses_rand_on_mysql_and_random_elsewhere():

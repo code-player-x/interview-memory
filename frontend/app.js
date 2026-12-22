@@ -2164,12 +2164,18 @@ function formatDate(d) {
 // ---------------- 设置 ----------------
 let settingsRequest = 0;
 let settingsSaving = false;
+const SETTINGS_CONTROL_IDS = ["setEmail", "setPush", "setSteps", "setBase", "setScheduleMode", "saveSettings"];
+function setSettingsFormDisabled(disabled) {
+  for (const id of SETTINGS_CONTROL_IDS) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  }
+}
 async function loadSettings() {
   if (settingsSaving) return false;
   const request = ++settingsRequest;
   let s = {};
-  const save = document.getElementById("saveSettings");
-  save.disabled = true;
+  setSettingsFormDisabled(true);
   try { s = await requestJson("/api/settings"); } catch (e) {
     if (request !== settingsRequest || settingsSaving) return false;
     document.getElementById("setMsg").textContent = "设置加载失败：" + e.message + "。请重新进入本页重试。";
@@ -2183,12 +2189,11 @@ async function loadSettings() {
   const modeEl = document.getElementById("setScheduleMode");
   if (modeEl) modeEl.value = s.schedule_mode === "sm2" ? "sm2" : "ebbinghaus";
   document.getElementById("setMsg").textContent = "";
-  save.disabled = false;
+  setSettingsFormDisabled(false);
   return true;
 }
 async function saveSettings() {
   if (settingsSaving) return;
-  const save = document.getElementById("saveSettings");
   const msg = document.getElementById("setMsg");
   const modeEl = document.getElementById("setScheduleMode");
   const payload = {
@@ -2200,7 +2205,7 @@ async function saveSettings() {
   };
   settingsSaving = true;
   const request = ++settingsRequest;
-  save.disabled = true;
+  setSettingsFormDisabled(true);
   msg.textContent = "保存中…";
   try {
     const response = await fetch("/api/settings", {
@@ -2213,17 +2218,21 @@ async function saveSettings() {
     settingsSaving = false;
     if (request === settingsRequest) {
       const expectedAfterReload = request + 1;
-      await loadSettings();
+      const loaded = await loadSettings();
       if (settingsRequest === expectedAfterReload) {
-        msg.textContent = "已保存";
-        save.disabled = false;
+        if (loaded) {
+          msg.textContent = "已保存";
+        } else {
+          msg.textContent = "设置已提交，但重新加载确认失败，请刷新页面核对最新配置。";
+        }
+        setSettingsFormDisabled(false);
       }
     }
   } catch (e) {
     settingsSaving = false;
     if (request === settingsRequest) {
       msg.textContent = "保存失败：" + (e.message || "请检查后端服务");
-      save.disabled = false;
+      setSettingsFormDisabled(false);
     }
   }
 }
