@@ -2112,15 +2112,19 @@ async function loadSettings() {
   document.getElementById("setPush").value = s.push_time || "09:00";
   document.getElementById("setSteps").value = s.ebbinghaus_steps || "1,2,4,7,15,30,60";
   document.getElementById("setBase").value = s.app_base_url || "";
+  const modeEl = document.getElementById("setScheduleMode");
+  if (modeEl) modeEl.value = s.schedule_mode === "sm2" ? "sm2" : "ebbinghaus";
   document.getElementById("setMsg").textContent = "";
   save.disabled = false;
 }
 async function saveSettings() {
+  const modeEl = document.getElementById("setScheduleMode");
   const payload = {
     email: document.getElementById("setEmail").value,
     push_time: document.getElementById("setPush").value,
     ebbinghaus_steps: document.getElementById("setSteps").value,
-    app_base_url: document.getElementById("setBase").value
+    app_base_url: document.getElementById("setBase").value,
+    schedule_mode: modeEl ? modeEl.value : "ebbinghaus"
   };
   try {
     const response = await fetch("/api/settings", {

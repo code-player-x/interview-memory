@@ -57,3 +57,58 @@ def test_smtp_uses_bounded_network_timeout(monkeypatch, use_ssl):
     monkeypatch.setattr(emailer.smtplib, "SMTP", FakeSMTP)
     assert emailer.send_review_email("reader@example.com", []) is True
     assert opened == [("smtp.invalid", 30)]
+
+
+def test_review_email_uses_explicit_review_date_and_converts_utc_wrong_time(monkeypatch):
+    from datetime import date, datetime, timezone
+
+    review_day = date(2026, 11, 18)
+    utc_wrong = datetime(2026, 11, 17, 16, 30, 0)  # naive UTC
+    expected_local_day = utc_wrong.replace(tzinfo=timezone.utc).astimezone().date().isoformat()
+    body = emailer.render_review_email(
+        [{
+            "category": "网络",
+            "question_text": "TCP 三次握手？",
+            "reference_answer": "SYN, SYN-ACK, ACK",
+            "last_user_answer": "两次",
+            "first_wrong_at": utc_wrong,
+            "wrong_count": 3,
+        }],
+        "http://localhost:8000/",
+        review_date=review_day,
+    )
+    assert "2026-11-18" in body
+    assert f"上次错误：{expected_local_day}" in body
+
+    captured = []
+
+    class CaptureSMTP:
+        def __init__(self, host, port, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, *args):
+            pass
+
+        def sendmail(self, sender, recipients, msg):
+            captured.append(msg)
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.invalid")
+    monkeypatch.setenv("SMTP_USER", "test@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "test-only-placeholder")
+    monkeypatch.setenv("SMTP_USE_SSL", "1")
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", CaptureSMTP)
+    assert emailer.send_review_email("reader@example.com", [{"question_text": "Q"}], "http://localhost:8000", review_day)
+    from email import message_from_string
+    from email.header import decode_header
+    parsed = message_from_string(captured[0])
+    decoded_subject = "".join(
+        part.decode(enc or "utf-8") if isinstance(part, bytes) else part
+        for part, enc in decode_header(parsed["Subject"])
+    )
+    assert "2026-11-18" in decoded_subject

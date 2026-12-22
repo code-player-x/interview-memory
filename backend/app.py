@@ -32,7 +32,11 @@ from .db import init_db, get_db, Base
 from . import article_navigation, models
 from .judge import judge
 from .scheduler import start_scheduler
-from .ebbinghaus import get_steps, next_review_for_stage, advance_stage, is_mastered
+from .ebbinghaus import (
+    DEFAULT_EASE_FACTOR, VALID_SCHEDULE_MODES, advance_stage, get_steps,
+    is_mastered, next_review_after_days, next_review_for_stage,
+    normalize_schedule_mode, sm2_next,
+)
 from .todo_routes import router as todo_router
 from .learning import _update_wrong_book, _ensure_review_schedule
 from .idempotency import begin_request, finish_request, judge_with_lease, release_request
@@ -356,6 +360,7 @@ class AnswerIn(BaseModel):
 
 class ReviewFeedback(BaseModel):
     remembered: bool = True
+    quality: Optional[int] = Field(default=None, ge=0, le=5)
     expected_stage: Optional[int] = None
     expected_review_count: Optional[int] = None
 
@@ -365,6 +370,7 @@ class SettingsIn(BaseModel):
     push_time: str = "09:00"
     ebbinghaus_steps: str = "1,2,4,7,15,30,60"
     app_base_url: str = DEFAULT_APP_BASE_URL
+    schedule_mode: Optional[str] = None
 
 
 class QuestionOut(BaseModel):
@@ -460,6 +466,7 @@ _DEFAULT_SETTINGS = {
     "push_time": "09:00",
     "ebbinghaus_steps": "1,2,4,7,15,30,60",
     "app_base_url": DEFAULT_APP_BASE_URL,
+    "schedule_mode": "ebbinghaus",
 }
 
 
@@ -513,8 +520,8 @@ def _tag_filter(query, tags: str):
 _PUSH_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
-def _validated_schedule_settings(payload: SettingsIn) -> tuple[str, str]:
-    """验证设置输入，并返回标准化的 (HH:MM, steps)；失败时绝不改数据库。"""
+def _validated_schedule_settings(payload: SettingsIn) -> tuple[str, str, Optional[str]]:
+    """验证设置输入，并返回标准化的 (HH:MM, steps, schedule_mode)；失败时绝不改数据库。"""
     push_time = (payload.push_time or "").strip()
     if not _PUSH_TIME_RE.fullmatch(push_time):
         raise HTTPException(status_code=422, detail="push_time 必须是 HH:MM（00:00–23:59）")
@@ -530,7 +537,13 @@ def _validated_schedule_settings(payload: SettingsIn) -> tuple[str, str]:
     if (len(steps) > MAX_REVIEW_STAGES or any(step <= 0 or step > MAX_REVIEW_DAYS for step in steps)
             or any(a >= b for a, b in zip(steps, steps[1:]))):
         raise HTTPException(status_code=422, detail=f"复习间隔须严格递增，每个间隔为1至{MAX_REVIEW_DAYS}天，最多{MAX_REVIEW_STAGES}阶段")
-    return push_time, ",".join(str(step) for step in steps)
+    schedule_mode = None
+    if payload.schedule_mode is not None:
+        normalized_mode = payload.schedule_mode.strip().lower()
+        if normalized_mode not in VALID_SCHEDULE_MODES:
+            raise HTTPException(status_code=422, detail="schedule_mode 必须是 ebbinghaus 或 sm2")
+        schedule_mode = normalized_mode
+    return push_time, ",".join(str(step) for step in steps), schedule_mode
 
 
 def _increment_activity(db: Session, is_correct: Optional[bool], day: Optional[date] = None):
@@ -1488,22 +1501,41 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     rs = db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == question_id).first()
     if not rs:
         raise HTTPException(status_code=404, detail="无复习计划")
-    steps = get_steps(get_settings(db).ebbinghaus_steps)
+    setting = get_settings(db)
+    mode = normalize_schedule_mode(setting.schedule_mode)
+    steps = get_steps(setting.ebbinghaus_steps)
 
     previous_stage, previous_count = rs.stage or 1, rs.review_count or 0
     if ((payload.expected_stage is not None and payload.expected_stage != previous_stage)
             or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)):
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
-    stage = advance_stage(previous_stage, payload.remembered, steps)
     now = utcnow_naive()
-    status = "done" if is_mastered(stage, steps) else "pending"
-    next_at = rs.next_review_at if status == "done" else next_review_for_stage(stage, steps, base=now)
+    update_values = {"review_count": previous_count + 1, "last_reviewed_at": now}
+    if mode == "sm2":
+        quality = payload.quality if payload.quality is not None else (4 if payload.remembered else 1)
+        prev_reps = max(0, previous_stage - 1) if rs.status != "done" else 0
+        prev_interval = rs.interval_days or 0
+        prev_ef = rs.ease_factor if rs.ease_factor is not None else DEFAULT_EASE_FACTOR
+        new_reps, new_interval, new_ef = sm2_next(prev_reps, prev_interval, prev_ef, quality)
+        stage = new_reps + 1
+        status = "pending"
+        next_at = next_review_after_days(new_interval, base=now)
+        update_values.update({
+            "stage": stage, "status": status, "next_review_at": next_at,
+            "interval_days": new_interval, "ease_factor": new_ef,
+        })
+    else:
+        remembered = payload.remembered if payload.quality is None else (payload.quality >= 3)
+        stage = advance_stage(previous_stage, remembered, steps)
+        status = "done" if is_mastered(stage, steps) else "pending"
+        next_at = rs.next_review_at if status == "done" else next_review_for_stage(stage, steps, base=now)
+        update_values.update({"stage": stage, "status": status, "next_review_at": next_at})
+
     changed = db.query(models.ReviewSchedule).filter(
         models.ReviewSchedule.id == rs.id,
         func.coalesce(models.ReviewSchedule.stage, 1) == previous_stage,
         func.coalesce(models.ReviewSchedule.review_count, 0) == previous_count,
-    ).update({"stage": stage, "review_count": previous_count + 1, "last_reviewed_at": now,
-              "status": status, "next_review_at": next_at}, synchronize_session=False)
+    ).update(update_values, synchronize_session=False)
     if not changed:
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
     db.refresh(rs)
@@ -1513,8 +1545,15 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         wb.mastery = "mastered" if status == "done" else "reviewing"
         wb.updated_at = rs.last_reviewed_at
     db.commit()
-    return {"stage": rs.stage, "status": rs.status,
-            "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else ""}
+    result = {
+        "stage": rs.stage, "status": rs.status,
+        "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else "",
+        "schedule_mode": mode,
+    }
+    if mode == "sm2":
+        result["interval_days"] = rs.interval_days
+        result["ease_factor"] = rs.ease_factor
+    return result
 
 
 # ----------------------------- 设置 -----------------------------
@@ -1523,18 +1562,21 @@ def read_settings(db: Session = Depends(get_db)):
     s = get_settings(db)
     db.commit()
     return {"email": s.email, "push_time": s.push_time,
-            "ebbinghaus_steps": s.ebbinghaus_steps, "app_base_url": s.app_base_url}
+            "ebbinghaus_steps": s.ebbinghaus_steps, "app_base_url": s.app_base_url,
+            "schedule_mode": normalize_schedule_mode(s.schedule_mode)}
 
 
 @app.post("/api/settings", summary="更新设置")
 def update_settings(payload: SettingsIn, db: Session = Depends(get_db)):
     # 先验证，再读取/创建 Settings 行；错误输入不会写入半截配置。
-    push_time, steps = _validated_schedule_settings(payload)
+    push_time, steps, schedule_mode = _validated_schedule_settings(payload)
     s = get_settings(db)
     s.email = payload.email
     s.push_time = push_time
     s.ebbinghaus_steps = steps
     s.app_base_url = (payload.app_base_url or DEFAULT_APP_BASE_URL).strip()
+    if schedule_mode is not None:
+        s.schedule_mode = schedule_mode
     db.commit()
     # 调度器每分钟读取持久化时间，无需为当前 worker 改写 cron。
     return {"status": "updated"}

@@ -17,6 +17,7 @@ from .db import SessionLocal
 from . import models
 from .emailer import send_review_email
 from .scheduler_models import DailyReviewDelivery
+from .timeutil import utcnow_naive
 
 logger = logging.getLogger(__name__)
 
@@ -125,12 +126,12 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
             db.rollback()
             return 0
         try:
-            sent = send_review_email(recipient, items, base_url)
+            sent = send_review_email(recipient, items, base_url, local_now.date())
         except Exception:
             sent = False
             logger.exception("Daily review SMTP attempt raised an error")
         claim.status = "sent" if sent else "unknown"
-        claim.finished_at = datetime.utcnow()
+        claim.finished_at = utcnow_naive()
         db.commit()
         if not sent:
             logger.warning("Daily review SMTP outcome unconfirmed; daily claim retained to prevent duplicates")

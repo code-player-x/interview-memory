@@ -317,6 +317,16 @@
             <div><label for="setSteps">复习间隔（天，用逗号分隔）</label><input id="setSteps" placeholder="1,2,4,7,15,30,60"></div>
             <div><label for="setBase">邮件中的网站地址</label><input id="setBase" type="url" placeholder="http://localhost:8000"></div>
           </div>
+          <div class="row">
+            <div>
+              <label for="setScheduleMode">复习调度策略</label>
+              <select id="setScheduleMode">
+                <option value="ebbinghaus">固定艾宾浩斯间隔（默认）</option>
+                <option value="sm2">SM-2 动态间隔</option>
+              </select>
+            </div>
+            <div></div>
+          </div>
           <div style="margin-top:16px">
             <button class="btn" id="saveSettings">保存设置</button>
             <span id="setMsg" class="muted" role="status" style="margin-left:10px"></span>

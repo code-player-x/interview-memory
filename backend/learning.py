@@ -58,7 +58,8 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
         (db.query(models.ReviewSchedule)
            .filter(models.ReviewSchedule.question_id == question_id,
                    models.ReviewSchedule.status == "done")
-           .update({"stage": 1, "status": "pending", "next_review_at": next_review_at},
+           .update({"stage": 1, "status": "pending", "next_review_at": next_review_at,
+                    "interval_days": 0},
                    synchronize_session=False))
         return
     try:
@@ -69,6 +70,8 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
                 next_review_at=next_review_at,
                 review_count=0,
                 status="pending",
+                ease_factor=2.5,
+                interval_days=0,
             ))
             db.flush()
     except IntegrityError:

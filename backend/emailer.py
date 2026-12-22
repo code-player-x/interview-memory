@@ -4,21 +4,28 @@
 """
 import os
 import smtplib
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from email.mime.text import MIMEText
 from typing import Iterable, Mapping, Optional
 
 
 def _format_date(value) -> str:
-    if isinstance(value, (datetime, date)):
-        return value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
+    if isinstance(value, datetime):
+        aware = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return aware.astimezone().date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
     return str(value or "未知")
 
 
-def render_review_email(items: Iterable[Mapping], heatmap_link: str) -> str:
-    """用固定纯文本模板渲染当天的待复习题目。"""
+def render_review_email(
+    items: Iterable[Mapping],
+    heatmap_link: str,
+    review_date: Optional[date] = None,
+) -> str:
+    """用固定纯文本模板渲染当天的待复习题目（绝不经由 Agent 生成）。"""
     rows = list(items)
-    today = date.today().isoformat()
+    today = (review_date or date.today()).isoformat()
     lines = [
         f"早上好 👋 根据艾宾浩斯遗忘曲线，今天有 {len(rows)} 道题到了复习时间（{today}）：",
         "",
@@ -47,6 +54,7 @@ def send_review_email(
     to_email: str,
     items: Iterable[Mapping],
     heatmap_link: Optional[str] = None,
+    review_date: Optional[date] = None,
 ) -> bool:
     """发送固定复习邮件；缺少 SMTP 配置或发送失败时安全返回 False。"""
     host = os.getenv("SMTP_HOST")
@@ -63,8 +71,9 @@ def send_review_email(
     use_ssl = os.getenv("SMTP_USE_SSL", "1").strip().lower() not in {"0", "false", "no"}
     rows = list(items)
     base_url = (heatmap_link or os.getenv("APP_BASE_URL", "http://localhost:8000")).rstrip("/")
-    message = MIMEText(render_review_email(rows, base_url), "plain", "utf-8")
-    message["Subject"] = f"【八股文复习】今天有 {len(rows)} 道错题待巩固（{date.today().isoformat()}）"
+    day_label = (review_date or date.today()).isoformat()
+    message = MIMEText(render_review_email(rows, base_url, review_date=review_date), "plain", "utf-8")
+    message["Subject"] = f"【八股文复习】今天有 {len(rows)} 道错题待巩固（{day_label}）"
     message["From"] = user
     message["To"] = to_email
 
