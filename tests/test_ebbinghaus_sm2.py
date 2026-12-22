@@ -251,3 +251,114 @@ def test_sm2_initial_schedule_from_answer_ignores_long_ebbinghaus_steps(sm2_api)
         assert rs.schedule_mode == "sm2"
         assert rs.next_review_at <= before + timedelta(days=1, minutes=5)
         assert rs.next_review_at >= before + timedelta(hours=23)
+
+
+def test_legacy_42e43ba_sm2_upgrade_preserves_state_and_handles_hybrid_idempotently(tmp_path, monkeypatch):
+    """P1-02: Upgrading from 42e43ba preserves active SM-2 state, resets ambiguous hybrids, and is idempotent."""
+    db_path = tmp_path / "legacy_42e43ba.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript("""
+            CREATE TABLE questions (
+                id INTEGER PRIMARY KEY, platform VARCHAR(50), category VARCHAR(100),
+                tags TEXT, difficulty INTEGER, question_text TEXT NOT NULL,
+                reference_answer TEXT, created_at DATETIME, images TEXT, keywords TEXT DEFAULT ''
+            );
+            INSERT INTO questions (id, platform, category, question_text, reference_answer) VALUES
+                (1, 'manual', '算法', 'Q1 真实 SM-2 题', '答案1'),
+                (2, 'manual', '算法', 'Q2 混合歧义题', '答案2'),
+                (3, 'manual', '算法', 'Q3 艾宾浩斯题', '答案3'),
+                (4, 'manual', '算法', 'Q4 未复习 SM-2 题', '答案4');
+
+            CREATE TABLE settings (
+                id INTEGER PRIMARY KEY, email VARCHAR(200), push_time VARCHAR(10),
+                ebbinghaus_steps TEXT, app_base_url VARCHAR(200),
+                schedule_mode VARCHAR(20) DEFAULT 'ebbinghaus'
+            );
+            INSERT INTO settings VALUES (1, 'u@example.com', '09:00', '1,2,4,7,15,30,60', 'http://localhost:8000', 'sm2');
+
+            CREATE TABLE wrong_book (
+                id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE,
+                first_wrong_at DATETIME, wrong_count INTEGER, last_user_answer TEXT,
+                error_reason TEXT, mastery VARCHAR(20), updated_at DATETIME
+            );
+            INSERT INTO wrong_book (id, question_id, wrong_count, mastery) VALUES
+                (1, 1, 1, 'reviewing'),
+                (2, 2, 1, 'reviewing'),
+                (3, 3, 1, 'reviewing'),
+                (4, 4, 1, 'learning');
+
+            CREATE TABLE review_schedule (
+                id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE,
+                stage INTEGER, next_review_at DATETIME, last_reviewed_at DATETIME,
+                review_count INTEGER, status VARCHAR(20),
+                ease_factor FLOAT DEFAULT 2.5, interval_days INTEGER DEFAULT 0
+            );
+            INSERT INTO review_schedule
+                (id, question_id, stage, next_review_at, last_reviewed_at, review_count, status, ease_factor, interval_days)
+            VALUES
+                (1, 1, 4, '2026-01-01 00:00:00', '2025-12-17 00:00:00', 3, 'pending', 2.5, 15),
+                (2, 2, 8, '2026-01-01 00:00:00', '2025-12-30 00:00:00', 7, 'pending', 2.5, 2),
+                (3, 3, 5, '2026-01-01 00:00:00', '2025-12-25 00:00:00', 4, 'pending', 2.5, 0),
+                (4, 4, 1, '2026-01-01 00:00:00', NULL, 0, 'pending', 2.5, 0);
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    engine = create_engine("sqlite:///" + db_path.as_posix(), connect_args={"check_same_thread": False})
+    monkeypatch.setattr(database, "engine", engine)
+    try:
+        database.init_db()
+        database.init_db()  # Must be strictly idempotent.
+
+        with sqlite3.connect(db_path) as check:
+            rows = check.execute(
+                "SELECT question_id, stage, review_count, status, ease_factor, interval_days, "
+                "schedule_mode, sm2_repetitions, version "
+                "FROM review_schedule ORDER BY question_id"
+            ).fetchall()
+        assert rows == [
+            # Q1: clean SM-2 preserved (reps=stage-1=3, interval=15, EF=2.5)
+            (1, 4, 3, "pending", 2.5, 15, "sm2", 3, 0),
+            # Q2: ambiguous hybrid conservatively reset while preserving review_count=7
+            (2, 1, 7, "pending", 2.5, 0, "sm2", 0, 0),
+            # Q3: pure Ebbinghaus row stays ebbinghaus (never conflated with SM-2)
+            (3, 5, 4, "pending", 2.5, 0, "ebbinghaus", 0, 0),
+            # Q4: unreviewed plan under global sm2 becomes sm2 with reps=0
+            (4, 1, 0, "pending", 2.5, 0, "sm2", 0, 0),
+        ]
+
+        sessions = sessionmaker(bind=engine, autoflush=False)
+
+        def dependency():
+            with sessions() as db:
+                yield db
+
+        appmod.app.dependency_overrides[get_db] = dependency
+        try:
+            with TestClient(appmod.app) as client:
+                # Continuing Q1 under SM-2 yields round(15 * 2.5) = 38 days instead of resetting to 1 day.
+                r1 = client.post("/api/review/1", json={"remembered": True, "quality": 4})
+                assert r1.status_code == 200
+                d1 = r1.json()
+                assert d1["schedule_mode"] == "sm2"
+                assert d1["interval_days"] == 38
+                assert d1["sm2_repetitions"] == 4
+                assert d1["stage"] == 5
+                assert d1["status"] == "pending"
+
+                # Switching back to short Ebbinghaus after upgrade must NOT jump Q1/Q2 straight to done.
+                cur_settings = client.get("/api/settings").json()
+                assert client.post("/api/settings", json={
+                    **cur_settings, "schedule_mode": "ebbinghaus", "ebbinghaus_steps": "1,3",
+                }).status_code == 200
+                r1_eb = client.post("/api/review/1", json={"remembered": True}).json()
+                assert r1_eb["schedule_mode"] == "ebbinghaus"
+                assert r1_eb["stage"] == 2
+                assert r1_eb["status"] == "pending"
+        finally:
+            appmod.app.dependency_overrides.pop(get_db, None)
+    finally:
+        engine.dispose()
+

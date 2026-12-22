@@ -247,11 +247,11 @@ def test_postgres_savepoint_recovery_when_index_already_exists(pg_isolated_engin
     real_has_unique = db_mod._has_unique_question_index
     calls = {"wrong_book": 0}
 
-    def racy_has_unique(table_name: str) -> bool:
+    def racy_has_unique(table_name: str, bind=None) -> bool:
         if table_name == "wrong_book" and calls["wrong_book"] == 0:
             calls["wrong_book"] += 1
             return False
-        return real_has_unique(table_name)
+        return real_has_unique(table_name, bind=bind)
 
     real_text = db_mod.text
 
@@ -272,6 +272,69 @@ def test_postgres_savepoint_recovery_when_index_already_exists(pg_isolated_engin
             "SELECT question_id, stage, review_count, status FROM review_schedule"
         )).all()
         assert rs_rows == [(42, 1, 1, "pending")]
+
+
+def test_postgres_42e43ba_sm2_upgrade_and_same_name_index_collision(pg_isolated_engine, monkeypatch):
+    """P1-02 & P1-04 on real PostgreSQL: preserve 42e43ba SM-2 state and reject non-unique index collision."""
+    scoped_engine, _schema = pg_isolated_engine
+    with scoped_engine.begin() as conn:
+        conn.execute(text("""
+            CREATE TABLE settings (
+                id INTEGER PRIMARY KEY, email VARCHAR(200), push_time VARCHAR(10),
+                ebbinghaus_steps TEXT, app_base_url VARCHAR(200),
+                schedule_mode VARCHAR(20) DEFAULT 'ebbinghaus'
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO settings (id, email, push_time, ebbinghaus_steps, app_base_url, schedule_mode)
+            VALUES (1, 'pg@example.com', '09:00', '1,2,4,7,15,30,60', 'http://localhost:8000', 'sm2')
+        """))
+        conn.execute(text("""
+            CREATE TABLE wrong_book (
+                id SERIAL PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE,
+                first_wrong_at TIMESTAMP, wrong_count INTEGER, last_user_answer TEXT,
+                error_reason TEXT, mastery VARCHAR(20), updated_at TIMESTAMP
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE review_schedule (
+                id SERIAL PRIMARY KEY, question_id INTEGER NOT NULL,
+                stage INTEGER, next_review_at TIMESTAMP, last_reviewed_at TIMESTAMP,
+                review_count INTEGER, status VARCHAR(20),
+                ease_factor FLOAT DEFAULT 2.5, interval_days INTEGER DEFAULT 0
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO review_schedule
+                (id, question_id, stage, next_review_at, last_reviewed_at, review_count, status, ease_factor, interval_days)
+            VALUES
+                (1, 5, 4, '2026-01-01 00:00:00', NULL, 3, 'pending', 2.5, 15),
+                (2, 5, 4, '2026-01-02 00:00:00', NULL, 3, 'pending', 2.5, 15)
+        """))
+        # Colliding same-name non-unique index must cause init_db() to fail and roll back dedupe.
+        conn.execute(text(
+            "CREATE INDEX uq_review_schedule_question_id ON review_schedule (question_id)"
+        ))
+
+    monkeypatch.setattr(db_mod, "engine", scoped_engine)
+    with pytest.raises(RuntimeError, match="未能建立覆盖全部记录的 question_id 唯一索引"):
+        db_mod.init_db()
+    with scoped_engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM review_schedule WHERE question_id = 5")).scalar() == 2
+
+    # Drop the conflicting non-unique index, then init_db() twice -> dedupe succeeds and SM-2 state is preserved.
+    with scoped_engine.begin() as conn:
+        conn.execute(text("DROP INDEX uq_review_schedule_question_id"))
+        conn.execute(text("DELETE FROM review_schedule WHERE id = 2"))
+    db_mod.init_db()
+    db_mod.init_db()
+    assert db_mod._has_unique_question_index("review_schedule") is True
+    with scoped_engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT stage, interval_days, ease_factor, schedule_mode, sm2_repetitions "
+            "FROM review_schedule WHERE question_id = 5"
+        )).one()
+        assert row == (4, 15, 2.5, "sm2", 3)
 
 
 def test_postgres_sm2_review_feedback_and_pending_retry_recovery(pg_isolated_engine, monkeypatch):

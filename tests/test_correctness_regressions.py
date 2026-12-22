@@ -191,3 +191,57 @@ def test_random_question_dialect_uses_rand_on_mysql_and_random_elsewhere():
         session.get_bind.return_value.dialect.name = name
         compiled = str(appmod._random_order(session).compile(dialect=dialect_cls()))
         assert compiled.lower() == expected
+
+
+def test_sqlite_same_name_non_unique_and_partial_indexes_fail_and_rollback_dedupe(tmp_path, monkeypatch):
+    """P1-04: IF NOT EXISTS skipping a colliding non-unique or partial index must fail and roll back dedupe."""
+    import sqlite3
+    from backend import db as database
+
+    for label, index_ddl in [
+        ("non_unique", "CREATE INDEX uq_review_schedule_question_id ON review_schedule (question_id)"),
+        (
+            "partial_unique",
+            "CREATE UNIQUE INDEX uq_review_schedule_question_id ON review_schedule (question_id) "
+            "WHERE status = 'pending'",
+        ),
+    ]:
+        db_path = tmp_path / f"conflict_{label}.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(f"""
+                CREATE TABLE wrong_book (
+                    id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL,
+                    first_wrong_at DATETIME, wrong_count INTEGER, last_user_answer TEXT,
+                    error_reason TEXT, mastery VARCHAR(20), updated_at DATETIME
+                );
+                CREATE UNIQUE INDEX uq_wrong_book_question_id ON wrong_book (question_id);
+                CREATE TABLE review_schedule (
+                    id INTEGER PRIMARY KEY, question_id INTEGER NOT NULL,
+                    stage INTEGER, next_review_at DATETIME, last_reviewed_at DATETIME,
+                    review_count INTEGER, status VARCHAR(20)
+                );
+                INSERT INTO review_schedule
+                    (id, question_id, stage, next_review_at, last_reviewed_at, review_count, status)
+                VALUES
+                    (1, 9, 2, '2026-01-03 00:00:00', NULL, 1, 'pending'),
+                    (2, 9, 1, '2026-01-02 00:00:00', NULL, 0, 'done');
+                {index_ddl};
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        eng = create_engine("sqlite:///" + db_path.as_posix())
+        monkeypatch.setattr(database, "engine", eng)
+        try:
+            assert database._has_unique_question_index("review_schedule") is False
+            with pytest.raises(RuntimeError, match="未能建立覆盖全部记录的 question_id 唯一索引"):
+                database.init_db()
+            # Deduplication must have been rolled back intact!
+            with sqlite3.connect(db_path) as check:
+                count = check.execute("SELECT COUNT(*) FROM review_schedule WHERE question_id=9").fetchone()[0]
+            assert count == 2
+        finally:
+            eng.dispose()
+

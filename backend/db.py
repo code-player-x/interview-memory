@@ -97,14 +97,26 @@ def _ensure_column(table, column, definition):
             raise
 
 
-def _has_unique_question_index(table_name: str) -> bool:
-    """当前数据库是否已有覆盖 ``question_id`` 的单列唯一约束或索引。"""
-    inspector = inspect(engine)
+def _is_partial_or_expression_index(index: dict) -> bool:
+    """排除条件索引（partial index）或表达式索引，仅接受覆盖全表 question_id 的唯一索引。"""
+    if index.get("expressions"):
+        return True
+    options = index.get("dialect_options") or {}
+    return any(value is not None for key, value in options.items() if key.endswith("_where"))
+
+
+def _has_unique_question_index(table_name: str, bind=None) -> bool:
+    """当前数据库（或当前事务连接）是否已有覆盖全表 ``question_id`` 的单列唯一约束或索引。"""
+    inspector = inspect(bind if bind is not None else engine)
     for constraint in inspector.get_unique_constraints(table_name):
         if constraint.get("column_names") == ["question_id"]:
             return True
     for index in inspector.get_indexes(table_name):
-        if index.get("unique") and index.get("column_names") == ["question_id"]:
+        if (
+            index.get("unique")
+            and index.get("column_names") == ["question_id"]
+            and not _is_partial_or_expression_index(index)
+        ):
             return True
     return False
 
@@ -255,6 +267,12 @@ def _ensure_question_uniqueness():
             try:
                 with engine.begin() as connection:
                     connection.execute(text(ddl))
+                    if not _has_unique_question_index(table_name, bind=connection):
+                        raise RuntimeError(
+                            f"表 {table_name} 未能建立覆盖全部记录的 question_id 唯一索引"
+                            f"（可能存在同名非唯一或条件索引 {index_name}），"
+                            "请人工检查并清理冲突索引后重试。"
+                        )
             except SQLAlchemyError:
                 if not _has_unique_question_index(table_name):
                     raise
@@ -262,7 +280,7 @@ def _ensure_question_uniqueness():
 
     with engine.begin() as connection:
         for table_name in ("wrong_book", "review_schedule"):
-            if _has_unique_question_index(table_name):
+            if _has_unique_question_index(table_name, bind=connection):
                 continue
             # 已有唯一约束即无需再扫描历史数据；只在首次迁移时合并。
             if table_name == "wrong_book":
@@ -278,8 +296,84 @@ def _ensure_question_uniqueness():
                 else:
                     connection.execute(text(ddl))
             except SQLAlchemyError:
-                if not _has_unique_question_index(table_name):
+                if not _has_unique_question_index(table_name, bind=connection):
                     raise
+            if not _has_unique_question_index(table_name, bind=connection):
+                raise RuntimeError(
+                    f"表 {table_name} 未能建立覆盖全部记录的 question_id 唯一索引"
+                    f"（可能存在同名非唯一或条件索引 {index_name}），已回滚本次去重迁移，"
+                    "请人工检查并清理冲突索引后重试。"
+                )
+
+
+def _is_consistent_sm2_state(reps: int, interval_days: int) -> bool:
+    if reps in (0, 1):
+        return interval_days == 1
+    if reps == 2:
+        return interval_days == 6
+    return interval_days >= 6
+
+
+def _backfill_legacy_sm2_schedule():
+    """将 42e43ba 已有 SM-2 字段的旧库一次性回填到显式算法归属列。
+
+    42e43ba 已有 ``ease_factor``/``interval_days`` 但尚无 ``schedule_mode`` 与
+    ``sm2_repetitions``。该版本中固定艾宾浩斯从不写入 ``interval_days > 0``，
+    而 SM-2 每次反馈都会写入 ``interval_days >= 1``：
+    - ``interval_days > 0`` 且与 ``reps = max(stage - 1, 0)`` 一致的待复习记录：
+      明确属于 SM-2，保留间隔与 EF 并回填 ``schedule_mode='sm2', sm2_repetitions=reps``；
+    - ``interval_days > 0`` 但与 SM-2 间隔规律矛盾的混合切换历史记录（如旧版从固定高阶段
+      切到 SM-2 留下的 ``stage=8, interval_days=2``）：保守重置算法专属状态，保留累计复习次数；
+    - ``interval_days == 0`` 的未复习新计划（``stage=1, review_count=0, status!='done'``）：
+      若全局策略已为 ``sm2`` 则归属为 ``sm2``；
+    - 其余 ``interval_days == 0`` 的已推进记录保持 ``ebbinghaus``，避免把固定阶段误认成 SM-2。
+    """
+    with engine.begin() as connection:
+        global_mode = "ebbinghaus"
+        if inspect(connection).has_table("settings"):
+            global_mode_row = connection.execute(
+                text("SELECT schedule_mode FROM settings ORDER BY id LIMIT 1")
+            ).first()
+            if global_mode_row and global_mode_row[0] is not None:
+                global_mode = str(global_mode_row[0]).strip().lower()
+        rows = connection.execute(text(
+            "SELECT id, stage, review_count, status, ease_factor, interval_days "
+            "FROM review_schedule"
+        )).mappings().all()
+        for row in rows:
+            stage = max(1, _as_count(row["stage"], default=1))
+            review_count = _as_count(row["review_count"], default=0)
+            status = str(row["status"] or "pending")
+            interval_days = _as_count(row["interval_days"], default=0)
+            if interval_days > 0:
+                if status == "done":
+                    connection.execute(text(
+                        "UPDATE review_schedule "
+                        "SET schedule_mode='sm2', sm2_repetitions=0 "
+                        "WHERE id=:id"
+                    ), {"id": row["id"]})
+                    continue
+                reps = max(stage - 1, 0)
+                if _is_consistent_sm2_state(reps, interval_days):
+                    connection.execute(text(
+                        "UPDATE review_schedule "
+                        "SET schedule_mode='sm2', sm2_repetitions=:reps "
+                        "WHERE id=:id"
+                    ), {"id": row["id"], "reps": reps})
+                else:
+                    # 历史混合模式存在歧义：保守重置算法专属状态，保留 review_count/last_reviewed_at。
+                    connection.execute(text(
+                        "UPDATE review_schedule "
+                        "SET schedule_mode='sm2', stage=1, sm2_repetitions=0, "
+                        "interval_days=0, ease_factor=2.5 "
+                        "WHERE id=:id"
+                    ), {"id": row["id"]})
+            elif global_mode == "sm2" and status != "done" and stage == 1 and review_count == 0:
+                connection.execute(text(
+                    "UPDATE review_schedule "
+                    "SET schedule_mode='sm2', sm2_repetitions=0 "
+                    "WHERE id=:id"
+                ), {"id": row["id"]})
 
 
 def _ensure_settings_singleton():
@@ -324,6 +418,12 @@ def init_db():
             )
             if not already_exists or attempt == len(Base.metadata.tables):
                 raise
+    rs_cols_before = _column_names("review_schedule")
+    needs_legacy_sm2_backfill = (
+        "ease_factor" in rs_cols_before
+        and "interval_days" in rs_cols_before
+        and "schedule_mode" not in rs_cols_before
+    )
     keyword_type = "VARCHAR(4096)" if engine.dialect.name == "mysql" else "TEXT"
     _ensure_column("questions", "keywords", keyword_type + " DEFAULT ''")
     _ensure_column("judgment_retries", "question_text", "TEXT")
@@ -334,6 +434,8 @@ def init_db():
     _ensure_column("review_schedule", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
     _ensure_column("review_schedule", "sm2_repetitions", "INTEGER DEFAULT 0")
     _ensure_column("review_schedule", "version", "INTEGER DEFAULT 0")
+    if needs_legacy_sm2_backfill:
+        _backfill_legacy_sm2_schedule()
     _ensure_mysql_answer_response_capacity()
     _ensure_question_uniqueness()
     _ensure_settings_singleton()
