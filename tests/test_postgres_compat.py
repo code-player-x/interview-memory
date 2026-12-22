@@ -536,3 +536,71 @@ def test_postgres_sm2_review_feedback_and_pending_retry_recovery(pg_isolated_eng
     finally:
         appmod.app.state.scheduler = previous_scheduler
         appmod.app.dependency_overrides.pop(get_db, None)
+
+
+def test_postgres_empty_corpus_concurrent_replace_never_duplicates(pg_isolated_engine, tmp_path, monkeypatch):
+    """P2-02 on real PostgreSQL: pg_advisory_xact_lock serializes two concurrent empty-table imports."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from scripts import import_questions_v2 as importer
+
+    scoped_engine, _schema = pg_isolated_engine
+    monkeypatch.setattr(db_mod, "engine", scoped_engine)
+    db_mod.init_db()
+    sessions = sessionmaker(bind=scoped_engine, autoflush=False, autocommit=False, future=True)
+    monkeypatch.setattr(db_mod, "SessionLocal", sessions)
+    monkeypatch.setattr(db_mod, "init_db", lambda: None)
+
+    incoming = [
+        {
+            "platform": "questions_v2",
+            "category": "PostgreSQL",
+            "tags": "PostgreSQL",
+            "difficulty": 2,
+            "question_text": f"PG 空库并发题-{i}",
+            "reference_answer": "标准答案",
+            "keywords": "并发锁",
+        }
+        for i in range(6)
+    ]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    barrier = threading.Barrier(2, timeout=10)
+
+    def _run_replace():
+        barrier.wait()
+        return importer.import_questions(tmp_path, replace=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_replace)
+        f2 = pool.submit(_run_replace)
+        assert f1.result(timeout=20) == (6, 6, 0)
+        assert f2.result(timeout=20) == (6, 6, 0)
+
+    with sessions() as db:
+        assert db.get_bind().dialect.name == "postgresql"
+        rows = db.query(models.Question).order_by(models.Question.id).all()
+        assert len(rows) == 6
+        assert len({r.question_text for r in rows}) == 6
+
+    # Also verify concurrent incremental imports (replace=False) on an empty table do not duplicate.
+    with sessions() as db:
+        db.query(models.Question).delete()
+        db.commit()
+
+    barrier2 = threading.Barrier(2, timeout=10)
+
+    def _run_incremental():
+        barrier2.wait()
+        return importer.import_questions(tmp_path, replace=False)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_incremental)
+        f2 = pool.submit(_run_incremental)
+        results = sorted([f1.result(timeout=20), f2.result(timeout=20)])
+        assert results == [(6, 0, 6), (6, 6, 0)]
+
+    with sessions() as db:
+        rows = db.query(models.Question).all()
+        assert len(rows) == 6
+

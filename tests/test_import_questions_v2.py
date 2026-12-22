@@ -132,11 +132,10 @@ def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, 
 
     try:
         with session_factory() as session:
-            session.add_all([
-                Question(id=10, platform="questions_v2", question_text="旧题", reference_answer="旧答案"),
-                # 保留更高主键的非 v2 题目，确保删掉 id=10 后新题不会复用 id=10。
-                Question(id=20, platform="manual", question_text="手工题", reference_answer="手工答案"),
-            ])
+            # 故意不添加任何更高主键的保护行，直接验证 SQLite 不会复用被删除的最大题号 id=10。
+            session.add(
+                Question(id=10, platform="questions_v2", question_text="旧题", reference_answer="旧答案")
+            )
             session.commit()
 
         before_delete_barrier = threading.Barrier(2, timeout=5)
@@ -184,13 +183,20 @@ def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, 
             questions = session.query(Question).order_by(Question.id).all()
             existing_ids = {q.id for q in questions}
             assert 10 not in existing_ids
-            assert {q.question_text for q in questions} == {"手工题", "替换后的新题"}
+            assert all(q.id > 10 for q in questions)
+            assert {q.question_text for q in questions} == {"替换后的新题"}
             orphan_notes = (
                 session.query(QuestionNote)
                 .filter(~QuestionNote.question_id.in_(existing_ids))
                 .all()
             )
             assert orphan_notes == []
+            assert session.query(QuestionNote).count() == 0
+
+            # 替换提交后再次向旧题 id=10 创建笔记，也必须返回 404，绝不能串题关联到新题。
+            with pytest.raises(HTTPException) as exc_info:
+                create_note(10, NoteIn(content="替换后的过期页面笔记"), db=session)
+            assert exc_info.value.status_code == 404
             assert session.query(QuestionNote).count() == 0
     finally:
         engine.dispose()
@@ -301,3 +307,72 @@ def test_replace_existing_v2_non_sqlite_branch_deletes_only_locked_rows():
             assert remaining[0].platform == "manual"
     finally:
         engine.dispose()
+
+
+def test_import_replace_on_empty_sqlite_table_serializes_concurrent_imports(tmp_path, monkeypatch):
+    """P2-02: 空库并发导入/替换时互斥锁阻止双份重复入库。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as database
+    from backend.models import Question
+
+    incoming = [
+        {
+            "platform": "questions_v2",
+            "category": "Redis",
+            "tags": "Redis",
+            "difficulty": 2,
+            "question_text": f"空库并发题-{i}",
+            "reference_answer": "标准答案",
+            "keywords": "考点",
+        }
+        for i in range(5)
+    ]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    engine = _make_wal_sqlite_engine(tmp_path / "empty_concurrent.db")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    monkeypatch.setattr(database, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "init_db", lambda: None)
+    try:
+        barrier = threading.Barrier(2, timeout=5)
+
+        def _worker():
+            barrier.wait()
+            return importer.import_questions(tmp_path, replace=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker)
+            f2 = pool.submit(_worker)
+            assert f1.result(timeout=15) == (5, 5, 0)
+            assert f2.result(timeout=15) == (5, 5, 0)
+
+        with session_factory() as session:
+            rows = session.query(Question).order_by(Question.id).all()
+            assert len(rows) == 5
+            assert len({r.question_text for r in rows}) == 5
+    finally:
+        engine.dispose()
+
+
+def test_acquire_v2_import_lock_emits_dialect_specific_locks():
+    """P2-02: 验证 PostgreSQL 咨询锁与 MySQL 命名锁的方言分支。"""
+    from unittest.mock import MagicMock
+    from backend.models import Question
+
+    pg_db = MagicMock()
+    release_pg = importer._acquire_v2_import_lock(pg_db, Question=Question, dialect_name="postgresql")
+    assert release_pg is None
+    sql_arg, params_arg = pg_db.execute.call_args.args
+    assert "pg_advisory_xact_lock" in str(sql_arg)
+    assert params_arg == {"key": importer.PG_IMPORT_V2_LOCK_KEY}
+
+    mysql_db = MagicMock()
+    mysql_db.execute.return_value.scalar.return_value = 1
+    release_mysql = importer._acquire_v2_import_lock(mysql_db, Question=Question, dialect_name="mysql")
+    assert callable(release_mysql)
+    assert "GET_LOCK" in str(mysql_db.execute.call_args.args[0])
+    release_mysql()
+    assert "RELEASE_LOCK" in str(mysql_db.execute.call_args.args[0])

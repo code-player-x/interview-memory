@@ -17,6 +17,10 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = ROOT / "crawler" / "questions_v2" / "authored"
 CURATED_QUESTION_COUNT = 2582
+# 固定 64 位整数咨询锁键（小于 signed int64 上限），用于在 PostgreSQL 上按来源串行化
+# questions_v2 导入/替换，避免空表时 FOR UPDATE 无行可锁导致双份重复导入。
+PG_IMPORT_V2_LOCK_KEY = 0x515632494D504F52
+MYSQL_IMPORT_V2_LOCK_NAME = "interview_memory_import_questions_v2"
 
 DOMAIN_LABELS = {
     "agent": "Agent 架构与工程",
@@ -121,7 +125,44 @@ def load_questions(source: Path, *, with_source_id: bool = False, allow_idless_b
     yield from questions
 
 
-def _replace_existing_v2(
+def _acquire_v2_import_lock(
+    db,
+    *,
+    Question,
+    dialect_name: str | None = None,
+):
+    """在读取题库前按数据库方言获取导入互斥锁（空表同样生效）。
+
+    - SQLite：0 行 UPDATE 即可立即将事务升级为 RESERVED 写锁，串行化所有并发写入；
+    - PostgreSQL：使用事务级 pg_advisory_xact_lock，提交或回滚时自动释放；
+    - MySQL：使用命名锁 GET_LOCK，并返回释放回调供 finally 清理。
+    """
+    from sqlalchemy import text
+
+    dialect = dialect_name or db.get_bind().dialect.name
+    if dialect == "sqlite":
+        db.query(Question).filter(Question.platform == "questions_v2").update(
+            {"id": Question.id}, synchronize_session=False
+        )
+        return None
+    if dialect == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": PG_IMPORT_V2_LOCK_KEY})
+        return None
+    if dialect == "mysql":
+        acquired = db.execute(
+            text("SELECT GET_LOCK(:name, 30)"), {"name": MYSQL_IMPORT_V2_LOCK_NAME}
+        ).scalar()
+        if acquired != 1:
+            raise RuntimeError("无法获取 questions_v2 导入互斥锁，请稍后重试")
+
+        def _release():
+            db.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": MYSQL_IMPORT_V2_LOCK_NAME})
+
+        return _release
+    return None
+
+
+def _lock_and_check_existing_v2(
     db,
     *,
     Question,
@@ -130,37 +171,16 @@ def _replace_existing_v2(
     ReviewSchedule,
     QuestionNote,
     dialect_name: str | None = None,
-) -> None:
-    """在当前事务中先加写锁再校验学习记录依赖并删除旧的 questions_v2 题目。
-
-    必须早于任何只读查询执行，避免 SQLite/PG/MySQL 上出现检查与删除之间的 TOCTOU 竞态。
-    """
+) -> list[int]:
+    """锁定待替换的 questions_v2 题目并校验不存在任何关联学习记录，返回待删除主键列表。"""
     dialect = dialect_name or db.get_bind().dialect.name
-    if dialect == "sqlite":
-        # 同表写锁会立刻把 SQLite 事务升级为写事务（RESERVED 锁），阻止并发写入
-        # 在依赖检查与删除之间插入学习记录。
-        locked_count = (
-            db.query(Question)
-            .filter(Question.platform == "questions_v2")
-            .update({"id": Question.id}, synchronize_session=False)
-        )
-        if not locked_count:
-            return
-        locked_ids = None
-    else:
+    query = db.query(Question.id).filter(Question.platform == "questions_v2").order_by(Question.id)
+    if dialect != "sqlite":
         # PostgreSQL/MySQL 按主键顺序加行级排他锁，与笔记/作答等写路径的锁顺序一致。
-        locked_ids = [
-            row_id
-            for (row_id,) in (
-                db.query(Question.id)
-                .filter(Question.platform == "questions_v2")
-                .order_by(Question.id)
-                .with_for_update()
-                .all()
-            )
-        ]
-        if not locked_ids:
-            return
+        query = query.with_for_update()
+    locked_ids = [row_id for (row_id,) in query.all()]
+    if not locked_ids:
+        return []
 
     v2_ids = db.query(Question.id).filter(Question.platform == "questions_v2")
     dependent_count = sum((
@@ -173,15 +193,40 @@ def _replace_existing_v2(
         raise ValueError(
             "拒绝替换 questions_v2：已有学习记录关联这些题目，请先完成迁移。"
         )
-    if locked_ids is None:
-        db.query(Question).filter(Question.platform == "questions_v2").delete(
-            synchronize_session=False
-        )
-    else:
-        for start in range(0, len(locked_ids), 500):
-            db.query(Question).filter(
-                Question.id.in_(locked_ids[start:start + 500])
-            ).delete(synchronize_session=False)
+    return locked_ids
+
+
+def _delete_question_ids(db, Question, question_ids: list[int]) -> None:
+    """分批按已锁定的精确主键删除旧题目，规避跨库 IN 参数上限。"""
+    for start in range(0, len(question_ids), 500):
+        db.query(Question).filter(
+            Question.id.in_(question_ids[start:start + 500])
+        ).delete(synchronize_session=False)
+
+
+def _replace_existing_v2(
+    db,
+    *,
+    Question,
+    Submission,
+    WrongBook,
+    ReviewSchedule,
+    QuestionNote,
+    dialect_name: str | None = None,
+) -> list[int]:
+    """兼容辅助函数：校验依赖并按已锁定主键删除旧 questions_v2 题目。"""
+    locked_ids = _lock_and_check_existing_v2(
+        db,
+        Question=Question,
+        Submission=Submission,
+        WrongBook=WrongBook,
+        ReviewSchedule=ReviewSchedule,
+        QuestionNote=QuestionNote,
+        dialect_name=dialect_name,
+    )
+    if locked_ids:
+        _delete_question_ids(db, Question, locked_ids)
+    return locked_ids
 
 
 def import_questions(
@@ -190,7 +235,8 @@ def import_questions(
     """导入题库，返回 (总数, 新增数, 去重跳过数)。
 
     ``replace`` 仅用于把已导入的 questions_v2 批次同步到审核后的源题库。
-    为保护学习进度，任何关联的作答、错题、复习或笔记记录都会使替换失败。
+    为保护学习进度，任何关联的作答、错题、复习或笔记记录都会使替换失败；
+    替换时先写入并 flush 新题再按原始 ID 删除旧题，防止 SQLite 复用被删题目的 ID 造成串题。
     """
     questions = list(load_questions(source, allow_idless_batch=not replace))
     total = len(questions)
@@ -208,14 +254,18 @@ def import_questions(
 
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
+    from sqlalchemy import or_
     from backend.db import SessionLocal, init_db
     from backend.models import Question, QuestionNote, ReviewSchedule, Submission, WrongBook
 
     init_db()
     db = SessionLocal()
+    release_lock = None
     try:
+        release_lock = _acquire_v2_import_lock(db, Question=Question)
+        old_v2_ids: list[int] = []
         if replace:
-            _replace_existing_v2(
+            old_v2_ids = _lock_and_check_existing_v2(
                 db,
                 Question=Question,
                 Submission=Submission,
@@ -223,16 +273,35 @@ def import_questions(
                 ReviewSchedule=ReviewSchedule,
                 QuestionNote=QuestionNote,
             )
-        # 替换批次后，其他来源已有的同题仍须复用，避免重复导入。
-        existing = {text for (text,) in db.query(Question.question_text).all()}
+            # 替换批次时仅对比其他来源已有题目；旧 v2 题目留到新题 flush 后再删，
+            # 保证新题主键严格大于原最大 id（杜绝 SQLite 删除最大 id 后复用旧 id）。
+            existing = {
+                qtext
+                for (qtext,) in (
+                    db.query(Question.question_text)
+                    .filter(or_(Question.platform.is_(None), Question.platform != "questions_v2"))
+                    .all()
+                )
+            }
+        else:
+            existing = {qtext for (qtext,) in db.query(Question.question_text).all()}
         new_rows = [item for item in questions if item["question_text"] not in existing]
-        db.add_all(Question(**item) for item in new_rows)
+        if new_rows:
+            db.add_all(Question(**item) for item in new_rows)
+            db.flush()
+        if old_v2_ids:
+            _delete_question_ids(db, Question, old_v2_ids)
         db.commit()
         return total, len(new_rows), total - len(new_rows)
     except BaseException:
         db.rollback()
         raise
     finally:
+        if release_lock is not None:
+            try:
+                release_lock()
+            except Exception:
+                pass
         db.close()
 
 
