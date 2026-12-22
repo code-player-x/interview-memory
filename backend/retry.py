@@ -6,7 +6,7 @@
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +16,7 @@ from .db import SessionLocal
 from .judge import has_remote_judge, judge
 from .learning import _ensure_review_schedule, _update_wrong_book
 from .retry_models import JudgmentRetry
+from .timeutil import utcnow_naive
 
 log = logging.getLogger(__name__)
 RETRY_BATCH_SIZE = 10
@@ -24,7 +25,7 @@ LEASE_SECONDS = 120
 
 def enqueue_pending(db, submission, activity_day=None, judge_input=None):
     """调用方的提交事务内入队，不另增答题次数；旧数据按服务器本地日回填。"""
-    submitted_at = submission.submitted_at or datetime.utcnow()
+    submitted_at = submission.submitted_at or utcnow_naive()
     activity_day = activity_day or submitted_at.replace(tzinfo=timezone.utc).astimezone().date()
     question_text, reference_answer = judge_input or (None, None)
     try:
@@ -32,7 +33,7 @@ def enqueue_pending(db, submission, activity_day=None, judge_input=None):
             db.add(JudgmentRetry(
                 submission_id=submission.id, activity_day=activity_day,
                 question_text=question_text, reference_answer=reference_answer,
-                attempts=0, next_attempt_at=datetime.utcnow() + timedelta(minutes=1),
+                attempts=0, next_attempt_at=utcnow_naive() + timedelta(minutes=1),
             ))
             db.flush()
     except IntegrityError:
@@ -161,9 +162,24 @@ def _complete(claim, result, now):
         if changed:
             # 原提交已计入 answered；仅补充当时日期的正误计数。
             field = models.Activity.correct if is_correct else models.Activity.wrong
-            db.query(models.Activity).filter_by(day=retry.activity_day).update(
+            updated = db.query(models.Activity).filter_by(day=retry.activity_day).update(
                 {field: func.coalesce(field, 0) + 1}, synchronize_session=False,
             )
+            if not updated:
+                # Fallback for legacy databases missing the original activity row.
+                try:
+                    with db.begin_nested():
+                        db.add(models.Activity(
+                            day=retry.activity_day,
+                            answered=1,
+                            correct=1 if is_correct else 0,
+                            wrong=0 if is_correct else 1,
+                        ))
+                        db.flush()
+                except IntegrityError:
+                    db.query(models.Activity).filter_by(day=retry.activity_day).update(
+                        {field: func.coalesce(field, 0) + 1}, synchronize_session=False,
+                    )
             if is_correct is False:
                 # 晚到的旧错只更新历史次数和首错时间，保留近期掌握状态。
                 wrong_at = submission.submitted_at or now
@@ -191,7 +207,7 @@ def run_pending_retries():
         return 0
     try:
         _backfill_pending()
-        now = datetime.utcnow()
+        now = utcnow_naive()
         with SessionLocal() as db:
             ids = [row[0] for row in db.query(JudgmentRetry.submission_id).filter(
                 JudgmentRetry.next_attempt_at <= now,
@@ -200,15 +216,15 @@ def run_pending_retries():
                 .limit(RETRY_BATCH_SIZE).all()]
         completed = 0
         for submission_id in ids:
-            claim = _claim(submission_id, datetime.utcnow())
+            claim = _claim(submission_id, utcnow_naive())
             if claim is None:
                 continue
             try:
                 result = asyncio.run(judge(claim["question"], claim["reference"], claim["answer"]))
-                completed += int(_complete(claim, result, datetime.utcnow()))
+                completed += int(_complete(claim, result, utcnow_naive()))
             except Exception:
                 log.exception("Pending judgment retry failed for submission %s", submission_id)
-                _defer(claim, datetime.utcnow())
+                _defer(claim, utcnow_naive())
         return completed
     except Exception:
         log.exception("Pending judgment retry batch failed")

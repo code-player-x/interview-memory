@@ -16,15 +16,18 @@ from typing import Optional, Tuple
 _STOPWORDS = set("的 了 是 在 和 与 及 或 一个 一种 可以 我们 你 我 他 它 这 那 有 没有 不 也 都 就 而 对 为 等 以 于 到 把 被 让 使".split())
 
 
+def _llm_config() -> Tuple[str, str, str]:
+    api_key = os.getenv("LLM_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()
+    base_url = os.getenv("LLM_BASE_URL", "").strip() or os.getenv("OPENAI_BASE_URL", "").strip()
+    model = os.getenv("LLM_MODEL", "").strip() or os.getenv("OPENAI_MODEL", "").strip()
+    return api_key, base_url, model
+
+
 def has_remote_judge() -> bool:
     """重试任务只在远端判题配置完整时运行，不能误用启发式消耗 pending。"""
     if os.getenv("AGENT_JUDGE_URL", "").strip():
         return True
-    return all((
-        os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY"),
-        os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL"),
-        os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL"),
-    ))
+    return all(_llm_config())
 
 
 def _parse_is_correct(value) -> bool:
@@ -89,9 +92,7 @@ def _heuristic_judge(reference_answer: str, user_answer: str) -> Tuple[Optional[
 
 async def _llm_judge(question_text: str, reference_answer: str, user_answer: str):
     """可选 LLM 判题；未配置时返回 None，已配置但不可用时返回 pending。"""
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    base_url = os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-    model = os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL")
+    api_key, base_url, model = _llm_config()
     if not (api_key and base_url and model):
         return None
     try:

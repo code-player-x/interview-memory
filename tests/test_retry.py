@@ -319,3 +319,159 @@ def test_concurrent_delete_and_retry_leave_no_orphan_learning_state(database):
         assert db.query(JudgmentRetry).count() == 0
         assert db.query(models.WrongBook).count() == 0
         assert db.query(models.ReviewSchedule).count() == 0
+
+
+def test_exponential_backoff_sequence_caps_at_60_minutes(database):
+    sid, _qid, _day = pending(database)
+    expected_delays = [60, 120, 240, 480, 960, 1920, 3600, 3600]
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    with database[0]() as db:
+        db.query(JudgmentRetry).filter_by(submission_id=sid).update(
+            {"next_attempt_at": now}
+        )
+        db.commit()
+
+    for expected_attempt, expected_delay in enumerate(expected_delays, start=1):
+        claim = retry._claim(sid, now)
+        assert claim is not None
+        assert claim["attempts"] == expected_attempt
+        retry._defer(claim, now)
+        with database[0]() as db:
+            row = db.get(JudgmentRetry, sid)
+            assert row.attempts == expected_attempt
+            assert row.claim_token is None
+            assert row.lease_until is None
+            assert row.next_attempt_at == now + timedelta(seconds=expected_delay)
+        assert retry._claim(sid, now + timedelta(seconds=expected_delay - 1)) is None
+        now = now + timedelta(seconds=expected_delay)
+
+
+def test_remote_judge_turned_off_end_to_end_leaves_pending_without_heuristic(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    from fastapi.testclient import TestClient
+    import backend.app as appmod
+    from backend import judge as judge_mod
+    from backend.timeutil import utcnow_naive
+
+    class OfflineClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            raise httpx.ConnectError("offline")
+
+        async def __aexit__(self, *args):
+            return False
+
+    url = "sqlite:///" + (tmp_path / "remote_off.db").as_posix()
+    engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15})
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr(retry, "SessionLocal", sessions)
+    monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
+
+    remote_keys = (
+        "AGENT_JUDGE_URL", "AGENT_JUDGE_TOKEN",
+        "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL",
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
+    )
+    for key in remote_keys:
+        monkeypatch.delenv(key, raising=False)
+
+    # Whitespace-only LLM_* / OPENAI_* must not be treated as configured remote judge.
+    monkeypatch.setenv("LLM_API_KEY", "   ")
+    monkeypatch.setenv("LLM_BASE_URL", " \t ")
+    monkeypatch.setenv("LLM_MODEL", "\n ")
+    assert retry.has_remote_judge is judge_mod.has_remote_judge
+    assert retry.has_remote_judge() is False
+    assert asyncio.run(judge_mod._llm_judge("q", "r", "a")) is None
+
+    # Enable AGENT_JUDGE_URL (offline) so /api/answer enqueues a pending submission.
+    monkeypatch.setenv("AGENT_JUDGE_URL", "http://agent.example/judge")
+    assert retry.has_remote_judge() is True
+
+    def override_get_db():
+        with sessions() as db:
+            yield db
+
+    appmod.app.dependency_overrides[appmod.get_db] = override_get_db
+    try:
+        with sessions() as db:
+            q = models.Question(
+                question_text="什么是 B+ 树索引？",
+                reference_answer="B+ 树所有数据存储在叶子节点，叶子节点通过链表顺序连接，适合范围查询",
+                created_at=utcnow_naive() - timedelta(days=1),
+            )
+            db.add(q)
+            db.commit()
+            qid = q.id
+
+        with TestClient(appmod.app) as client:
+            resp = client.post("/api/answer", json={
+                "question_id": qid,
+                "user_answer": "B+ 树所有数据存储在叶子节点，叶子节点通过链表顺序连接，适合范围查询",
+            })
+            assert resp.status_code == 200
+            body = resp.json()
+            sid = body["submission_id"]
+            assert body["source"] == "pending"
+            assert body["is_correct"] is None
+
+        with sessions() as db:
+            db.query(JudgmentRetry).filter_by(submission_id=sid).update(
+                {"next_attempt_at": utcnow_naive() - timedelta(seconds=1)}
+            )
+            db.commit()
+
+        # Turn off remote judge completely and run retries with real has_remote_judge.
+        for key in remote_keys:
+            monkeypatch.delenv(key, raising=False)
+        assert retry.has_remote_judge() is False
+        assert retry.run_pending_retries() == 0
+
+        # Whitespace-only LLM_* / OPENAI_* must still keep pending untouched.
+        monkeypatch.setenv("LLM_API_KEY", "   ")
+        monkeypatch.setenv("LLM_BASE_URL", "   ")
+        monkeypatch.setenv("LLM_MODEL", "   ")
+        monkeypatch.setenv("OPENAI_API_KEY", "\t")
+        monkeypatch.setenv("OPENAI_BASE_URL", "\n")
+        monkeypatch.setenv("OPENAI_MODEL", " ")
+        assert retry.has_remote_judge() is False
+        assert retry.run_pending_retries() == 0
+
+        with sessions() as db:
+            queued = db.get(JudgmentRetry, sid)
+            sub = db.get(models.Submission, sid)
+            assert queued is not None
+            assert queued.attempts == 0
+            assert sub.judge_by == "pending"
+            assert sub.is_correct is None
+    finally:
+        appmod.app.dependency_overrides.pop(appmod.get_db, None)
+        engine.dispose()
+
+
+@pytest.mark.parametrize("correct", [True, False])
+def test_legacy_pending_missing_activity_row_recovers_and_creates_activity(database, monkeypatch, correct):
+    sid, _qid, day = pending(database)
+    with database[0]() as db:
+        db.query(models.Activity).filter_by(day=day).delete()
+        db.commit()
+        assert db.get(models.Activity, day) is None
+
+    async def judge(*_args):
+        return correct, "recovered", "wrong reason" if not correct else "", "agent"
+
+    monkeypatch.setattr(retry, "judge", judge)
+    assert retry.run_pending_retries() == 1
+    with database[0]() as db:
+        sub = db.get(models.Submission, sid)
+        assert sub.is_correct is correct
+        assert sub.judge_by == "agent"
+        assert db.get(JudgmentRetry, sid) is None
+        activity = db.get(models.Activity, day)
+        assert activity is not None
+        assert activity.answered == 1
+        assert activity.correct == int(correct)
+        assert activity.wrong == int(not correct)
