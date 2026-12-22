@@ -17,6 +17,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 DEFAULT_MAP = Path(__file__).resolve().parents[1] / "config" / "ai-infra-map-order.json"
+COMPANY_LABELS = DEFAULT_MAP.with_name("ai-infra-source-companies.jsonl")
 START_DATE = date(2026, 9, 18)
 END_DATE = date(2026, 11, 18)
 
@@ -55,6 +56,79 @@ def link(title: str, url: str) -> str:
 def question_key(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text).casefold()
     return "".join(ch for ch in normalized if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
+
+
+def load_company_labels(path: Path = COMPANY_LABELS) -> dict:
+    labels = {}
+    if path.is_file():
+        for item in read_jsonl(path):
+            key = (item["url"], item.get("question"))
+            labels.setdefault(key, []).append((item.get("company") or "未确认", item.get("department", "")))
+    return labels
+
+
+def interview_companies(urls: list[str], questions: list[str], labels: dict) -> dict[str, list[str]]:
+    companies: dict[str, list[str]] = {}
+    for url in urls:
+        matches = [label for question in questions for label in labels.get((url, question), [])]
+        for company, department in matches or labels.get((url, None), []):
+            departments = companies.setdefault(company, [])
+            if department and department not in departments:
+                departments.append(department)
+    return companies
+
+
+def company_label_line(companies: dict[str, list[str]]) -> str:
+    tags = [name + (f"（{'、'.join(departments)}）" if departments else "")
+            for name, departments in companies.items()]
+    return "**公司标签**　" + (" · ".join(tags) if tags else "未确认")
+
+
+ANSWER_TOKENS = re.compile(r"(`+).*?\1|(?<!\$)\$[^$\n]+\$|<https?://[^>]+>|.")
+PAIRED_MARKS = dict(zip("（(［[【{《“‘", "）)］]】}》”’"))
+READY_BLOCK = re.compile(r"^(?:[ \t]|[-+*]\s|\d+[.)]\s|#{1,6}\s|[>|]|\*\*原帖追问\*\*)")
+TRAILING_LINKS = re.compile(r"(?:\s*\[[^\]]+\]\(<?https?://[^)]+\))+\s*")
+
+
+def answer_points(paragraph: str) -> list[str]:
+    """Split at Chinese sentence breaks outside bracketed text and Markdown spans."""
+    points = []
+    closing_marks = []
+    start = 0
+    for match in ANSWER_TOKENS.finditer(paragraph):
+        token = match[0]
+        if token in PAIRED_MARKS:
+            closing_marks.append(PAIRED_MARKS[token])
+        elif closing_marks and token == closing_marks[-1]:
+            closing_marks.pop()
+        elif not closing_marks and token in ("。", "！", "？", "；"):
+            end = match.end()
+            if paragraph[end:end + 1] in ("。", "！", "？", "；"):
+                continue
+            points.append(paragraph[start:end].strip())
+            start = end
+    if tail := paragraph[start:].strip():
+        if points and TRAILING_LINKS.fullmatch(tail):
+            points[-1] += paragraph[start:].rstrip()
+        else:
+            points.append(tail)
+    if len(points) > 1 and len(points[0]) <= 10 and points[0].endswith("。"):
+        points[:2] = ["".join(points[:2])]
+    return points
+
+
+def format_answer(answer: str) -> str:
+    """Format prose as Markdown list items, preserving existing Markdown blocks."""
+    if re.search(r"(?m)^ {0,3}(?:`{3,}|~{3,})", answer):
+        return answer
+    blocks = re.split(r"(\n[ \t]*\n)", answer)
+    if any(re.match(r"^(?:[-+*]|\d+[.)])\s", block) for block in blocks[::2]):
+        return answer
+    for index in range(0, len(blocks), 2):
+        block = blocks[index]
+        if block.strip() and "\n" not in block and not READY_BLOCK.match(block):
+            blocks[index] = "\n".join(f"- {point}" for point in answer_points(block))
+    return "".join(blocks)
 
 
 def prepare(question_files: list[Path], posts_file: Path, map_file: Path, start=START_DATE, end=END_DATE):
@@ -121,6 +195,7 @@ def prepare(question_files: list[Path], posts_file: Path, map_file: Path, start=
 
 def render(mapping: dict, questions: list[dict], posts: dict, start=START_DATE, end=END_DATE) -> str:
     cited = {source_id for item in questions for source_id in item["source_ids"]}
+    company_labels = load_company_labels()
     lines = [
         "# AI Infra 岗位面试题学习册", "",
         f"> 来源发布日期范围：{start.isoformat()} 至 {end.isoformat()}（含首尾日期）。", "",
@@ -148,7 +223,13 @@ def render(mapping: dict, questions: list[dict], posts: dict, start=START_DATE, 
             for item in matching:
                 number += 1
                 heading = re.sub(r"\s+", " ", item["question"])
-                lines.extend([f'<a id="q{number:03d}"></a>', "", f"#### Q{number:03d} · {heading}", "", "**生成参考回答（整理补充）**", "", item["answer"], "", "**面经来源**", ""])
+                lines.extend([f'<a id="q{number:03d}"></a>', "", f"#### Q{number:03d} · {heading}", ""])
+                if company_labels:
+                    variants = re.findall(r"(?m)^\*\*原帖追问\*\*　(.+)$", item["answer"])
+                    urls = [posts[source_id]["url"] for source_id in item["source_ids"]]
+                    companies = interview_companies(urls, [item["question"], *variants], company_labels)
+                    lines.extend([company_label_line(companies), ""])
+                lines.extend(["**生成参考回答（整理补充）**", "", format_answer(item["answer"]), "", "**面经来源**", ""])
                 for source_id in item["source_ids"]:
                     post = posts[source_id]
                     evidence = {"full_text": "主帖全文", "image_verified": "原帖配图（已逐题核对）",

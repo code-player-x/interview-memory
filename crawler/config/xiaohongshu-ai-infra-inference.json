@@ -1,0 +1,22 @@
+{
+  "name": "xiaohongshu-ai-infra-inference",
+  "queries": [
+    "AI Infra 面经",
+    "vLLM 面经",
+    "SGLang 面经",
+    "KV Cache 面试",
+    "LLM Serving 面经",
+    "大模型推理引擎 面经",
+    "推理性能优化 面经",
+    "大模型推理平台 面经"
+  ],
+  "max_notes_per_query": 20,
+  "max_scrolls": 8,
+  "days": 90,
+  "nav_gap": [5.0, 9.0],
+  "include_title_patterns": [
+    "AI\\s*Infra|Infra|vLLM|SGLang|KV\\s*Cache|PagedAttention|RadixAttention|LLM\\s*Serving|Serving|推理|模型服务|TensorRT|Triton|FlashAttention|投机解码|PD\\s*分离|Prefill|Decode|量化|GPU|CUDA|NCCL|算子|框架|引擎|调度|部署|加速|大模型|LLM",
+    "面经|面试|一面|二面|三面|四面|终面|八股|复盘|挂经|凉经|手撕|校招|秋招|春招|社招|实习|笔试|考察|被问|上岸|offer"
+  ],
+  "output_dir": "crawler/data/tmp/xiaohongshu-ai-infra-inference"
+}

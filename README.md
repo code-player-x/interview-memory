@@ -197,11 +197,39 @@ python crawler/scripts/onepoint3acres_harvest.py --html forum-page.html --keywor
 python crawler/scripts/nowcoder_scan_window.py --config crawler/config/nowcoder-ai-infra-recent.json --out crawler/data/tmp/nowcoder-20260918-20261118
 ```
 
+### OpenAI 语义去重报告
+
+该流程只生成 JSON 报告，不合并、删除或回写题目，也不连接练习数据库。它读取字符模糊筛选前的 `candidates.jsonl`，通过向量召回相似题，再由大模型区分重复题、互补考点、不同题和无法确定的情况。比较范围包括母库和本批此前的候选题。默认使用本地母库，母库不存在时使用随仓库发布的已审核题库。
+
+安装上述爬虫依赖后，在 PowerShell 中设置进程环境变量。命令行工具不会自动读取 `.env`。Key 通过环境传递，不放进命令参数或报告。
+
+```powershell
+$env:OPENAI_API_KEY = "你的 OpenAI API Key"
+$env:OPENAI_DEDUP_MODEL = "gpt-6.2-sol"
+$env:OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
+
+# 已经抽题时，只读取候选并生成报告，不重新采集或抽题
+python crawler/scripts/harvest.py --source github --stage report
+
+# 抽题后生成报告
+python crawler/scripts/harvest.py --source github --stage process --openai-report
+
+# 指定输入、比对基线、报告路径和本轮上限
+python crawler/scripts/openai_dedup_report.py --input crawler/data/tmp/github/candidates.jsonl --baseline crawler/questions_v2/authored --report crawler/data/tmp/github/openai_dedup_report.json --max-questions 20 --top-k 8
+```
+
+默认 API 地址为 `https://api.openai.com/v1`，可通过 `OPENAI_BASE_URL` 覆盖。默认报告位置为 `crawler/data/tmp/<source>/openai_dedup_report.json`。每源每轮默认处理前 100 道候选，每题召回 8 道相似题；使用 `--dedup-max-questions` 和 `--dedup-top-k`（1 到 50）调整调度器上限。报告会列出处理范围、候选题、命中题及判断理由，超过本轮上限的题目不会被视为已去重。基线中的空白题面占位会跳过，数量记录在 `summary.baseline_skipped_count`；待审查输入中的空白题面会报错。`distinct` 仅表示与本次召回候选不同，不保证全库没有重复。
+
+此操作会调用收费 API，并将题面发送至配置的服务。网络错误、拒答或无效返回会明确失败或标为 `uncertain`，不会被当作新题。首次建议从 20 道候选开始抽查。一亩三分地帖子标题索引不参与题目判重。
+
+独立报告工具退出码为 `0` 表示报告生成成功，`1` 表示报告已保存但部分 API 判重失败，`2` 表示输入、配置或写入失败。模型主动判断为 `uncertain` 不算 API 失败。审查母库内部重复时，可将母库作为 `--input`，并以单独保存的空 JSON 数组 `[]` 文件作 `--baseline`，避免题目匹配自身。
+
 ## 测试
 
 ```bash
 pip install -r requirements-dev.txt
 pytest tests/ -q            # 单元测试
+pytest crawler/scripts/test_openai_dedup_report.py crawler/scripts/test_harvest_semantic_report.py -q
 python verify_flows.py      # 全流程回归验证
 node scripts/verify_frontend.cjs  # 前端逻辑回归（需 Node.js）
 ```

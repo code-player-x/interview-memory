@@ -38,6 +38,10 @@ CODE = re.compile(r"[=<>{};]|//|/\*|\*/|def\s|class\s|import\s|return\s|function
                   r"console\.|self\.|select\s|from\s|where\s|#include|std::|\bvoid\b|\bpublic\b|"
                   r"\bprivate\b|^\s*[a-zA-Z_]\w*\.\w+")
 CAT_RULES = [
+    ("AI Infra（推理与系统）", r"vllm|sglang|kv\s*cache|pagedattention|radixattention|llm\s*serving|"
+                           r"prefill|decode|pd\s*分离|投机解码|speculative|tensorrt|triton|cuda|nccl|"
+                           r"flashattention|continuous\s*batch|chunked\s*prefill|prefix\s*cach|"
+                           r"张量并行|流水线并行|专家并行|moe|量化|awq|gptq|fp8|int8|int4|算子|显存|gpu\s*调度|推理引擎|ai\s*infra"),
     ("手撕算法", r"手撕|力扣|leetcode|算法题|反转|链表|二叉树|动态规划|dp|排序|"
                 r"两数之和|最长|滑动窗口|回溯|二分|合并.*数组|字符串|数组|栈|队列|哈希"),
     ("后端八股（Go）", r"\bgo\b|golang|goroutine|gmp|channel|gc\b|context|sync\.|"
@@ -254,7 +258,56 @@ class BankMatcher:
         return level
 
 
-def process(source, days=30):
+def load_extra_baseline_titles(include_db=False, include_authored=False, extra_paths=None):
+    titles = []
+    if include_authored:
+        authored = BASE / "questions_v2" / "authored"
+        if authored.exists():
+            for path in sorted(p for p in authored.glob("*.jsonl") if not p.name.startswith("_")):
+                with path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if not line.strip():
+                            continue
+                        obj = json.loads(line)
+                        t = (obj.get("title") or obj.get("question") or "").strip()
+                        if t:
+                            titles.append(t)
+    if include_db:
+        import sqlite3
+        db_path = BASE.parent / "data" / "interview_memory.db"
+        if db_path.exists():
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute("SELECT question_text FROM questions WHERE question_text IS NOT NULL").fetchall()
+                titles.extend(r[0].strip() for r in rows if r and r[0])
+            finally:
+                conn.close()
+    for raw in (extra_paths or []):
+        p = Path(raw)
+        if not p.is_absolute():
+            p = (BASE.parent / p).resolve()
+        if not p.exists():
+            continue
+        if p.suffix == ".jsonl":
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                t = (obj.get("title") or obj.get("question") or obj.get("content") or "").strip()
+                if t:
+                    titles.append(t)
+        elif p.suffix == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+            items = data.get("items", data) if isinstance(data, dict) else data
+            for it in items:
+                if isinstance(it, dict):
+                    t = (it.get("title") or it.get("question") or it.get("content") or "").strip()
+                    if t:
+                        titles.append(t)
+    return titles
+
+
+def process(source, days=30, include_db=False, include_authored=False, extra_baselines=None):
     posts_path = BASE / "data" / "tmp" / source / "posts.jsonl"
     out_dir = posts_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -274,8 +327,8 @@ def process(source, days=30):
         print("  [weixin] 过滤非面经账号/噪声 %d 篇" % (before - len(posts)))
     print("[%s] posts(raw): %d" % (source, len(posts)))
 
-    # ---- 近一月时间窗过滤 ----
-    if source != "github":
+    # ---- 近 N 天时间窗过滤 ----
+    if source != "github" and days and days > 0:
         cutoff = datetime.now() - timedelta(days=days)
         kept_posts, dropped, no_date = [], 0, 0
         for p in posts:
@@ -331,6 +384,14 @@ def process(source, days=30):
         with BANK.open(encoding="utf-8") as f:
             bank = json.load(f)
         titles = [bank_text(it) for it in bank["items"]]
+    extra_titles = load_extra_baseline_titles(
+        include_db=include_db,
+        include_authored=include_authored,
+        extra_paths=extra_baselines,
+    )
+    if extra_titles:
+        titles.extend(extra_titles)
+        print(f"  追加联合去重基线：{len(extra_titles)} 条（总计 {len(titles)} 条）")
     bank_matcher = BankMatcher(norm(title) for title in titles if title)
     kept, kept_norms = [], []
     for c in rows:
@@ -399,6 +460,15 @@ def process(source, days=30):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
-    ap.add_argument("--days", type=int, default=30, help="近 N 天时间窗（默认 30）")
+    ap.add_argument("--days", type=int, default=30, help="近 N 天时间窗（默认 30，0 表示不过滤）")
+    ap.add_argument("--include-db", action="store_true", help="联合去重时加入本地 data/interview_memory.db")
+    ap.add_argument("--include-authored", action="store_true", help="联合去重时加入 crawler/questions_v2/authored")
+    ap.add_argument("--extra-baseline", action="append", help="额外去重基线 JSON/JSONL 文件路径（可重复）")
     args = ap.parse_args()
-    process(args.source, days=args.days)
+    process(
+        args.source,
+        days=args.days,
+        include_db=args.include_db,
+        include_authored=args.include_authored,
+        extra_baselines=args.extra_baseline,
+    )

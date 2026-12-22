@@ -1,0 +1,19 @@
+{
+  "name": "xiaohongshu-default",
+  "queries": [
+    "AI Agent 面经",
+    "大模型 Agent 面试",
+    "Agent 开发 面试题",
+    "RAG 面经",
+    "LLM 算法工程师 面经",
+    "智能体 面试 八股",
+    "大模型 校招 面经",
+    "Agent 实习 面经"
+  ],
+  "max_notes_per_query": 20,
+  "max_scrolls": 6,
+  "days": 0,
+  "nav_gap": [5.0, 9.0],
+  "include_title_patterns": [],
+  "output_dir": "crawler/data/tmp/xiaohongshu"
+}

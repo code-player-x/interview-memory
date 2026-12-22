@@ -16,6 +16,10 @@
     python harvest.py --source onepoint3acres # 海外面经版公开标题索引
     # 只跑后处理（抽取+去重，产出 shortlist/refined 供挑题）
     python harvest.py --source juejin --stage process
+    # 只读取已有候选，生成 OpenAI 语义去重报告
+    python harvest.py --source github --stage report
+    # 抽题后追加语义报告（需 OPENAI_API_KEY 环境变量）
+    python harvest.py --source github --stage process --openai-report
 
 说明：
 - 采集和后处理复用当前 Python；需安装 crawler/requirements.txt。
@@ -25,6 +29,7 @@
 """
 import subprocess
 import argparse
+import os
 import sys
 from pathlib import Path
 from browser_startup import ensure_browser
@@ -55,17 +60,44 @@ def process(source):
     subprocess.run([str(MANAGED), str(HERE / "process_source.py"), "--source", source], check=True)
 
 
-def main():
+def semantic_report(source, max_questions=100, top_k=8):
+    if source == "onepoint3acres":
+        print("[onepoint3acres] 标题索引不作为题目参与语义判重，已跳过报告。")
+        return
+    subprocess.run([
+        str(MANAGED), str(HERE / "openai_dedup_report.py"), "--source", source,
+        "--max-questions", str(max_questions), "--top-k", str(top_k),
+    ], check=True)
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, choices=SOURCES + ["all"])
-    ap.add_argument("--stage", choices=["collect", "process", "all"], default="all")
-    a = ap.parse_args()
+    ap.add_argument("--stage", choices=["collect", "process", "report", "all"], default="all")
+    ap.add_argument("--openai-report", action="store_true",
+                    help="抽题后额外生成 OpenAI 语义去重报告，不改写题库")
+    ap.add_argument("--dedup-max-questions", type=int, default=100,
+                    help="每源最多报告多少道候选题（默认100）")
+    ap.add_argument("--dedup-top-k", type=int, default=8, help="每题召回的相似题数量（默认8）")
+    a = ap.parse_args(argv)
+    reporting = a.openai_report or a.stage == "report"
+    if reporting:
+        if a.stage == "collect":
+            ap.error("--openai-report 需要 --stage process 或 all；已有候选可用 --stage report")
+        if a.source == "onepoint3acres":
+            ap.error("一亩三分地仅采集帖子标题索引，不支持题目语义去重报告")
+        if a.dedup_max_questions < 1 or not 1 <= a.dedup_top_k <= 50:
+            ap.error("--dedup-max-questions 必须为正整数，--dedup-top-k 必须在 1 到 50 之间")
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            ap.error("请通过环境变量 OPENAI_API_KEY 配置 API Key")
     srcs = SOURCES if a.source == "all" else [a.source]
     for s in srcs:
         if a.stage in ("collect", "all"):
             collect(s)
         if a.stage in ("process", "all"):
             process(s)
+        if reporting:
+            semantic_report(s, a.dedup_max_questions, a.dedup_top_k)
 
 
 if __name__ == "__main__":
