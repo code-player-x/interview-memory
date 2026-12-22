@@ -1,9 +1,11 @@
 """Synchronization preserves IDs and learning data, with rollback and retry proof."""
+import contextlib
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from scripts import import_questions_v2 as importer
 from scripts import sync_questions_v2 as sync
 
 
@@ -127,3 +129,137 @@ def test_legacy_delete_detaches_mapping_before_sqlite_reuses_id(corpus_db):
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT reference_answer FROM questions WHERE id=10").fetchone() == ("不应被同步覆盖",)
         assert conn.execute("SELECT question_id FROM question_source_map WHERE source_id='q1'").fetchone()[0] != 10
+
+
+def test_backup_uses_delete_journal_mode_and_passes_integrity_check_from_wal(corpus_db):
+    path, _ = corpus_db
+    with contextlib.closing(sqlite3.connect(path)) as wal_conn:
+        assert wal_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+        wal_conn.execute("INSERT INTO question_notes VALUES (10, '未检查点的WAL笔记')")
+        wal_conn.commit()
+        wal_file = Path(f"{path}-wal")
+        assert wal_file.exists() and wal_file.stat().st_size > 0
+
+        report = sync.sync_database(path, write=True)
+
+    backup_path = Path(report["backup"])
+    assert report["written"]
+    assert backup_path.parent == path.parent / "backups"
+    assert backup_path.name.startswith("before-corpus-sync-") and backup_path.suffix == ".db"
+    assert not Path(f"{backup_path}-wal").exists()
+    assert not Path(f"{backup_path}-shm").exists()
+
+    with contextlib.closing(sqlite3.connect(backup_path)) as backup_conn:
+        assert backup_conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+        assert backup_conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        notes = backup_conn.execute("SELECT question_id, content FROM question_notes ORDER BY content").fetchall()
+        assert (10, "未检查点的WAL笔记") in notes
+        assert backup_conn.execute("SELECT reference_answer FROM questions WHERE id=10").fetchone() == ("旧答案",)
+
+
+def test_backup_failure_cleans_up_partial_file_and_leaves_db_untouched(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    before = snapshot(path)
+    real_connect = sqlite3.connect
+
+    class FailingBackupConnection(sqlite3.Connection):
+        def backup(self, target, *args, **kwargs):
+            raise sqlite3.OperationalError("simulated backup failure")
+
+    def fake_connect(database, *args, **kwargs):
+        if isinstance(database, str) and database.endswith("?mode=ro"):
+            kwargs["factory"] = FailingBackupConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", fake_connect)
+    with pytest.raises(sqlite3.OperationalError, match="simulated backup failure"):
+        sync.sync_database(path, write=True)
+
+    assert snapshot(path) == before
+    assert list((path.parent / "backups").glob("*")) == []
+
+
+def test_backup_integrity_check_failure_cleans_up_file_and_leaves_db_untouched(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    before = snapshot(path)
+    real_connect = sqlite3.connect
+
+    class BadIntegrityCursor:
+        def fetchone(self):
+            return ("corrupt page 1",)
+
+    class BadIntegrityConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper() == "PRAGMA INTEGRITY_CHECK":
+                return BadIntegrityCursor()
+            return super().execute(sql, *args, **kwargs)
+
+    def fake_connect(database, *args, **kwargs):
+        if isinstance(database, Path) and database.parent == path.parent / "backups":
+            kwargs["factory"] = BadIntegrityConnection
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", fake_connect)
+    with pytest.raises(RuntimeError, match="备份完整性检查失败"):
+        sync.sync_database(path, write=True)
+
+    assert snapshot(path) == before
+    assert list((path.parent / "backups").glob("*")) == []
+
+
+def test_sync_rejects_directory_path_with_file_not_found(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "load_questions", lambda *a, **k: iter([]))
+    monkeypatch.setattr(sync, "historical_titles", lambda _: {})
+    with pytest.raises(FileNotFoundError, match="数据库文件不存在"):
+        sync.sync_database(tmp_path)
+
+
+@pytest.mark.parametrize("dependent_kind", ["submissions", "wrong_book", "review_schedule", "question_notes"])
+def test_import_replace_refuses_dependents_via_subquery(tmp_path, monkeypatch, dependent_kind):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend import db as database
+    from backend.models import Question, QuestionNote, ReviewSchedule, Submission, WrongBook
+
+    incoming = [{
+        "platform": "questions_v2",
+        "category": "Redis",
+        "tags": "Redis",
+        "difficulty": 2,
+        "question_text": "替换后的新题",
+        "reference_answer": "新答案",
+        "keywords": "考点",
+    }]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    engine = create_engine("sqlite://")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(database, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "init_db", lambda: None)
+    try:
+        with session_factory() as session:
+            q1 = Question(platform="questions_v2", question_text="旧题一", reference_answer="旧答案一")
+            q2 = Question(platform="questions_v2", question_text="旧题二", reference_answer="旧答案二")
+            session.add_all([q1, q2])
+            session.flush()
+            # Attach dependent record to the second question to verify the subquery covers all v2 IDs.
+            if dependent_kind == "submissions":
+                session.add(Submission(question_id=q2.id, user_answer="我的回答"))
+            elif dependent_kind == "wrong_book":
+                session.add(WrongBook(question_id=q2.id, mastery="reviewing"))
+            elif dependent_kind == "review_schedule":
+                session.add(ReviewSchedule(question_id=q2.id, stage=1))
+            elif dependent_kind == "question_notes":
+                session.add(QuestionNote(question_id=q2.id, content="重点记忆"))
+            session.commit()
+
+        with pytest.raises(ValueError, match="已有学习记录关联这些题目"):
+            importer.import_questions(tmp_path, replace=True)
+
+        with session_factory() as session:
+            titles = {row.question_text for row in session.query(Question).all()}
+            assert titles == {"旧题一", "旧题二"}
+    finally:
+        engine.dispose()

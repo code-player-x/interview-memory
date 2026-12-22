@@ -152,18 +152,13 @@ def import_questions(
     db = SessionLocal()
     try:
         if replace:
-            current_ids = [
-                row[0]
-                for row in db.query(Question.id)
-                .filter(Question.platform == "questions_v2")
-                .all()
-            ]
-            if current_ids:
+            v2_ids = db.query(Question.id).filter(Question.platform == "questions_v2")
+            if v2_ids.first() is not None:
                 dependent_count = sum((
-                    db.query(Submission).filter(Submission.question_id.in_(current_ids)).count(),
-                    db.query(WrongBook).filter(WrongBook.question_id.in_(current_ids)).count(),
-                    db.query(ReviewSchedule).filter(ReviewSchedule.question_id.in_(current_ids)).count(),
-                    db.query(QuestionNote).filter(QuestionNote.question_id.in_(current_ids)).count(),
+                    db.query(Submission).filter(Submission.question_id.in_(v2_ids)).count(),
+                    db.query(WrongBook).filter(WrongBook.question_id.in_(v2_ids)).count(),
+                    db.query(ReviewSchedule).filter(ReviewSchedule.question_id.in_(v2_ids)).count(),
+                    db.query(QuestionNote).filter(QuestionNote.question_id.in_(v2_ids)).count(),
                 ))
                 if dependent_count:
                     raise ValueError(

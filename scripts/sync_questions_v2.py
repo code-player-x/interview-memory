@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,8 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
     questions = {item["source_id"]: item for item in load_questions(source, with_source_id=True)}
     aliases = historical_titles(source)
     path = path.resolve(strict=True)
+    if not path.is_file():
+        raise FileNotFoundError(f"数据库文件不存在: {path}")
     uri = path.as_uri()
     conn = sqlite3.connect(uri + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -90,12 +93,13 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
                 used.add(qid)
 
         obsolete = sorted(set(rows) - used)
+        obsolete_set = set(obsolete)
         referenced = defaultdict(set)
         for table in tables - {"questions", MAP_TABLE}:
             columns = {r[1] for r in conn.execute(f"PRAGMA table_info({_quote(table)})")}
             if "question_id" in columns:
                 for (qid,) in conn.execute(f"SELECT DISTINCT question_id FROM {_quote(table)}"):
-                    if qid in obsolete:
+                    if qid in obsolete_set:
                         referenced[qid].add(table)
         updates = [sid for sid, qid in assignments.items()
                    if any(rows[qid].get(field) != questions[sid][field] for field in FIELDS)]
@@ -118,12 +122,25 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
 
         backup_dir = path.parent / "backups"
         backup_dir.mkdir(exist_ok=True)
-        fd, backup = tempfile.mkstemp(prefix="before-corpus-sync-", suffix=".db", dir=backup_dir)
+        fd, raw_backup_path = tempfile.mkstemp(prefix="before-corpus-sync-", suffix=".db", dir=backup_dir)
         os.close(fd)
-        # A separate read connection snapshots the pre-write DB while this
-        # connection holds the reserved write lock; backing up it would block.
-        with sqlite3.connect(uri + "?mode=ro", uri=True) as reader, sqlite3.connect(backup) as destination:
-            reader.backup(destination)
+        backup_path = Path(raw_backup_path)
+        try:
+            # A separate read connection snapshots the pre-write DB while this
+            # connection holds the reserved write lock; backing up it would block.
+            with contextlib.closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as reader, \
+                 contextlib.closing(sqlite3.connect(backup_path)) as destination:
+                reader.backup(destination)
+                destination.execute("PRAGMA journal_mode=DELETE").fetchone()
+                check = destination.execute("PRAGMA integrity_check").fetchone()
+                if not check or check[0] != "ok":
+                    raise RuntimeError(f"备份完整性检查失败: {check[0] if check else None}")
+        except Exception:
+            backup_path.unlink(missing_ok=True)
+            Path(f"{backup_path}-wal").unlink(missing_ok=True)
+            Path(f"{backup_path}-shm").unlink(missing_ok=True)
+            raise
+        backup = str(backup_path)
         conn.execute(f"CREATE TABLE IF NOT EXISTS {MAP_TABLE} (source_id TEXT PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE)")
         # Legacy app deletes and --replace must also detach source identity.
         # Otherwise SQLite could reuse a row ID and map it to the wrong source.
