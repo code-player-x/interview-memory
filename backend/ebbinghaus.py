@@ -19,6 +19,7 @@ MAX_REVIEW_DAYS = 36500
 MAX_REVIEW_STAGES = 100
 DEFAULT_EASE_FACTOR = 2.5
 MIN_EASE_FACTOR = 1.3
+SM2_INITIAL_INTERVAL_DAYS = 1
 VALID_SCHEDULE_MODES = ("ebbinghaus", "sm2")
 
 
@@ -59,6 +60,21 @@ def next_review_after_days(days: int, base: datetime = None) -> datetime:
         base = utcnow_naive()
     clamped = max(1, min(int(days), MAX_REVIEW_DAYS))
     return base + timedelta(days=clamped)
+
+
+def initial_review_at(
+    schedule_mode: Optional[str],
+    steps: List[int],
+    base: datetime = None,
+) -> datetime:
+    """统一的首次建计划与重新学习到期时间策略。
+
+    SM-2 使用独立的初始间隔（SM2_INITIAL_INTERVAL_DAYS），不受固定艾宾浩斯
+    ebbinghaus_steps 首间隔影响；固定艾宾浩斯模式使用 steps[0]。
+    """
+    if normalize_schedule_mode(schedule_mode) == "sm2":
+        return next_review_after_days(SM2_INITIAL_INTERVAL_DAYS, base=base)
+    return next_review_for_stage(1, steps, base=base)
 
 
 def sm2_next(

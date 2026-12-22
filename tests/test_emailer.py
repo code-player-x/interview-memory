@@ -182,3 +182,149 @@ def test_review_email_and_timeutil_use_zoneinfo_for_historical_dst_dates(monkeyp
     may_start, may_end = timeutil.local_day_utc_bounds(date(2026, 5, 11), tz=ny)
     assert may_start <= summer_utc < may_end
 
+
+def test_scheduler_and_email_share_consistent_timezone_for_custom_now(tmp_path, monkeypatch):
+    """P2-06: Custom aware now in UTC vs Asia/Shanghai keeps delivery_day and rendered email dates consistent."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend import models, scheduler
+    from backend.db import Base
+    from backend.scheduler_models import DailyReviewDelivery
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    # 2026-11-17 16:30 UTC == 2026-11-18 00:30 Asia/Shanghai
+    utc_instant = datetime(2026, 11, 17, 16, 30, 0, tzinfo=timezone.utc)
+    shanghai_instant = utc_instant.astimezone(shanghai)
+    naive_utc_wrong = datetime(2026, 11, 17, 16, 30, 0)
+
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    monkeypatch.delenv("APP_TIMEZONE", raising=False)
+
+    # Pure YYYY-MM-DD stays verbatim; ISO datetime converts to target timezone.
+    assert emailer._format_date("2026-11-17", tz=shanghai) == "2026-11-17"
+    assert emailer._format_date("2026-11-17T16:30:00Z", tz=timezone.utc) == "2026-11-17"
+    assert emailer._format_date("2026-11-17T16:30:00Z", tz=shanghai) == "2026-11-18"
+
+    for label, now_arg, expected_day in [
+        ("utc", utc_instant, "2026-11-17"),
+        ("shanghai", shanghai_instant, "2026-11-18"),
+    ]:
+        engine = create_engine("sqlite:///" + (tmp_path / f"tz_{label}.db").as_posix())
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine)
+        try:
+            with sessions() as db:
+                db.add(models.Settings(id=1, email="reader@example.com", push_time="00:00", app_base_url="http://localhost:8000"))
+                q = models.Question(category="网络", question_text="跨时区题", reference_answer="答案")
+                db.add(q)
+                db.flush()
+                db.add(models.WrongBook(
+                    question_id=q.id, first_wrong_at=naive_utc_wrong,
+                    wrong_count=1, last_user_answer="错答", mastery="learning",
+                ))
+                db.add(models.ReviewSchedule(
+                    question_id=q.id, stage=1, status="pending",
+                    next_review_at=datetime(2026, 11, 17, 0, 0, 0), review_count=0,
+                ))
+                db.commit()
+
+            rendered_bodies = []
+
+            def fake_send(_to, items, base_url, review_date, tz):
+                rendered_bodies.append(
+                    emailer.render_review_email(items, base_url, review_date=review_date, tz=tz)
+                )
+                return True
+
+            monkeypatch.setattr(scheduler, "SessionLocal", sessions)
+            monkeypatch.setattr(scheduler, "_smtp_configured", lambda: True)
+            monkeypatch.setattr(scheduler, "send_review_email", fake_send)
+
+            assert scheduler.run_daily_review(respect_schedule=False, now=now_arg) == 1
+            assert len(rendered_bodies) == 1
+            assert f"（{expected_day}）" in rendered_bodies[0]
+            assert f"首次错误：{expected_day}" in rendered_bodies[0]
+            with sessions() as db:
+                delivery = db.query(DailyReviewDelivery).one()
+                assert delivery.delivery_day.isoformat() == expected_day
+        finally:
+            engine.dispose()
+
+
+@pytest.mark.parametrize("mode", ["app_timezone_env", "explicit_tz_param"])
+def test_same_utc_instant_with_different_offsets_deduplicates_under_business_timezone(
+    cross_backend_db, monkeypatch, mode
+):
+    """P2-05: Same UTC instant passed with UTC vs +08:00 deduplicates under configured business timezone."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    from backend import models, scheduler
+    from backend.scheduler_models import DailyReviewDelivery
+
+    _engine, sessions = cross_backend_db
+    shanghai = ZoneInfo("Asia/Shanghai")
+    utc_now = datetime(2026, 11, 17, 16, 30, tzinfo=timezone.utc)
+    offset_now = datetime(2026, 11, 18, 0, 30, tzinfo=timezone(timedelta(hours=8)))
+    assert utc_now == offset_now
+
+    if mode == "app_timezone_env":
+        monkeypatch.setenv("APP_TIMEZONE", "Asia/Shanghai")
+        monkeypatch.setenv("TZ", "UTC")
+        tz_kwargs = {}
+    else:
+        monkeypatch.delenv("APP_TIMEZONE", raising=False)
+        monkeypatch.setenv("TZ", "UTC")
+        tz_kwargs = {"tz": shanghai}
+
+    with sessions() as db:
+        db.add(models.Settings(
+            id=1,
+            email="reader@example.com",
+            push_time="00:00",
+            app_base_url="http://localhost:8000",
+        ))
+        q = models.Question(category="网络", question_text="业务时区去重题", reference_answer="答案")
+        db.add(q)
+        db.flush()
+        db.add(models.WrongBook(
+            question_id=q.id,
+            first_wrong_at=datetime(2026, 11, 17, 16, 30, 0),
+            wrong_count=1,
+            last_user_answer="错答",
+            mastery="learning",
+        ))
+        db.add(models.ReviewSchedule(
+            question_id=q.id,
+            stage=1,
+            status="pending",
+            next_review_at=datetime(2026, 11, 17, 0, 0, 0),
+            review_count=0,
+        ))
+        db.commit()
+
+    rendered_bodies = []
+
+    def fake_send(_to, items, base_url, review_date, tz):
+        rendered_bodies.append(
+            emailer.render_review_email(items, base_url, review_date=review_date, tz=tz)
+        )
+        return True
+
+    monkeypatch.setattr(scheduler, "SessionLocal", sessions)
+    monkeypatch.setattr(scheduler, "_smtp_configured", lambda: True)
+    monkeypatch.setattr(scheduler, "send_review_email", fake_send)
+
+    assert scheduler.run_daily_review(respect_schedule=False, now=utc_now, **tz_kwargs) == 1
+    assert scheduler.run_daily_review(respect_schedule=False, now=offset_now, **tz_kwargs) == 0
+
+    assert len(rendered_bodies) == 1
+    assert "（2026-11-18）" in rendered_bodies[0]
+    assert "首次错误：2026-11-18" in rendered_bodies[0]
+
+    with sessions() as db:
+        deliveries = db.query(DailyReviewDelivery).all()
+        assert len(deliveries) == 1
+        assert deliveries[0].delivery_day.isoformat() == "2026-11-18"
+

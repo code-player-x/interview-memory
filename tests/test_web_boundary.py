@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -38,7 +39,7 @@ def test_web_import_uses_configured_root(tmp_path, monkeypatch):
         (root / "bank.json").write_text('{"questions":[]}')
         assert load("bank.json").status_code == 200
         assert load("missing.json").status_code == 404
-        name = "batch-atomicity-and-duplicate-test"
+        name = f"batch-atomicity-and-duplicate-{uuid.uuid4().hex[:8]}"
         rows = [{"question": name}, {"question": name + " "}, {"question": name + "-bad", "key_points": 3}]
         bank = root / "bank.json"
         bank.write_text(json.dumps({"questions": rows}))

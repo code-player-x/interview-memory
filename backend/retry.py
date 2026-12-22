@@ -47,14 +47,18 @@ def enqueue_pending(db, submission, activity_day=None, judge_input=None):
 
 def _backfill_pending():
     with SessionLocal() as db:
+        # 锁顺序与 _claim/_complete 一致：先清理 JudgmentRetry 再更新 Submission，避免 PostgreSQL 死锁。
+        db.query(JudgmentRetry).filter(~JudgmentRetry.submission_id.in_(
+            db.query(models.Submission.id).filter(
+                models.Submission.judge_by == "pending",
+                models.Submission.question_id.in_(db.query(models.Question.id)),
+            )
+        )).delete(synchronize_session=False)
         # 保留历史作答，终止已删除题目的 pending，防止每轮回填同一孤儿。
         db.query(models.Submission).filter(
             models.Submission.judge_by == "pending",
             ~models.Submission.question_id.in_(db.query(models.Question.id)),
         ).update({"judge_by": "cancelled", "explanation": "题目已删除，已停止判题"}, synchronize_session=False)
-        db.query(JudgmentRetry).filter(~JudgmentRetry.submission_id.in_(
-            db.query(models.Submission.id).filter(models.Submission.judge_by == "pending")
-        )).delete(synchronize_session=False)
         rows = (db.query(models.Submission).outerjoin(
             JudgmentRetry, JudgmentRetry.submission_id == models.Submission.id,
         ).filter(

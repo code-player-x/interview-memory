@@ -1,68 +1,36 @@
 """Observability tests for GET /api/admin/jobs."""
-import os
-import re
-import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 import backend.app as appmod
-import backend.db as db_mod
 from backend import models, scheduler as scheduler_mod
-from backend.db import Base, get_db
+from backend.db import get_db
 from backend.retry_models import JudgmentRetry
 from backend.scheduler import _NullScheduler
 from backend.scheduler_models import DailyReviewDelivery
 
 
-def _pg_url_for_schema(url: str, schema: str) -> str:
-    parts = urlsplit(url)
-    params = parse_qsl(parts.query, keep_blank_values=True)
-    search_opt = f"-csearch_path={schema}"
-    merged = False
-    new_params = []
-    for key, value in params:
-        if key == "options":
-            cleaned = re.sub(r"(?:^|\s)-c\s*search_path=\S+", "", value).strip()
-            value = f"{cleaned} {search_opt}".strip() if cleaned else search_opt
-            merged = True
-        new_params.append((key, value))
-    if not merged:
-        new_params.append(("options", search_opt))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(new_params), parts.fragment))
+def _assert_utc_iso(raw: str, expected: datetime | None = None) -> datetime:
+    assert isinstance(raw, str)
+    assert raw.endswith("Z")
+    parsed = datetime.fromisoformat(raw)
+    assert parsed.tzinfo == timezone.utc
+    if expected is not None:
+        expected_utc = (
+            expected.replace(tzinfo=timezone.utc)
+            if expected.tzinfo is None
+            else expected.astimezone(timezone.utc)
+        )
+        assert parsed == expected_utc
+    return parsed
 
 
 @pytest.fixture
-def ops_api(tmp_path, monkeypatch):
-    test_db_url = os.environ.get("TEST_DATABASE_URL", "").strip()
-    expect_pg = bool(test_db_url and make_url(test_db_url).get_backend_name() == "postgresql")
-    if expect_pg:
-        assert db_mod.engine.dialect.name == "postgresql", (
-            f"Expected PostgreSQL dialect when TEST_DATABASE_URL is PostgreSQL, got {db_mod.engine.dialect.name}"
-        )
-
-    pg_schema = None
-    if db_mod.engine.dialect.name == "postgresql":
-        pg_schema = f"im_ops_{uuid.uuid4().hex[:12]}"
-        with db_mod.engine.begin() as conn:
-            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{pg_schema}"'))
-        base_url = test_db_url or db_mod.DATABASE_URL
-        engine = create_engine(_pg_url_for_schema(base_url, pg_schema), future=True, pool_pre_ping=True)
-        assert engine.dialect.name == "postgresql"
-    else:
-        engine = create_engine(
-            "sqlite:///" + (tmp_path / "ops_jobs.db").as_posix(),
-            connect_args={"check_same_thread": False},
-        )
-
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+def ops_api(cross_backend_db, monkeypatch):
+    _engine, sessions = cross_backend_db
 
     def dependency():
         with sessions() as db:
@@ -78,10 +46,6 @@ def ops_api(tmp_path, monkeypatch):
     finally:
         appmod.app.state.scheduler = previous_scheduler
         appmod.app.dependency_overrides.pop(get_db, None)
-        engine.dispose()
-        if pg_schema is not None:
-            with db_mod.engine.begin() as conn:
-                conn.execute(text(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE'))
 
 
 def test_scheduler_status_transitions_and_next_runs(ops_api, monkeypatch):
@@ -225,9 +189,9 @@ def test_pending_submissions_and_retry_queue_metrics(ops_api):
 
     status = client.get("/api/admin/jobs").json()
     assert status["queued_judgments"] == 2
-    assert datetime.fromisoformat(status["oldest_scheduled_retry_utc"]) == retry_earlier
+    _assert_utc_iso(status["oldest_scheduled_retry_utc"], retry_earlier)
     assert status["pending_submissions"] == 3
-    assert datetime.fromisoformat(status["oldest_pending_submission_utc"]) == legacy_time
+    _assert_utc_iso(status["oldest_pending_submission_utc"], legacy_time)
 
 
 def test_latest_delivery_tie_breaker_uses_delivery_key_desc(ops_api):
@@ -258,8 +222,8 @@ def test_latest_delivery_tie_breaker_uses_delivery_key_desc(ops_api):
     assert latest["day"] == "2026-05-02"
     assert latest["status"] == "sent"
     assert latest["items"] == 4
-    assert datetime.fromisoformat(latest["claimed_at_utc"]) == shared_claim_time
-    assert datetime.fromisoformat(latest["finished_at_utc"]) == shared_claim_time + timedelta(seconds=8)
+    _assert_utc_iso(latest["claimed_at_utc"], shared_claim_time)
+    _assert_utc_iso(latest["finished_at_utc"], shared_claim_time + timedelta(seconds=8))
 
 
 def test_worker_return_vs_smtp_confirmation_and_listener_events(ops_api, monkeypatch):
@@ -328,8 +292,9 @@ def test_worker_return_vs_smtp_confirmation_and_listener_events(ops_api, monkeyp
         assert delivery_day1["day"] == "2026-05-01"
         assert delivery_day1["status"] == "unknown"
         assert delivery_day1["items"] == 1
-        assert datetime.fromisoformat(delivery_day1["claimed_at_utc"]) == day1.replace(tzinfo=None)
+        _assert_utc_iso(delivery_day1["claimed_at_utc"], day1)
         assert delivery_day1["finished_at_utc"] is not None
+        _assert_utc_iso(delivery_day1["finished_at_utc"])
 
         # Listener also records "error" and "missed" outcomes distinctly.
         real_sched._dispatch_event(
@@ -355,8 +320,9 @@ def test_worker_return_vs_smtp_confirmation_and_listener_events(ops_api, monkeyp
         assert delivery_day2["day"] == "2026-05-02"
         assert delivery_day2["status"] == "sent"
         assert delivery_day2["items"] == 1
-        assert datetime.fromisoformat(delivery_day2["claimed_at_utc"]) == day2.replace(tzinfo=None)
+        _assert_utc_iso(delivery_day2["claimed_at_utc"], day2)
         assert delivery_day2["finished_at_utc"] is not None
+        _assert_utc_iso(delivery_day2["finished_at_utc"])
     finally:
         real_sched.shutdown(wait=True)
 
@@ -449,3 +415,73 @@ def test_admin_jobs_omits_recipient_answers_and_secrets(ops_api, monkeypatch):
         "claimed_at_utc",
         "finished_at_utc",
     }
+    _assert_utc_iso(payload["oldest_scheduled_retry_utc"], datetime(2026, 5, 1, 7, 5, 0))
+    _assert_utc_iso(payload["oldest_pending_submission_utc"], datetime(2026, 5, 1, 7, 0, 0))
+    _assert_utc_iso(payload["latest_delivery"]["claimed_at_utc"], datetime(2026, 5, 1, 10, 0, tzinfo=timezone.utc))
+    _assert_utc_iso(payload["latest_delivery"]["finished_at_utc"])
+
+
+def test_daily_review_future_now_utc_timestamps_monotonic(ops_api, monkeypatch):
+    client, sessions = ops_api
+    monkeypatch.setattr(scheduler_mod, "SessionLocal", sessions)
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_USER", "mailer@example.test")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-secret-value")
+    monkeypatch.setattr(scheduler_mod, "send_review_email", lambda *a, **k: True)
+
+    future_now = datetime(2099, 1, 1, 10, 0, tzinfo=timezone.utc)
+
+    with sessions() as db:
+        q = models.Question(
+            category="Network",
+            question_text="Explain TCP handshake.",
+            reference_answer="SYN, SYN-ACK, ACK.",
+        )
+        db.add(q)
+        db.flush()
+        db.add(models.Settings(id=1, email="user@example.test", push_time="09:00"))
+        db.add(models.WrongBook(
+            question_id=q.id,
+            first_wrong_at=datetime(2026, 4, 25, 8, 0),
+            wrong_count=1,
+            last_user_answer="wrong",
+            mastery="learning",
+            updated_at=datetime(2026, 4, 25, 8, 0),
+        ))
+        db.add(models.ReviewSchedule(
+            question_id=q.id,
+            stage=1,
+            next_review_at=datetime(2026, 4, 30, 0, 0),
+            review_count=0,
+            status="pending",
+        ))
+        db.commit()
+
+    assert scheduler_mod.run_daily_review(respect_schedule=False, now=future_now) == 1
+
+    latest = client.get("/api/admin/jobs").json()["latest_delivery"]
+    assert latest["day"] == "2099-01-01"
+    assert latest["status"] == "sent"
+    claimed_at = _assert_utc_iso(latest["claimed_at_utc"], future_now)
+    finished_at = _assert_utc_iso(latest["finished_at_utc"])
+    assert finished_at >= claimed_at
+
+
+def test_latest_delivery_preserves_null_finished_at(ops_api):
+    client, sessions = ops_api
+    claim_time = datetime(2026, 5, 3, 9, 0, 0)
+    with sessions() as db:
+        db.add(DailyReviewDelivery(
+            delivery_key="c" * 64,
+            delivery_day=date(2026, 5, 3),
+            status="claimed",
+            item_count=1,
+            claimed_at=claim_time,
+            finished_at=None,
+        ))
+        db.commit()
+
+    latest = client.get("/api/admin/jobs").json()["latest_delivery"]
+    assert latest["status"] == "claimed"
+    _assert_utc_iso(latest["claimed_at_utc"], claim_time)
+    assert latest["finished_at_utc"] is None

@@ -14,23 +14,20 @@ from backend.timeutil import utcnow_naive
 
 
 @pytest.fixture
-def sm2_api(tmp_path):
-    engine = create_engine(
-        "sqlite:///" + (tmp_path / "sm2.db").as_posix(),
-        connect_args={"check_same_thread": False},
-    )
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, autoflush=False)
+def sm2_api(cross_backend_db, monkeypatch):
+    _engine, sessions = cross_backend_db
 
     def dependency():
         with sessions() as db:
             yield db
 
+    monkeypatch.setattr(appmod, "init_db", lambda: None)
     appmod.app.dependency_overrides[get_db] = dependency
-    with TestClient(appmod.app) as client:
-        yield client, sessions
-    appmod.app.dependency_overrides.pop(get_db, None)
-    engine.dispose()
+    try:
+        with TestClient(appmod.app) as client:
+            yield client, sessions
+    finally:
+        appmod.app.dependency_overrides.pop(get_db, None)
 
 
 def test_sm2_unit_progression_and_reset():
@@ -361,4 +358,291 @@ def test_legacy_42e43ba_sm2_upgrade_preserves_state_and_handles_hybrid_idempoten
             appmod.app.dependency_overrides.pop(get_db, None)
     finally:
         engine.dispose()
+
+
+def test_default_seven_step_stage8_collision_and_mode_switch_optimistic_lock(sm2_api):
+    """P1-04: Default 7-step Ebbinghaus mark_mastered (stage=8) vs SM-2 stage=8, plus mode-switch 409."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert base_settings["ebbinghaus_steps"] == "1,2,4,7,15,30,60"
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+
+    qid = client.post("/api/questions/import", json={
+        "category": "并发", "question_text": "默认7阶段与SM-2 stage=8冲突", "reference_answer": "答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid, wrong_count=1, mastery="reviewing"))
+        db.add(models.ReviewSchedule(
+            question_id=qid, stage=8, status="pending", schedule_mode="sm2",
+            sm2_repetitions=7, interval_days=90, ease_factor=2.5,
+            next_review_at=utcnow_naive() - timedelta(hours=1), review_count=7, version=7,
+        ))
+        db.commit()
+
+    # Tab A loads due card in SM-2 mode (stage=8, review_count=7, status=pending, version=7).
+    due_card = client.get("/api/review/due").json()[0]
+    assert (due_card["stage"], due_card["review_count"], due_card["status"], due_card["version"]) == (8, 7, "pending", 7)
+    assert due_card["active_schedule_mode"] == "sm2"
+
+    # Tab B manually marks mastered -> stage remains 8, review_count remains 7, status=done, version=8.
+    assert client.post(f"/api/wrong-book/{qid}/master").status_code == 200
+
+    # Tab A submits stale feedback -> must 409 and preserve mastered state.
+    stale_master = client.post(f"/api/review/{qid}", json={
+        "remembered": True,
+        "expected_stage": due_card["stage"],
+        "expected_review_count": due_card["review_count"],
+        "expected_status": due_card["status"],
+        "expected_version": due_card["version"],
+        "expected_schedule_mode": due_card["active_schedule_mode"],
+    })
+    assert stale_master.status_code == 409
+    with sessions() as db:
+        assert db.query(models.ReviewSchedule).filter_by(question_id=qid).one().status == "done"
+        assert db.query(models.WrongBook).filter_by(question_id=qid).one().mastery == "mastered"
+
+    # Mode-switch conflict: Tab A loads pending card under ebbinghaus, Tab B switches to sm2 -> 409.
+    qid2 = client.post("/api/questions/import", json={
+        "category": "并发", "question_text": "模式切换乐观锁", "reference_answer": "答案",
+    }).json()["id"]
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "ebbinghaus"}).status_code == 200
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid2, wrong_count=1, mastery="reviewing"))
+        db.add(models.ReviewSchedule(
+            question_id=qid2, stage=2, status="pending", schedule_mode="ebbinghaus",
+            next_review_at=utcnow_naive() - timedelta(hours=1), review_count=1, version=1,
+        ))
+        db.commit()
+
+    card2 = [c for c in client.get("/api/review/due").json() if c["question_id"] == qid2][0]
+    assert card2["active_schedule_mode"] == "ebbinghaus"
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+
+    stale_mode = client.post(f"/api/review/{qid2}", json={
+        "remembered": True,
+        "expected_stage": card2["stage"],
+        "expected_review_count": card2["review_count"],
+        "expected_status": card2["status"],
+        "expected_version": card2["version"],
+        "expected_schedule_mode": card2["active_schedule_mode"],
+    })
+    assert stale_mode.status_code == 409
+    with sessions() as db:
+        rs2 = db.query(models.ReviewSchedule).filter_by(question_id=qid2).one()
+        assert rs2.version == 1 and rs2.review_count == 1 and rs2.schedule_mode == "ebbinghaus"
+
+
+def test_mastered_preservation_and_multi_hop_mode_switches_clean_ef(sm2_api):
+    """P1-03: Mastered records stay mastered on remembered=True across switches; Ebbinghaus clears stale EF."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+
+    qid = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "多次切换与已掌握保护", "reference_answer": "答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid, wrong_count=1, mastery="reviewing"))
+        db.add(models.ReviewSchedule(
+            question_id=qid, stage=4, status="pending", schedule_mode="ebbinghaus",
+            next_review_at=utcnow_naive() - timedelta(hours=1), review_count=3, version=3,
+        ))
+        db.commit()
+
+    # 1) Ebbinghaus(stage=4) -> SM-2 -> boost EF to 2.7
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+    r1 = client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 5}).json()
+    assert (r1["sm2_repetitions"], r1["interval_days"], r1["ease_factor"]) == (1, 1, 2.6)
+    r2 = client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 5}).json()
+    assert (r2["sm2_repetitions"], r2["interval_days"], r2["ease_factor"]) == (2, 6, 2.7)
+
+    # 2) Switch back to Ebbinghaus -> clears stale EF/interval/reps
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "ebbinghaus"}).status_code == 200
+    r3 = client.post(f"/api/review/{qid}", json={"remembered": True}).json()
+    assert (r3["stage"], r3["status"]) == (2, "pending")
+    with sessions() as db:
+        rs = db.query(models.ReviewSchedule).filter_by(question_id=qid).one()
+        assert rs.ease_factor == ebbinghaus.DEFAULT_EASE_FACTOR
+        assert rs.interval_days == 0 and rs.sm2_repetitions == 0
+
+    # 3) Switch back to SM-2 again -> starts clean at EF=2.5 (not stale 2.7)
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+    r4 = client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 4}).json()
+    assert (r4["sm2_repetitions"], r4["interval_days"], r4["ease_factor"]) == (1, 1, 2.5)
+
+    # 4) Mark mastered -> remembered=True under SM-2 or Ebbinghaus keeps status=done & mastery=mastered
+    assert client.post(f"/api/wrong-book/{qid}/master").status_code == 200
+    r5 = client.post(f"/api/review/{qid}", json={"remembered": True, "quality": 4}).json()
+    assert r5["status"] == "done"
+    with sessions() as db:
+        assert db.query(models.WrongBook).filter_by(question_id=qid).one().mastery == "mastered"
+
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "ebbinghaus"}).status_code == 200
+    r6 = client.post(f"/api/review/{qid}", json={"remembered": True}).json()
+    assert r6["status"] == "done"
+    with sessions() as db:
+        assert db.query(models.WrongBook).filter_by(question_id=qid).one().mastery == "mastered"
+
+
+def test_sm2_reopen_mastered_schedule_ignores_custom_ebbinghaus_steps_and_resets_ef(sm2_api):
+    """P2-01: Answering wrong on a mastered question under SM-2 schedules 1 day and resets EF to 2.5."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert client.post("/api/settings", json={
+        **base_settings, "ebbinghaus_steps": "30,60,90", "schedule_mode": "sm2",
+    }).status_code == 200
+
+    qid = client.post("/api/questions/import", json={
+        "category": "系统", "question_text": "SM-2 已掌握后重开", "reference_answer": "核心机制原理",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(question_id=qid, wrong_count=2, mastery="mastered"))
+        db.add(models.ReviewSchedule(
+            question_id=qid, stage=5, status="done", schedule_mode="sm2",
+            sm2_repetitions=4, interval_days=40, ease_factor=1.6,
+            next_review_at=utcnow_naive() + timedelta(days=40), review_count=5, version=5,
+        ))
+        db.commit()
+
+    before = utcnow_naive()
+    res = client.post("/api/answer", json={"question_id": qid, "user_answer": "完全答错"})
+    assert res.status_code == 200 and res.json()["is_correct"] is False
+
+    with sessions() as db:
+        rs = db.query(models.ReviewSchedule).filter_by(question_id=qid).one()
+        assert rs.status == "pending"
+        assert rs.schedule_mode == "sm2"
+        assert rs.stage == 1
+        assert rs.sm2_repetitions == 0
+        assert rs.interval_days == 0
+        assert rs.ease_factor == ebbinghaus.DEFAULT_EASE_FACTOR
+        assert rs.review_count == 5
+        assert rs.version == 6
+        assert before + timedelta(hours=23) <= rs.next_review_at <= before + timedelta(days=1, minutes=5)
+
+
+def test_wrong_answer_resets_progressed_pending_sm2_and_preserves_already_due_stage1(sm2_api):
+    """P1-1: Wrong answer resets progressed pending SM-2 schedule and keeps already-due stage=1 cards due."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert client.post("/api/settings", json={
+        **base_settings, "ebbinghaus_steps": "30,60,90", "schedule_mode": "sm2",
+    }).status_code == 200
+
+    q_progressed = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "SM-2 已推进答错重置", "reference_answer": "核心机制原理",
+    }).json()["id"]
+    q_due_stage1 = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "SM-2 已到期一阶答错", "reference_answer": "核心机制原理",
+    }).json()["id"]
+    q_due_progressed = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "SM-2 已到期高阶答错", "reference_answer": "核心机制原理",
+    }).json()["id"]
+
+    due_at = (utcnow_naive() - timedelta(hours=2)).replace(microsecond=0)
+    with sessions() as db:
+        db.add_all([
+            models.WrongBook(question_id=q_progressed, wrong_count=1, mastery="reviewing"),
+            models.ReviewSchedule(
+                question_id=q_progressed, stage=5, status="pending", schedule_mode="sm2",
+                sm2_repetitions=4, interval_days=38, ease_factor=2.6,
+                next_review_at=utcnow_naive() + timedelta(days=35), review_count=4, version=4,
+            ),
+            models.WrongBook(question_id=q_due_stage1, wrong_count=1, mastery="learning"),
+            models.ReviewSchedule(
+                question_id=q_due_stage1, stage=1, status="pending", schedule_mode="sm2",
+                sm2_repetitions=0, interval_days=0, ease_factor=2.5,
+                next_review_at=due_at, review_count=0, version=2,
+            ),
+            models.WrongBook(question_id=q_due_progressed, wrong_count=1, mastery="reviewing"),
+            models.ReviewSchedule(
+                question_id=q_due_progressed, stage=4, status="pending", schedule_mode="sm2",
+                sm2_repetitions=3, interval_days=15, ease_factor=2.4,
+                next_review_at=due_at, review_count=3, version=3,
+            ),
+        ])
+        db.commit()
+
+    before = utcnow_naive()
+    for qid in (q_progressed, q_due_stage1, q_due_progressed):
+        res = client.post("/api/answer", json={"question_id": qid, "user_answer": "完全答错"})
+        assert res.status_code == 200 and res.json()["is_correct"] is False
+    after = utcnow_naive()
+
+    with sessions() as db:
+        rs_prog = db.query(models.ReviewSchedule).filter_by(question_id=q_progressed).one()
+        assert rs_prog.status == "pending"
+        assert rs_prog.schedule_mode == "sm2"
+        assert rs_prog.stage == 1
+        assert rs_prog.sm2_repetitions == 0
+        assert rs_prog.interval_days == 0
+        assert rs_prog.ease_factor == 2.6
+        assert rs_prog.review_count == 4
+        assert rs_prog.version == 5
+        assert before + timedelta(days=1) - timedelta(seconds=2) <= rs_prog.next_review_at <= after + timedelta(days=1) + timedelta(seconds=2)
+
+        rs_due1 = db.query(models.ReviewSchedule).filter_by(question_id=q_due_stage1).one()
+        assert rs_due1.status == "pending"
+        assert rs_due1.stage == 1
+        assert rs_due1.sm2_repetitions == 0
+        assert rs_due1.interval_days == 0
+        assert rs_due1.next_review_at == due_at
+        assert rs_due1.version == 2
+
+        rs_due_prog = db.query(models.ReviewSchedule).filter_by(question_id=q_due_progressed).one()
+        assert rs_due_prog.status == "pending"
+        assert rs_due_prog.stage == 1
+        assert rs_due_prog.sm2_repetitions == 0
+        assert rs_due_prog.interval_days == 0
+        assert rs_due_prog.ease_factor == 2.4
+        assert rs_due_prog.review_count == 3
+        assert rs_due_prog.version == 4
+        assert rs_due_prog.next_review_at == due_at
+
+
+def test_mark_mastered_in_sm2_preserves_stage_and_bumps_version(sm2_api):
+    """P1-1: mark_mastered under SM-2 sets status=done and bumps version without overwriting SM-2 stage."""
+    client, sessions = sm2_api
+    base_settings = client.get("/api/settings").json()
+    assert base_settings["ebbinghaus_steps"] == "1,2,4,7,15,30,60"
+    assert client.post("/api/settings", json={**base_settings, "schedule_mode": "sm2"}).status_code == 200
+
+    qid_sm2 = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "SM-2 标记掌握保留阶段", "reference_answer": "答案",
+    }).json()["id"]
+    qid_eb = client.post("/api/questions/import", json={
+        "category": "算法", "question_text": "艾宾浩斯标记掌握推进阶段", "reference_answer": "答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add_all([
+            models.WrongBook(question_id=qid_sm2, wrong_count=2, mastery="reviewing"),
+            models.ReviewSchedule(
+                question_id=qid_sm2, stage=3, status="pending", schedule_mode="sm2",
+                sm2_repetitions=2, interval_days=6, ease_factor=2.6,
+                next_review_at=utcnow_naive() + timedelta(days=5), review_count=2, version=3,
+            ),
+            models.WrongBook(question_id=qid_eb, wrong_count=1, mastery="reviewing"),
+            models.ReviewSchedule(
+                question_id=qid_eb, stage=2, status="pending", schedule_mode="ebbinghaus",
+                next_review_at=utcnow_naive() + timedelta(days=2), review_count=1, version=1,
+            ),
+        ])
+        db.commit()
+
+    assert client.post(f"/api/wrong-book/{qid_sm2}/master").status_code == 200
+    assert client.post(f"/api/wrong-book/{qid_eb}/master").status_code == 200
+
+    with sessions() as db:
+        rs_sm2 = db.query(models.ReviewSchedule).filter_by(question_id=qid_sm2).one()
+        assert rs_sm2.status == "done"
+        assert rs_sm2.stage == 3
+        assert rs_sm2.version == 4
+        assert rs_sm2.schedule_mode == "sm2"
+        assert db.query(models.WrongBook).filter_by(question_id=qid_sm2).one().mastery == "mastered"
+
+        rs_eb = db.query(models.ReviewSchedule).filter_by(question_id=qid_eb).one()
+        assert rs_eb.status == "done"
+        assert rs_eb.stage == 8  # len("1,2,4,7,15,30,60") + 1
+        assert rs_eb.version == 2
+        assert db.query(models.WrongBook).filter_by(question_id=qid_eb).one().mastery == "mastered"
+
 

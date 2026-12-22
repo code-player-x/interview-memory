@@ -6,25 +6,20 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
 
+import backend.db as db_mod
 from backend import models, retry
-from backend.db import Base
 from backend.retry_models import JudgmentRetry
 from backend.timeutil import utcnow_naive
 
 
 @pytest.fixture
-def database(tmp_path, monkeypatch):
-    url = "sqlite:///" + (tmp_path / "retry.db").as_posix()
-    engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15})
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, autoflush=False)
+def database(cross_backend_db, monkeypatch):
+    engine, sessions = cross_backend_db
+    url = engine.url.render_as_string(hide_password=False)
     monkeypatch.setattr(retry, "SessionLocal", sessions)
     monkeypatch.setattr(retry, "has_remote_judge", lambda: True)
     yield sessions, url
-    engine.dispose()
 
 
 def pending(database, *, queued=True):
@@ -166,6 +161,10 @@ def test_legacy_queue_keeps_first_available_question_snapshot(database):
     assert subsequent["reference"] == initial["reference"] == "reference"
 
 
+@pytest.mark.skipif(
+    db_mod.engine.dialect.name != "sqlite",
+    reason="SQLite-specific PK reuse behavior",
+)
 @pytest.mark.parametrize("replace_after_claim", [False, True])
 def test_legacy_pending_cannot_grade_a_reused_question_id(database, replace_after_claim):
     sid, qid, day = pending(database, queued=False)
@@ -347,7 +346,7 @@ def test_exponential_backoff_sequence_caps_at_60_minutes(database):
         now = now + timedelta(seconds=expected_delay)
 
 
-def test_remote_judge_turned_off_end_to_end_leaves_pending_without_heuristic(tmp_path, monkeypatch):
+def test_remote_judge_turned_off_end_to_end_leaves_pending_without_heuristic(cross_backend_db, monkeypatch):
     import asyncio
     import httpx
     from fastapi.testclient import TestClient
@@ -365,11 +364,9 @@ def test_remote_judge_turned_off_end_to_end_leaves_pending_without_heuristic(tmp
         async def __aexit__(self, *args):
             return False
 
-    url = "sqlite:///" + (tmp_path / "remote_off.db").as_posix()
-    engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15})
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, autoflush=False)
+    _engine, sessions = cross_backend_db
     monkeypatch.setattr(retry, "SessionLocal", sessions)
+    monkeypatch.setattr(appmod, "init_db", lambda: None)
     monkeypatch.setattr(httpx, "AsyncClient", OfflineClient)
 
     remote_keys = (
@@ -450,7 +447,6 @@ def test_remote_judge_turned_off_end_to_end_leaves_pending_without_heuristic(tmp
             assert sub.is_correct is None
     finally:
         appmod.app.dependency_overrides.pop(appmod.get_db, None)
-        engine.dispose()
 
 
 @pytest.mark.parametrize("correct", [True, False])
@@ -873,3 +869,67 @@ def test_fast_path_update_bumps_under_counted_answered_and_null_submitted_at_gua
         assert (act1.answered, act1.correct, act1.wrong) == (2, 1, 1)
         act2 = db.get(models.Activity, day2)
         assert (act2.answered, act2.correct, act2.wrong) == (1, 1, 0)
+
+
+def test_two_workers_recovering_different_same_day_pending_with_missing_activity(database):
+    """P1-05: Two concurrent workers completing different pending submissions on the same day with missing Activity."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    sessions, _ = database
+    day = date.today() - timedelta(days=3)
+    noon = _local_day_utc_noon(day)
+    with sessions() as db:
+        q = models.Question(
+            question_text="双 worker 并发补判题",
+            reference_answer="标准答案",
+            created_at=noon - timedelta(days=1),
+        )
+        db.add(q)
+        db.flush()
+        sub1 = models.Submission(
+            question_id=q.id, user_answer="a1", judge_by="pending", submitted_at=noon,
+        )
+        sub2 = models.Submission(
+            question_id=q.id, user_answer="a2", judge_by="pending",
+            submitted_at=noon + timedelta(minutes=1),
+        )
+        db.add_all([sub1, sub2])
+        db.flush()
+        retry.enqueue_pending(db, sub1, activity_day=day)
+        retry.enqueue_pending(db, sub2, activity_day=day)
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid1, sid2 = sub1.id, sub2.id
+        assert db.get(models.Activity, day) is None
+
+    now = utcnow_naive()
+    claim1 = retry._claim(sid1, now)
+    claim2 = retry._claim(sid2, now)
+    assert claim1 is not None and claim2 is not None
+
+    barrier = Barrier(2)
+
+    def complete_one(claim, is_correct):
+        barrier.wait(timeout=5)
+        return retry._complete(
+            claim,
+            (is_correct, "ok" if is_correct else "bad", "" if is_correct else "reason", "agent"),
+            now,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(complete_one, claim1, True)
+        f2 = pool.submit(complete_one, claim2, False)
+        assert f1.result(timeout=20) is True
+        assert f2.result(timeout=20) is True
+
+    # Replaying either claim keeps counts completely unchanged.
+    assert retry._complete(claim1, (True, "replay", "", "agent"), now) is False
+    assert retry._complete(claim2, (False, "replay", "reason", "agent"), now) is False
+
+    with sessions() as db:
+        act = db.get(models.Activity, day)
+        assert act is not None
+        assert (act.answered, act.correct, act.wrong) == (2, 1, 1)
+        assert act.answered >= act.correct + act.wrong

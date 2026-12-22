@@ -17,8 +17,25 @@ from scripts.backup_data import create_snapshot, restore_snapshot, verify_snapsh
 
 
 @pytest.fixture
-def hw_api(tmp_path):
-    db_path = tmp_path / "hw.db"
+def hw_api(cross_backend_db, monkeypatch):
+    _engine, sessions = cross_backend_db
+
+    def dependency():
+        with sessions() as db:
+            yield db
+
+    monkeypatch.setattr(appmod, "init_db", lambda: None)
+    appmod.app.dependency_overrides[get_db] = dependency
+    try:
+        with TestClient(appmod.app) as client:
+            yield client, sessions
+    finally:
+        appmod.app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.fixture
+def sqlite_hw_api(tmp_path, monkeypatch):
+    db_path = tmp_path / "hw_sqlite.db"
     engine = create_engine(
         "sqlite:///" + db_path.as_posix(),
         connect_args={"check_same_thread": False},
@@ -30,15 +47,18 @@ def hw_api(tmp_path):
         with sessions() as db:
             yield db
 
+    monkeypatch.setattr(appmod, "init_db", lambda: None)
     appmod.app.dependency_overrides[get_db] = dependency
-    with TestClient(appmod.app) as client:
-        yield client, sessions, db_path
-    appmod.app.dependency_overrides.pop(get_db, None)
-    engine.dispose()
+    try:
+        with TestClient(appmod.app) as client:
+            yield client, sessions, db_path
+    finally:
+        appmod.app.dependency_overrides.pop(get_db, None)
+        engine.dispose()
 
 
 def test_activity_daily_aggregation_matches_submissions_across_normal_and_recovered_pending(hw_api, monkeypatch):
-    client, sessions, _db_path = hw_api
+    client, sessions = hw_api
     # Pin UTC clock deterministically to avoid ever crossing local midnight during test execution.
     fixed_now = datetime(2026, 5, 10, 12, 0, 0)
     clock = [fixed_now - timedelta(minutes=10)]
@@ -109,7 +129,7 @@ def test_activity_daily_aggregation_matches_submissions_across_normal_and_recove
 
 
 def test_activity_daily_aggregation_across_local_midnight(hw_api, monkeypatch):
-    client, sessions, _db_path = hw_api
+    client, sessions = hw_api
     local_tz = datetime.now().astimezone().tzinfo
     day1_utc = datetime(2026, 5, 10, 23, 55, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
     day2_utc = datetime(2026, 5, 11, 0, 5, 0, tzinfo=local_tz).astimezone(timezone.utc).replace(tzinfo=None)
@@ -184,7 +204,7 @@ def test_activity_daily_aggregation_across_local_midnight(hw_api, monkeypatch):
 
 
 def test_wrong_book_filters_and_reason_clustering(hw_api):
-    client, sessions, _db_path = hw_api
+    client, sessions = hw_api
     q1 = client.post("/api/questions/import", json={
         "category": "Redis", "question_text": "缓存穿透？", "reference_answer": "布隆过滤器",
     }).json()["id"]
@@ -212,8 +232,8 @@ def test_wrong_book_filters_and_reason_clustering(hw_api):
     assert reasons["未归类"] == [q3]
 
 
-def test_pdf_export_excluded_from_backup_snapshot_and_regeneratable(hw_api, tmp_path, monkeypatch):
-    client, sessions, db_path = hw_api
+def test_pdf_export_excluded_from_backup_snapshot_and_regeneratable(sqlite_hw_api, tmp_path, monkeypatch):
+    client, sessions, db_path = sqlite_hw_api
     base_dir = tmp_path / "app_root"
     images_dir = base_dir / "data" / "images"
     images_dir.mkdir(parents=True)
@@ -245,6 +265,19 @@ def test_pdf_export_excluded_from_backup_snapshot_and_regeneratable(hw_api, tmp_
     verify_snapshot(snapshot_dir)
     assert not (snapshot_dir / "wrong_book_export.pdf").exists()
     assert not list(snapshot_dir.rglob("*.pdf"))
+
+    # Add a post-snapshot wrong-book entry to the original DB to prove restoration truly reads
+    # the restored snapshot (count == 1) rather than accidentally hitting the original DB (count == 2).
+    extra_qid = client.post("/api/questions/import", json={
+        "category": "Redis", "question_text": "快照后新增错题", "reference_answer": "新答案",
+    }).json()["id"]
+    with sessions() as db:
+        db.add(models.WrongBook(
+            question_id=extra_qid, wrong_count=1, last_user_answer="错答2",
+            error_reason="遗漏要点", mastery="learning",
+        ))
+        db.commit()
+    assert len(client.get("/api/wrong-book").json()) == 2
 
     # Restore to a fresh directory, switch app to the restored DB + fresh root, remove original DB,
     # and confirm wrong-book data and PDF export regenerate cleanly from the restored database.

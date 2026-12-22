@@ -9,7 +9,9 @@
 import hashlib
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
+from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.exc import IntegrityError
 
@@ -28,6 +30,18 @@ def _local_now() -> datetime:
 
 
 _DEFAULT_LOCAL_NOW = _local_now
+
+
+def _configured_app_timezone() -> Optional[tzinfo]:
+    """Return business ZoneInfo from APP_TIMEZONE only (ignore OS TZ/localtime)."""
+    raw = (os.getenv("APP_TIMEZONE") or "").strip()
+    if not raw:
+        return None
+    candidate = raw[1:] if raw.startswith(":") else raw
+    try:
+        return ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
 
 
 def _smtp_configured() -> bool:
@@ -66,7 +80,7 @@ class _NullScheduler:
         return None
 
 
-def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) -> int:
+def run_daily_review(*, respect_schedule: bool = False, now: datetime = None, tz: Optional[tzinfo] = None) -> int:
     """Try one daily email; return the question count only for a confirmed send.
 
     Scheduled invocations check the current persisted push time on every poll.
@@ -74,16 +88,25 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
     A claimed or unknown attempt is intentionally not retried: SMTP acceptance
     and recording success cannot be made atomic. The next local day has a new key.
     """
+    explicit_tz = tz if tz is not None else _configured_app_timezone()
     if now is None:
-        local_now = _local_now()
-        email_tz = resolve_timezone() if _local_now is _DEFAULT_LOCAL_NOW else local_now.tzinfo
+        if explicit_tz is not None:
+            local_now = _timeutil_local_now(explicit_tz)
+            email_tz = explicit_tz
+        else:
+            local_now = _local_now()
+            email_tz = resolve_timezone() if _local_now is _DEFAULT_LOCAL_NOW else local_now.tzinfo
     elif now.tzinfo is None:
-        resolved_tz = resolve_timezone()
-        local_now = now.replace(tzinfo=resolved_tz) if resolved_tz is not None else now.astimezone()
-        email_tz = resolved_tz
+        target_tz = explicit_tz if explicit_tz is not None else resolve_timezone()
+        local_now = now.replace(tzinfo=target_tz) if target_tz is not None else now.astimezone()
+        email_tz = target_tz
     else:
-        local_now = now
-        email_tz = local_now.tzinfo
+        if explicit_tz is not None:
+            local_now = now.astimezone(explicit_tz)
+            email_tz = explicit_tz
+        else:
+            local_now = now
+            email_tz = local_now.tzinfo
     utc_now = local_now.astimezone(timezone.utc).replace(tzinfo=None)
     db = SessionLocal()
     claim = None
@@ -141,7 +164,8 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None) ->
             sent = False
             logger.exception("Daily review SMTP attempt raised an error")
         claim.status = "sent" if sent else "unknown"
-        claim.finished_at = utcnow_naive()
+        finished = utcnow_naive()
+        claim.finished_at = finished if now is None else max(finished, utc_now)
         db.commit()
         if not sent:
             logger.warning("Daily review SMTP outcome unconfirmed; daily claim retained to prevent duplicates")

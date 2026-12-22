@@ -365,6 +365,7 @@ class ReviewFeedback(BaseModel):
     expected_review_count: Optional[int] = None
     expected_status: Optional[str] = None
     expected_version: Optional[int] = None
+    expected_schedule_mode: Optional[str] = None
 
 
 class SettingsIn(BaseModel):
@@ -1170,15 +1171,14 @@ def get_activity(db: Session = Depends(get_db)):
 
 
 # ----------------------------- 错题本 -----------------------------
-@app.get("/api/wrong-book", summary="错题本列表")
-def get_wrong_book(
+def _wrong_book_query(
+    db: Session,
+    *,
     category: str = "",
     only_reviewing: bool = False,
     error_reason: str = "",
-    group_by_reason: bool = False,
-    db: Session = Depends(get_db),
 ):
-    """错题本列表；group_by_reason=true 时按错误原因聚类返回。"""
+    """错题本列表、Markdown 与 PDF 导出共用的统一筛选查询。"""
     query = db.query(models.WrongBook, models.Question).join(
         models.Question, models.WrongBook.question_id == models.Question.id
     )
@@ -1188,6 +1188,21 @@ def get_wrong_book(
         query = query.filter(models.WrongBook.mastery != "mastered")
     if error_reason:
         query = query.filter(models.WrongBook.error_reason.contains(error_reason))
+    return query
+
+
+@app.get("/api/wrong-book", summary="错题本列表")
+def get_wrong_book(
+    category: str = "",
+    only_reviewing: bool = False,
+    error_reason: str = "",
+    group_by_reason: bool = False,
+    db: Session = Depends(get_db),
+):
+    """错题本列表；group_by_reason=true 时按错误原因聚类返回。"""
+    query = _wrong_book_query(
+        db, category=category, only_reviewing=only_reviewing, error_reason=error_reason
+    )
 
     if group_by_reason:
         rows = query.order_by(models.WrongBook.error_reason).all()
@@ -1201,7 +1216,7 @@ def get_wrong_book(
                 "question_text": q.question_text,
                 "reference_answer": q.reference_answer,
                 "first_wrong_at": wb.first_wrong_at.isoformat() if wb.first_wrong_at else "",
-                "wrong_count": wb.wrong_count,
+                "wrong_count": wb.wrong_count or 1,
                 "last_user_answer": wb.last_user_answer,
                 "mastery": wb.mastery,
                 "error_reason": wb.error_reason,
@@ -1218,7 +1233,7 @@ def get_wrong_book(
             "question_text": q.question_text,
             "reference_answer": q.reference_answer,
             "first_wrong_at": wb.first_wrong_at.isoformat() if wb.first_wrong_at else "",
-            "wrong_count": wb.wrong_count,
+            "wrong_count": wb.wrong_count or 1,
             "last_user_answer": wb.last_user_answer,
             "error_reason": wb.error_reason,
             "mastery": wb.mastery,
@@ -1239,7 +1254,8 @@ def mark_mastered(question_id: int, db: Session = Depends(get_db)):
     rs = db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == question_id).first()
     if rs:
         rs.status = "done"
-        rs.stage = len(get_steps(get_settings(db).ebbinghaus_steps)) + 1
+        if normalize_schedule_mode(rs.schedule_mode) != "sm2":
+            rs.stage = len(get_steps(get_settings(db).ebbinghaus_steps)) + 1
         rs.version = (rs.version or 0) + 1
     db.commit()
     return {"status": "mastered"}
@@ -1304,15 +1320,9 @@ def export_wrong_book_pdf(
     排版：每题一个分隔区块，题号 + 题目（蓝）+ 你的答案（红）+ 参考答案（黑）+
     错误原因（灰），题间画浅灰横线分页美观。
     """
-    query = db.query(models.WrongBook, models.Question).join(
-        models.Question, models.WrongBook.question_id == models.Question.id
+    query = _wrong_book_query(
+        db, category=category, only_reviewing=only_reviewing, error_reason=error_reason
     )
-    if category:
-        query = query.filter(QUESTION_CATEGORY == category)
-    if only_reviewing:
-        query = query.filter(models.WrongBook.mastery != "mastered")
-    if error_reason:
-        query = query.filter(models.WrongBook.error_reason.contains(error_reason))
     rows = query.order_by(
         func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()
     ).all()
@@ -1356,6 +1366,11 @@ def export_wrong_book_pdf(
         pdf.set_draw_color(0, 0, 0)
         pdf.set_line_width(0.2)
         pdf.ln(BLOCK_GAP)
+
+    if not rows:
+        pdf.set_text_color(100, 100, 100)
+        pdf.set_font("Custom", "", 11)
+        write_block("当前筛选条件下暂无错题。")
 
     for idx, (wb, q) in enumerate(rows, 1):
         # 标题行：第 N 题 · 分类 · 错误 X 次（深灰加粗）
@@ -1401,6 +1416,7 @@ def export_wrong_book_pdf(
             headers={
                 "Content-Disposition": "attachment; filename=wrong_book_export.pdf",
                 "Cache-Control": "no-store",
+                "X-Export-Count": str(len(rows)),
             },
         )
     out_path = os.path.join(BASE_DIR, "data", "wrong_book_export.pdf")
@@ -1420,17 +1436,14 @@ def export_wrong_book_pdf(
 def export_wrong_book_md(
     category: str = "",
     only_reviewing: bool = False,
+    error_reason: str = "",
     group_by_reason: bool = False,
     db: Session = Depends(get_db),
 ):
     """导出当前错题本为 Markdown（含题目与参考答案），便于打印背诵。"""
-    query = db.query(models.WrongBook, models.Question).join(
-        models.Question, models.WrongBook.question_id == models.Question.id
+    query = _wrong_book_query(
+        db, category=category, only_reviewing=only_reviewing, error_reason=error_reason
     )
-    if category:
-        query = query.filter(QUESTION_CATEGORY == category)
-    if only_reviewing:
-        query = query.filter(models.WrongBook.mastery != "mastered")
 
     zh = {"mastered": "已掌握", "learning": "学习中", "reviewing": "复习中"}
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1479,7 +1492,13 @@ def _md_item(idx: int, q, wb, zh: dict) -> list:
 # ----------------------------- 待复习 & 复习反馈 -----------------------------
 @app.get("/api/review/due", summary="待复习列表")
 def get_due(db: Session = Depends(get_db)):
-    due = db.query(models.ReviewSchedule, models.Question, models.WrongBook).join(
+    active_mode_sq = (
+        db.query(models.Settings.schedule_mode)
+        .order_by(models.Settings.id)
+        .limit(1)
+        .scalar_subquery()
+    )
+    due = db.query(models.ReviewSchedule, models.Question, models.WrongBook, active_mode_sq).join(
         models.Question, models.Question.id == models.ReviewSchedule.question_id,
     ).outerjoin(
         models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id,
@@ -1488,7 +1507,7 @@ def get_due(db: Session = Depends(get_db)):
         models.ReviewSchedule.next_review_at <= utcnow_naive(),
     ).order_by(models.ReviewSchedule.next_review_at, models.ReviewSchedule.id).all()
     result = []
-    for r, q, wb in due:
+    for r, q, wb, active_mode in due:
         result.append({
             "question_id": q.id,
             "stage": r.stage or 1,
@@ -1496,6 +1515,7 @@ def get_due(db: Session = Depends(get_db)):
             "status": r.status or "pending",
             "version": r.version or 0,
             "schedule_mode": normalize_schedule_mode(r.schedule_mode),
+            "active_schedule_mode": normalize_schedule_mode(active_mode),
             "category": q.category,
             "question_text": q.question_text,
             "reference_answer": q.reference_answer,
@@ -1522,11 +1542,17 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     previous_count = rs.review_count or 0
     previous_status = rs.status or "pending"
     previous_version = rs.version or 0
+    expected_mode = (
+        payload.expected_schedule_mode.strip().lower()
+        if payload.expected_schedule_mode is not None
+        else None
+    )
     if ((payload.expected_stage is not None and payload.expected_stage != previous_stage)
             or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)
             or (payload.expected_status is not None and payload.expected_status != previous_status)
-            or (payload.expected_version is not None and payload.expected_version != previous_version)):
-        raise HTTPException(409, "复习记录已更新，请刷新后重试")
+            or (payload.expected_version is not None and payload.expected_version != previous_version)
+            or (expected_mode is not None and expected_mode != mode)):
+        raise HTTPException(409, "复习记录或调度策略已更新，请刷新后重试")
 
     now = utcnow_naive()
     update_values = {
@@ -1535,9 +1561,18 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         "schedule_mode": mode,
         "version": previous_version + 1,
     }
-    if mode == "sm2":
+    remembered = payload.remembered if payload.quality is None else (payload.quality >= 3)
+    if previous_status == "done" and remembered:
+        # 已掌握记录保持已掌握，除非用户明确触发重新学习（remembered=False / quality < 3 或答错重开）。
+        stage = max(previous_stage, len(steps) + 1) if mode == "ebbinghaus" else previous_stage
+        status = "done"
+        update_values.update({
+            "stage": stage, "status": status, "next_review_at": rs.next_review_at,
+            "schedule_mode": row_mode,
+        })
+    elif mode == "sm2":
         quality = payload.quality if payload.quality is not None else (4 if payload.remembered else 1)
-        # 跨算法切换或从已掌握重新复习时，显式重置 SM-2 专属状态，保留累计复习次数和历史时间。
+        # 跨算法切换或从已掌握重新学习时，显式重置 SM-2 专属状态，保留累计复习次数和历史时间。
         if row_mode != "sm2" or previous_status == "done":
             prev_reps = 0
             prev_interval = 0
@@ -1555,15 +1590,14 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
             "sm2_repetitions": new_reps, "interval_days": new_interval, "ease_factor": new_ef,
         })
     else:
-        remembered = payload.remembered if payload.quality is None else (payload.quality >= 3)
-        # 从 SM-2 切回固定艾宾浩斯时，不把 SM-2 连胜次数当成固定阶梯，重置为第 1 阶梯起步。
-        base_stage = 1 if row_mode != "ebbinghaus" else previous_stage
+        # 从 SM-2 切回固定艾宾浩斯或从已掌握重学时，不把 SM-2 连胜次数当成固定阶梯，重置为第 1 阶梯起步并清理旧 EF。
+        base_stage = 1 if (row_mode != "ebbinghaus" or previous_status == "done") else previous_stage
         stage = advance_stage(base_stage, remembered, steps)
         status = "done" if is_mastered(stage, steps) else "pending"
         next_at = rs.next_review_at if status == "done" else next_review_for_stage(stage, steps, base=now)
         update_values.update({
             "stage": stage, "status": status, "next_review_at": next_at,
-            "sm2_repetitions": 0, "interval_days": 0,
+            "sm2_repetitions": 0, "interval_days": 0, "ease_factor": DEFAULT_EASE_FACTOR,
         })
 
     changed = db.query(models.ReviewSchedule).filter(
@@ -1586,7 +1620,7 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         "stage": rs.stage, "status": rs.status,
         "version": rs.version or 0,
         "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else "",
-        "schedule_mode": mode,
+        "schedule_mode": normalize_schedule_mode(rs.schedule_mode),
     }
     if mode == "sm2":
         result["interval_days"] = rs.interval_days

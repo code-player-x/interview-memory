@@ -6,8 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from . import models
 from .ebbinghaus import (
-    DEFAULT_EASE_FACTOR, get_steps, next_review_after_days,
-    next_review_for_stage, normalize_schedule_mode,
+    DEFAULT_EASE_FACTOR, MIN_EASE_FACTOR, get_steps, initial_review_at, normalize_schedule_mode,
 )
 from .timeutil import local_day_utc_bounds, local_now, utc_to_local
 
@@ -49,27 +48,55 @@ def _update_wrong_book(db: Session, question_id: int, user_answer: str, error_re
 
 
 def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
-    """首次答错建计划，已掌握后再答错重新进入复习，保留累计复习次数。"""
+    """首次答错建计划；已掌握或已推进的待复习计划再答错时重置回初始阶段，保留累计复习次数。"""
     existing = (db.query(models.ReviewSchedule)
-            .filter(models.ReviewSchedule.question_id == question_id)
-            .first())
-    if existing and existing.status != "done":
-        return
+                .filter(models.ReviewSchedule.question_id == question_id)
+                .first())
     # 这里不能调用会 commit 的 get_settings，作答的全部副作用必须保持同事务。
     setting = db.query(models.Settings.ebbinghaus_steps, models.Settings.schedule_mode).first()
     steps = get_steps(setting[0] if setting else "")
     mode = normalize_schedule_mode(setting[1] if setting else None)
-    next_review_at = (
-        next_review_after_days(1, base=now)
-        if mode == "sm2"
-        else next_review_for_stage(1, steps, base=now)
-    )
+    target_next_at = initial_review_at(mode, steps, base=now)
+    if existing and existing.status != "done":
+        row_mode = normalize_schedule_mode(existing.schedule_mode)
+        needs_reset = (
+            (existing.stage or 1) > 1
+            or (existing.sm2_repetitions or 0) > 0
+            or (existing.interval_days or 0) > 0
+            or row_mode != mode
+            or (existing.next_review_at is not None and existing.next_review_at > target_next_at)
+        )
+        if not needs_reset:
+            return
+        next_at = (
+            min(existing.next_review_at, target_next_at)
+            if existing.next_review_at is not None
+            else target_next_at
+        )
+        if row_mode == mode and existing.ease_factor is not None and existing.ease_factor >= MIN_EASE_FACTOR:
+            ease_factor = existing.ease_factor
+        else:
+            ease_factor = DEFAULT_EASE_FACTOR
+        (db.query(models.ReviewSchedule)
+           .filter(models.ReviewSchedule.question_id == question_id,
+                   func.coalesce(models.ReviewSchedule.status, "pending") != "done")
+           .update({
+               "stage": 1,
+               "status": "pending",
+               "next_review_at": next_at,
+               "interval_days": 0,
+               "sm2_repetitions": 0,
+               "schedule_mode": mode,
+               "ease_factor": ease_factor,
+               "version": func.coalesce(models.ReviewSchedule.version, 0) + 1,
+           }, synchronize_session=False))
+        return
     if existing:
         (db.query(models.ReviewSchedule)
            .filter(models.ReviewSchedule.question_id == question_id,
                    models.ReviewSchedule.status == "done")
            .update({
-               "stage": 1, "status": "pending", "next_review_at": next_review_at,
+               "stage": 1, "status": "pending", "next_review_at": target_next_at,
                "interval_days": 0, "sm2_repetitions": 0, "schedule_mode": mode,
                "ease_factor": DEFAULT_EASE_FACTOR,
                "version": func.coalesce(models.ReviewSchedule.version, 0) + 1,
@@ -80,7 +107,7 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
             db.add(models.ReviewSchedule(
                 question_id=question_id,
                 stage=1,
-                next_review_at=next_review_at,
+                next_review_at=target_next_at,
                 review_count=0,
                 status="pending",
                 ease_factor=DEFAULT_EASE_FACTOR,
