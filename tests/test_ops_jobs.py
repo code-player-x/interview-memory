@@ -1,13 +1,19 @@
 """Observability tests for GET /api/admin/jobs."""
+import os
+import re
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 import backend.app as appmod
+import backend.db as db_mod
 from backend import models, scheduler as scheduler_mod
 from backend.db import Base, get_db
 from backend.retry_models import JudgmentRetry
@@ -15,14 +21,48 @@ from backend.scheduler import _NullScheduler
 from backend.scheduler_models import DailyReviewDelivery
 
 
+def _pg_url_for_schema(url: str, schema: str) -> str:
+    parts = urlsplit(url)
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    search_opt = f"-csearch_path={schema}"
+    merged = False
+    new_params = []
+    for key, value in params:
+        if key == "options":
+            cleaned = re.sub(r"(?:^|\s)-c\s*search_path=\S+", "", value).strip()
+            value = f"{cleaned} {search_opt}".strip() if cleaned else search_opt
+            merged = True
+        new_params.append((key, value))
+    if not merged:
+        new_params.append(("options", search_opt))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(new_params), parts.fragment))
+
+
 @pytest.fixture
 def ops_api(tmp_path, monkeypatch):
-    engine = create_engine(
-        "sqlite:///" + (tmp_path / "ops_jobs.db").as_posix(),
-        connect_args={"check_same_thread": False},
-    )
+    test_db_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    expect_pg = bool(test_db_url and make_url(test_db_url).get_backend_name() == "postgresql")
+    if expect_pg:
+        assert db_mod.engine.dialect.name == "postgresql", (
+            f"Expected PostgreSQL dialect when TEST_DATABASE_URL is PostgreSQL, got {db_mod.engine.dialect.name}"
+        )
+
+    pg_schema = None
+    if db_mod.engine.dialect.name == "postgresql":
+        pg_schema = f"im_ops_{uuid.uuid4().hex[:12]}"
+        with db_mod.engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{pg_schema}"'))
+        base_url = test_db_url or db_mod.DATABASE_URL
+        engine = create_engine(_pg_url_for_schema(base_url, pg_schema), future=True, pool_pre_ping=True)
+        assert engine.dialect.name == "postgresql"
+    else:
+        engine = create_engine(
+            "sqlite:///" + (tmp_path / "ops_jobs.db").as_posix(),
+            connect_args={"check_same_thread": False},
+        )
+
     Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine, autoflush=False)
+    sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
     def dependency():
         with sessions() as db:
@@ -39,6 +79,9 @@ def ops_api(tmp_path, monkeypatch):
         appmod.app.state.scheduler = previous_scheduler
         appmod.app.dependency_overrides.pop(get_db, None)
         engine.dispose()
+        if pg_schema is not None:
+            with db_mod.engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE'))
 
 
 def test_scheduler_status_transitions_and_next_runs(ops_api, monkeypatch):

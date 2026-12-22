@@ -38,7 +38,7 @@ jobs:
         run: pip install -r requirements-dev.txt
 
       - name: Run pytest suite (SQLite)
-        run: pytest tests/ -q
+        run: python -m pytest tests/ -q
 
       - name: Run end-to-end flow verification
         run: python verify_flows.py
@@ -100,4 +100,4 @@ jobs:
           print('PostgreSQL dialect and idempotent init_db() verified.')"
 
       - name: Run pytest suite (PostgreSQL)
-        run: pytest tests/test_api.py tests/test_scheduler.py tests/test_ops_jobs.py tests/test_web_boundary.py -q
+        run: python -m pytest tests/test_api.py tests/test_scheduler.py tests/test_ops_jobs.py tests/test_web_boundary.py tests/test_postgres_compat.py -q

@@ -56,17 +56,25 @@ docker compose exec app python scripts/import_questions_v2.py
 
 通过覆盖编排文件 [`docker-compose.postgres.yml`](../docker-compose.postgres.yml) 启用独立的 `postgres:16-alpine` 容器，适合正式长期使用或多端访问。
 
-1. 在 `.env` 中配置数据库凭据（务必替换默认密码）及应用鉴权：
+1. 在 `.env` 中配置数据库凭据及应用鉴权（`POSTGRES_PASSWORD` 为**必填项**，未设置时 Compose 会直接报错拒绝启动，不存在默认弱密码）：
 
 ```dotenv
 POSTGRES_DB=interview_memory
 POSTGRES_USER=interview
 POSTGRES_PASSWORD=replace_with_a_strong_random_password
+# 若 POSTGRES_PASSWORD 包含 @ : / # % ? 等 URL 保留字符，额外设置其百分号编码值：
+# POSTGRES_PASSWORD_URLENCODED=...
 
 TZ=Asia/Shanghai
 APP_AUTH_USER=admin
 APP_AUTH_PASSWORD=replace_with_a_strong_password
 ```
+
+> 若 `POSTGRES_PASSWORD` 含有 URL 保留字符（如 `@`、`:`、`/`、`#`、`%`、`?`），请用以下命令生成编码结果并填入 `POSTGRES_PASSWORD_URLENCODED`（`db` 容器使用原始 `POSTGRES_PASSWORD`，`app` 拼接 `DATABASE_URL` 时优先使用 `POSTGRES_PASSWORD_URLENCODED`）：
+>
+> ```bash
+> python3 -c "from urllib.parse import quote; print(quote('你的原始密码', safe=''))"
+> ```
 
 2. 组合启动并导入题库：
 
@@ -133,11 +141,43 @@ CORS_ALLOW_ORIGINS=
 
 将域名解析到服务器后，保持应用仅监听 `127.0.0.1:8000`，由反向代理负责 HTTPS 证书与请求转发。
 
+### 必读：HTTPS 反代下的同源保护（避免 `GET 200` / `POST 403`）
+
+应用内置的 `WebBoundary` 中间件会对所有写请求（`POST` / `PUT` / `DELETE`）执行同源校验：将浏览器携带的 `Origin`（如 `https://study.example.com`）与后端看到的 `scope["scheme"] + "://" + Host` 进行比对。
+
+如果反向代理终结 TLS 后以明文 HTTP 转发给 Uvicorn，但 Uvicorn **未启用** `--proxy-headers` 或未将反代 IP 加入 `--forwarded-allow-ips`，Uvicorn 会忽略 `X-Forwarded-Proto: https`，导致 `scope["scheme"]` 仍为 `http`（`http://study.example.com != https://study.example.com`）。典型现象是：**页面与 `GET` 接口全部 `200`，但所有 `POST/PUT/DELETE` 写操作返回 `403`（`不允许此来源的写请求`）**。
+
+请按你的部署方式为 Uvicorn 显式开启 `--proxy-headers` 并限定可信反代来源 IP：
+
+- **宿主机直接运行 Uvicorn**（本机 Caddy / Nginx 通过回环转发）：
+  ```bash
+  uvicorn backend.app:app --host 127.0.0.1 --port 8000 \
+    --proxy-headers --forwarded-allow-ips=127.0.0.1
+  ```
+- **Docker Compose 容器部署**（宿主机 Caddy / Nginx 经 Docker 网桥访问容器，或同网段反代容器转发）：先确认实际可信反代 IP / Docker 网桥网关 IP（例如 `docker network inspect <compose网络名> --format '{{(index .IPAM.Config 0).Gateway}}'`），再通过 `docker-compose.override.yml` 覆盖 `app` 启动命令：
+  ```yaml
+  services:
+    app:
+      command:
+        [
+          "uvicorn", "backend.app:app",
+          "--host", "0.0.0.0", "--port", "8000",
+          "--proxy-headers",
+          "--forwarded-allow-ips=<实际可信反代IP或Docker网桥网关IP>"
+        ]
+  ```
+
+> **安全警告**：切勿在不可信网络中使用 `--forwarded-allow-ips=*`（允许任意来源伪造 `X-Forwarded-Proto` / `X-Forwarded-For`）。请始终只填写实际反向代理 IP 或对应的 Docker 网桥网关 IP。
+
 ### Caddy（自动申请与续期 TLS 证书）
+
+Caddy 默认会透传 `X-Forwarded-Proto`，也可显式声明以确保清晰可审计：
 
 ```caddyfile
 study.example.com {
-    reverse_proxy 127.0.0.1:8000
+    reverse_proxy 127.0.0.1:8000 {
+        header_up X-Forwarded-Proto {scheme}
+    }
 }
 ```
 
@@ -160,10 +200,29 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # 必须透传协议头，并配合 Uvicorn --proxy-headers --forwarded-allow-ips=<可信反代IP>
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 120s;
     }
 }
+```
+
+### 上线验证（同源 HTTPS 写请求放行、跨源写请求仍拦截）
+
+```bash
+# 1. 同源 HTTPS POST 应成功（返回 200，而非 403）
+curl -i -u "$APP_AUTH_USER:$APP_AUTH_PASSWORD" \
+  -X POST "https://study.example.com/api/practice/next" \
+  -H "Origin: https://study.example.com" \
+  -H "Content-Type: application/json" \
+  -d '{"seen_ids": []}'
+
+# 2. 跨源 POST 仍必须返回 403（不允许此来源的写请求）
+curl -i -u "$APP_AUTH_USER:$APP_AUTH_PASSWORD" \
+  -X POST "https://study.example.com/api/practice/next" \
+  -H "Origin: https://evil.example" \
+  -H "Content-Type: application/json" \
+  -d '{"seen_ids": []}'
 ```
 
 ---
@@ -195,13 +254,26 @@ curl -u "$APP_AUTH_USER:$APP_AUTH_PASSWORD" http://127.0.0.1:8000/api/admin/jobs
     --output restored-data/snap-20260101
   ```
 
-- **PostgreSQL**：定期执行 `pg_dump` 逻辑备份（云托管库可结合平台自动快照 / PITR）；若 `STORAGE_BACKEND=local`，需一并备份 `./data/images/`：
+- **PostgreSQL**：定期执行 `pg_dump` 原子逻辑备份（云托管库可结合平台自动快照 / PITR）；若 `STORAGE_BACKEND=local`，需一并备份 `./data/images/`。请**切勿**直接重定向覆盖已有 `.sql` 文件（否则命令失败时会把当天已有有效备份截断为 0 字节），应先写入带时间戳的 `.tmp` 文件并校验非空后再原子替换：
 
   ```bash
+  set -euo pipefail
+  mkdir -p backups
+  ts="$(date +%F-%H%M%S)"
+  tmp="backups/pg-${ts}-$$.sql.tmp"
+  out="backups/pg-${ts}.sql"
+  trap 'rm -f "$tmp"' EXIT
+
   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec -T db \
-    pg_dump -U "${POSTGRES_USER:-interview}" "${POSTGRES_DB:-interview_memory}" \
-    > backups/pg-$(date +%F).sql
+    sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$tmp"
+
+  test -s "$tmp"
+  mv "$tmp" "$out"
+  trap - EXIT
+  echo "PostgreSQL backup written to $out"
   ```
+
+  > 说明：命令在 `db` 容器内读取真实的 `$POSTGRES_USER` 与 `$POSTGRES_DB`；一旦 `pg_dump` 返回非零或产出为空，`trap` 仅删除本次临时文件 `$tmp`，绝不截断或破坏已有的历史 `.sql` 备份。
 
 ### `questions_v2` 精选题库原位同步（本地 SQLite）
 

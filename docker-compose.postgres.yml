@@ -2,18 +2,22 @@
 # 启动命令：
 #   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
 #
-# 安全提示：部署前务必在 .env 中设置强密码 POSTGRES_PASSWORD（勿使用默认占位值）。
-# app 端口继续继承 docker-compose.yml 的 127.0.0.1:8000:8000，不直接暴露公网端口。
+# 安全提示：
+#   1. 部署前必须在 .env 中设置高强度随机密码 POSTGRES_PASSWORD（Compose 会拒绝空值/未设置）。
+#   2. 若 POSTGRES_PASSWORD 包含 URL 保留字符（@ : / # % ? 等），请在 .env 中额外设置
+#      POSTGRES_PASSWORD_URLENCODED 为其百分号编码值，例如：
+#        python3 -c "from urllib.parse import quote; print(quote('你的原始密码', safe=''))"
+#      未设置 POSTGRES_PASSWORD_URLENCODED 时默认直接使用 POSTGRES_PASSWORD。
+#   3. app 端口继续继承 docker-compose.yml 的 127.0.0.1:8000:8000，PostgreSQL 仅在内部网络可达。
 
 services:
   db:
     image: postgres:16-alpine
     environment:
-      - TZ=${TZ:-Asia/Shanghai}
-      - POSTGRES_DB=${POSTGRES_DB:-interview_memory}
-      - POSTGRES_USER=${POSTGRES_USER:-interview}
-      # 生产环境务必在 .env 中覆盖为高强度随机密码
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_me_in_env}
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${POSTGRES_DB:-interview_memory}
+      POSTGRES_USER: ${POSTGRES_USER:-interview}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
     # 默认仅在 Compose 内部网络可达，不暴露到 0.0.0.0。
@@ -32,7 +36,8 @@ services:
       db:
         condition: service_healthy
     environment:
-      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-interview}:${POSTGRES_PASSWORD:-change_me_in_env}@db:5432/${POSTGRES_DB:-interview_memory}
+      # 若密码含 @ : / # % ? 等 URL 保留字符，请设置 POSTGRES_PASSWORD_URLENCODED
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-interview}:${POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}}@db:5432/${POSTGRES_DB:-interview_memory}
 
 volumes:
   pgdata:
