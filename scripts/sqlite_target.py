@@ -13,8 +13,12 @@ def sqlite_target(explicit_path=None):
     if explicit_path is not None:
         return str(Path(explicit_path).resolve())
     # 与应用一致：进程环境优先，未提供时读取项目 .env；不修改调用进程环境。
-    configured = os.environ["DATABASE_URL"] if "DATABASE_URL" in os.environ else dotenv_values(ROOT / ".env").get("DATABASE_URL")
+    env_file = dotenv_values(ROOT / ".env")
+    configured = os.environ["DATABASE_URL"] if "DATABASE_URL" in os.environ else env_file.get("DATABASE_URL")
     if not configured:
+        pg_host = os.environ["POSTGRES_HOST"] if "POSTGRES_HOST" in os.environ else env_file.get("POSTGRES_HOST")
+        if (pg_host or "").strip():
+            raise ValueError("此历史工具仅支持 SQLite；已配置 POSTGRES_HOST，已拒绝运行。")
         return str(ROOT / "data" / "interview_memory.db")
     url = make_url(configured)
     if url.get_backend_name() != "sqlite":

@@ -12,8 +12,10 @@ import tempfile
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
 
 
 def _with_pg_search_path(url: str, schema: str) -> str:
@@ -107,3 +109,50 @@ with open(os.path.join(FAKE_BOOK, "README.md"), "w", encoding="utf-8") as f:
     f.write("# 这是普通 markdown\n\n文本段落。\n")
 
 os.environ["ARTICLES_BOOK_DIR"] = FAKE_BOOK
+
+
+@pytest.fixture
+def cross_backend_db(tmp_path):
+    """统一的跨后端隔离数据库 fixture。
+
+    - 若设置了 PostgreSQL 的 ``TEST_DATABASE_URL``，为当前用例创建独立 schema，并在真实
+      Session 上断言方言为 ``postgresql``，用例结束后 ``DROP SCHEMA CASCADE``；
+    - 否则使用独立的临时 SQLite 文件库。
+    """
+    import backend.db as db_mod
+
+    test_db_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    expect_pg = bool(test_db_url and make_url(test_db_url).get_backend_name() == "postgresql")
+    if expect_pg:
+        assert db_mod.engine.dialect.name == "postgresql", (
+            f"Expected PostgreSQL dialect when TEST_DATABASE_URL is PostgreSQL, got {db_mod.engine.dialect.name}"
+        )
+
+    pg_schema = None
+    if db_mod.engine.dialect.name == "postgresql":
+        pg_schema = f"im_iso_{uuid.uuid4().hex[:12]}"
+        with db_mod.engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{pg_schema}"'))
+        base_url = test_db_url or db_mod.DATABASE_URL
+        engine = create_engine(_with_pg_search_path(base_url, pg_schema), future=True, pool_pre_ping=True)
+        expected_dialect = "postgresql"
+    else:
+        engine = create_engine(
+            "sqlite:///" + (tmp_path / "isolated.db").as_posix(),
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+        expected_dialect = "sqlite"
+
+    from backend import models, retry_models, scheduler_models, idempotency  # noqa: F401
+    db_mod.Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    with sessions() as probe:
+        assert probe.get_bind().dialect.name == expected_dialect
+    try:
+        yield engine, sessions
+    finally:
+        engine.dispose()
+        if pg_schema is not None:
+            with db_mod.engine.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE'))

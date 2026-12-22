@@ -103,6 +103,33 @@ def test_ambiguous_titles_fail_without_writes(corpus_db):
     assert snapshot(path) == before
 
 
+@pytest.mark.parametrize("mode", ["preview", "write", "write_prune"])
+def test_cross_round_current_and_historical_title_collision_fails_without_writes(corpus_db, monkeypatch, mode):
+    """P1-02: Source A renamed X->Y while new source B reuses title X must be rejected as ambiguous."""
+    path, desired = corpus_db
+    desired[:] = [
+        {**desired[0], "source_id": "A", "question_text": "新标题Y", "reference_answer": "A的新答案"},
+        {**desired[0], "source_id": "B", "question_text": "原题", "reference_answer": "B的答案"},
+    ]
+    monkeypatch.setattr(sync, "historical_titles", lambda _: {"A": {"原题"}})
+    before = snapshot(path)
+
+    kwargs = {
+        "preview": {"write": False, "prune": False},
+        "write": {"write": True, "prune": False},
+        "write_prune": {"write": True, "prune": True},
+    }[mode]
+    with pytest.raises(ValueError, match=r"数据库题目 10 匹配多个源 ID \['A', 'B'\]"):
+        sync.sync_database(path, **kwargs)
+
+    assert snapshot(path) == before
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT question_text, reference_answer FROM questions WHERE id=10").fetchone() == ("原题", "旧答案")
+        assert conn.execute("SELECT * FROM question_notes").fetchall() == [(10, "笔记")]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert sync.MAP_TABLE not in tables
+
+
 def test_partial_failure_rolls_back_all_updates_and_keeps_backup(corpus_db):
     path, desired = corpus_db
     desired.append({**desired[0], "source_id": "q2", "question_text": "explode"})
@@ -241,6 +268,55 @@ def test_backup_keyboard_interrupt_cleans_up_partial_and_sidecars_and_leaves_db_
     assert list((path.parent / "backups").glob("*")) == []
 
 
+def test_backup_cleanup_permission_error_preserves_original_error_and_cleans_remaining_sidecars(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    before = snapshot(path)
+    real_connect = sqlite3.connect
+    real_unlink = Path.unlink
+    partial_paths = []
+
+    class FailingBackupConnection(sqlite3.Connection):
+        def backup(self, target, *args, **kwargs):
+            target.execute("CREATE TABLE partial_data (x INTEGER)")
+            target.commit()
+            assert partial_paths
+            for suffix in ("-wal", "-shm", "-journal"):
+                Path(f"{partial_paths[-1]}{suffix}").write_bytes(b"sidecar")
+            raise sqlite3.OperationalError("simulated backup failure")
+
+    def fake_connect(database, *args, **kwargs):
+        if isinstance(database, Path) and database.parent == path.parent / "backups":
+            assert database.name.endswith(".db.partial")
+            partial_paths.append(database)
+        if isinstance(database, str) and database.endswith("?mode=ro"):
+            kwargs["factory"] = FailingBackupConnection
+        return real_connect(database, *args, **kwargs)
+
+    def fake_unlink(self, *args, **kwargs):
+        if partial_paths and self == partial_paths[-1]:
+            raise PermissionError("locked by antivirus")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", fake_connect)
+    monkeypatch.setattr(Path, "unlink", fake_unlink)
+
+    with pytest.warns(RuntimeWarning, match="无法清理同步临时备份文件") as recorded_warnings:
+        with pytest.raises(sqlite3.OperationalError, match="simulated backup failure"):
+            sync.sync_database(path, write=True)
+
+    assert len(partial_paths) == 1
+    partial_path = partial_paths[0]
+    assert len(recorded_warnings) == 1
+    warning_text = str(recorded_warnings[0].message)
+    assert str(partial_path) in warning_text
+    assert "locked by antivirus" in warning_text
+    assert partial_path.exists()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(f"{partial_path}{suffix}").exists()
+    assert list((path.parent / "backups").glob("*")) == [partial_path]
+    assert snapshot(path) == before
+
+
 def test_backup_journal_mode_failure_cleans_up_partial_and_leaves_db_untouched(corpus_db, monkeypatch):
     path, _ = corpus_db
     before = snapshot(path)
@@ -278,6 +354,35 @@ def test_sync_rejects_directory_path_with_file_not_found(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "historical_titles", lambda _: {})
     with pytest.raises(FileNotFoundError, match="数据库文件不存在"):
         sync.sync_database(tmp_path)
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_sync_rejects_missing_file_path_with_file_not_found(tmp_path, monkeypatch, write):
+    monkeypatch.setattr(sync, "load_questions", lambda *a, **k: iter([]))
+    monkeypatch.setattr(sync, "historical_titles", lambda _: {})
+    missing_path = tmp_path / "does_not_exist.db"
+    with pytest.raises(FileNotFoundError, match="数据库文件不存在"):
+        sync.sync_database(missing_path, write=write)
+
+
+def test_backup_readonly_connection_passes_timeout_30(corpus_db, monkeypatch):
+    path, _ = corpus_db
+    real_connect = sqlite3.connect
+    ro_calls = []
+
+    def spy_connect(database, *args, **kwargs):
+        if isinstance(database, str) and database.endswith("?mode=ro"):
+            ro_calls.append((database, args, dict(kwargs)))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sync.sqlite3, "connect", spy_connect)
+    report = sync.sync_database(path, write=True)
+
+    assert report["written"]
+    assert len(ro_calls) == 1
+    _database, _args, kwargs = ro_calls[0]
+    assert kwargs.get("uri") is True
+    assert kwargs.get("timeout") == 30
 
 
 @pytest.mark.parametrize("dependent_kind", ["submissions", "wrong_book", "review_schedule", "question_notes"])

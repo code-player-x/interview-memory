@@ -221,3 +221,149 @@ def test_mysql_uniqueness_migration_refuses_online_dedupe_and_skips_savepoint(mo
     assert begin_conn.execute.call_count == 2
     assert len(created_indexes["wrong_book"]) == 1
     assert len(created_indexes["review_schedule"]) == 1
+
+
+def test_build_database_url_rejects_empty_password_and_preserves_special_chars():
+    """P2-09: URL.create() safely encodes @, %, :, /, #, ? in PostgreSQL passwords and rejects empty password."""
+    import pytest
+    from sqlalchemy.engine import make_url
+    from backend.db import build_database_url
+
+    for empty_env in [
+        {"POSTGRES_HOST": "db"},
+        {"POSTGRES_HOST": "db", "POSTGRES_PASSWORD": ""},
+        {"DATABASE_URL": "", "POSTGRES_HOST": "db", "POSTGRES_PASSWORD": ""},
+    ]:
+        with pytest.raises(ValueError, match="POSTGRES_PASSWORD"):
+            build_database_url(empty_env)
+
+    for raw_password in ("a@b", "p%w", "a@b%20:1/2#3?4"):
+        rendered = build_database_url({
+            "DATABASE_URL": "",
+            "POSTGRES_HOST": "db",
+            "POSTGRES_PORT": "5432",
+            "POSTGRES_USER": "interview",
+            "POSTGRES_DB": "interview_memory",
+            "POSTGRES_PASSWORD": raw_password,
+        })
+        parsed = make_url(rendered)
+        assert parsed.get_backend_name() == "postgresql"
+        assert parsed.host == "db"
+        assert parsed.port == 5432
+        assert parsed.username == "interview"
+        assert parsed.database == "interview_memory"
+        assert parsed.password == raw_password
+
+    # Explicit DATABASE_URL always takes precedence over POSTGRES_* vars.
+    explicit = "postgresql+psycopg2://u:p@remote.example:5432/appdb"
+    assert build_database_url({"DATABASE_URL": explicit, "POSTGRES_HOST": "db"}) == explicit
+
+
+def test_postgres_compose_requires_password_and_uses_structured_env():
+    """P2-09: docker-compose.postgres.yml must require POSTGRES_PASSWORD and avoid raw URL interpolation."""
+    from pathlib import Path
+
+    compose = (Path(PROJECT) / "docker-compose.postgres.yml").read_text(encoding="utf-8")
+    assert "change_me_in_env" not in compose
+    assert "${POSTGRES_PASSWORD:?" in compose
+    assert "POSTGRES_HOST=db" in compose
+    assert "DATABASE_URL=postgresql" not in compose
+
+
+def test_python_dotenv_disabled_controls_backend_dotenv_loading(tmp_path):
+    """P1-2: PYTHON_DOTENV_DISABLED suppresses load_dotenv on backend import."""
+    from pathlib import Path
+
+    temp_env = tmp_path / "probe.env"
+    temp_env.write_text("INTERVIEW_MEMORY_DOTENV_PROBE=loaded_from_dotenv\n", encoding="utf-8")
+
+    code = """
+import json
+import os
+import dotenv
+
+real_load_dotenv = dotenv.load_dotenv
+calls = []
+
+def spy_load_dotenv(dotenv_path=None, *args, **kwargs):
+    calls.append(str(dotenv_path))
+    return real_load_dotenv(os.environ["TEMP_DOTENV_PATH"], *args, **kwargs)
+
+dotenv.load_dotenv = spy_load_dotenv
+import backend  # noqa: F401
+print(json.dumps({
+    "calls": calls,
+    "probe": os.environ.get("INTERVIEW_MEMORY_DOTENV_PROBE"),
+}))
+"""
+
+    def run_probe(disabled_value):
+        env = os.environ.copy()
+        env.pop("INTERVIEW_MEMORY_DOTENV_PROBE", None)
+        env.pop("PYTHON_DOTENV_DISABLED", None)
+        if disabled_value is not None:
+            env["PYTHON_DOTENV_DISABLED"] = disabled_value
+        env["TEMP_DOTENV_PATH"] = str(temp_env)
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=PROJECT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    expected_dotenv = (Path(PROJECT) / ".env").resolve()
+    for enabled_val in (None, "", "0"):
+        outcome = run_probe(enabled_val)
+        assert len(outcome["calls"]) == 1
+        assert Path(outcome["calls"][0]).resolve() == expected_dotenv
+        assert outcome["probe"] == "loaded_from_dotenv"
+
+    for disabled_val in ("1", "true", "yes", " TRUE "):
+        outcome = run_probe(disabled_val)
+        assert outcome["calls"] == []
+        assert outcome["probe"] is None
+
+
+def test_review_schedule_ease_factor_double_type_and_sqlite_alter(monkeypatch):
+    """P2-7: ReviewSchedule.ease_factor compiles to 8-byte double and migrates cleanly on SQLite."""
+    from unittest.mock import MagicMock
+    from sqlalchemy.dialects import mysql, postgresql
+    from backend import db, models
+
+    assert models.ReviewSchedule.ease_factor.type.compile(dialect=mysql.dialect()) == "DOUBLE"
+    assert models.ReviewSchedule.ease_factor.type.compile(dialect=postgresql.dialect()) == "DOUBLE PRECISION"
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE review_schedule (id INTEGER PRIMARY KEY)")
+        conn.execute("ALTER TABLE review_schedule ADD COLUMN ease_factor DOUBLE PRECISION DEFAULT 2.5")
+        conn.execute("INSERT INTO review_schedule (id) VALUES (1)")
+        cols = {row[1]: (row[2], row[4]) for row in conn.execute("PRAGMA table_info(review_schedule)")}
+        assert cols["ease_factor"] == ("DOUBLE PRECISION", "2.5")
+        assert conn.execute("SELECT ease_factor FROM review_schedule WHERE id = 1").fetchone() == (2.5,)
+    finally:
+        conn.close()
+
+    for dialect_name, expected_def in [
+        ("mysql", "DOUBLE DEFAULT 2.5"),
+        ("postgresql", "DOUBLE PRECISION DEFAULT 2.5"),
+        ("sqlite", "DOUBLE PRECISION DEFAULT 2.5"),
+    ]:
+        ensured = []
+        fake_engine = MagicMock()
+        fake_engine.dialect.name = dialect_name
+        monkeypatch.setattr(db, "engine", fake_engine)
+        monkeypatch.setattr(db.Base.metadata, "create_all", lambda bind=None: None)
+        monkeypatch.setattr(db, "_column_names", lambda _t: set())
+        monkeypatch.setattr(
+            db, "_ensure_column", lambda table, col, definition: ensured.append((table, col, definition))
+        )
+        monkeypatch.setattr(db, "_ensure_mysql_answer_response_capacity", lambda: None)
+        monkeypatch.setattr(db, "_ensure_question_uniqueness", lambda: None)
+        monkeypatch.setattr(db, "_ensure_settings_singleton", lambda: None)
+        db.init_db()
+        assert ("review_schedule", "ease_factor", expected_def) in ensured

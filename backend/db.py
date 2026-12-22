@@ -13,15 +13,56 @@ from collections import defaultdict
 from urllib.parse import unquote
 
 from sqlalchemy import create_engine, event, inspect, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DEFAULT_DB_PATH = os.path.join(BASE_DIR, "data", "interview_memory.db")
 
-# SQLite 默认；DATABASE_URL 存在则优先（支持 postgresql+psycopg2:// / mysql+pymysql://）
-DATABASE_URL = os.getenv("DATABASE_URL") or ("sqlite:///" + _DEFAULT_DB_PATH.replace(os.sep, "/"))
+def build_database_url(env=None) -> str:
+    """解析应用数据库连接串。
+
+    优先级：
+    1. 显式非空的 ``DATABASE_URL``（支持 sqlite / postgresql+psycopg2 / mysql+pymysql）；
+    2. 结构化 PostgreSQL 变量（设置 ``POSTGRES_HOST`` 时），通过 SQLAlchemy ``URL.create()``
+       安全构造连接串，自动转义密码中的 ``@``、``%``、``:``、``/``、``#``、``?`` 等字符，
+       并拒绝空密码；
+    3. 默认本地 SQLite（``data/interview_memory.db``）。
+    """
+    source = os.environ if env is None else env
+    explicit = (source.get("DATABASE_URL") or "").strip()
+    if explicit:
+        return explicit
+
+    pg_host = (source.get("POSTGRES_HOST") or "").strip()
+    if pg_host:
+        raw_port = (source.get("POSTGRES_PORT") or "5432").strip()
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(f"POSTGRES_PORT 必须是整数，当前值：{raw_port!r}") from exc
+        password = source.get("POSTGRES_PASSWORD")
+        if password is None or password == "":
+            raise ValueError("已配置 POSTGRES_HOST，但 POSTGRES_PASSWORD 为空或未设置")
+        user = (source.get("POSTGRES_USER") or "interview").strip() or "interview"
+        database = (source.get("POSTGRES_DB") or "interview_memory").strip() or "interview_memory"
+        driver = (source.get("POSTGRES_DRIVER") or "postgresql+psycopg2").strip() or "postgresql+psycopg2"
+        url_obj = URL.create(
+            drivername=driver,
+            username=user,
+            password=password,
+            host=pg_host,
+            port=port,
+            database=database,
+        )
+        return url_obj.render_as_string(hide_password=False)
+
+    return "sqlite:///" + _DEFAULT_DB_PATH.replace(os.sep, "/")
+
+
+# SQLite 默认；DATABASE_URL 或 POSTGRES_HOST 存在则优先（支持 postgresql+psycopg2:// / mysql+pymysql://）
+DATABASE_URL = build_database_url()
 
 
 def _sqlite_file_path(database_url: str):
@@ -439,7 +480,8 @@ def init_db():
     _ensure_column("judgment_retries", "question_text", "TEXT")
     _ensure_column("judgment_retries", "reference_answer", "TEXT")
     _ensure_column("settings", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
-    _ensure_column("review_schedule", "ease_factor", "FLOAT DEFAULT 2.5")
+    ease_factor_type = "DOUBLE" if engine.dialect.name == "mysql" else "DOUBLE PRECISION"
+    _ensure_column("review_schedule", "ease_factor", ease_factor_type + " DEFAULT 2.5")
     _ensure_column("review_schedule", "interval_days", "INTEGER DEFAULT 0")
     _ensure_column("review_schedule", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
     _ensure_column("review_schedule", "sm2_repetitions", "INTEGER DEFAULT 0")

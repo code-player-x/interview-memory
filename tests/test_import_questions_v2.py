@@ -376,3 +376,94 @@ def test_acquire_v2_import_lock_emits_dialect_specific_locks():
     assert "GET_LOCK" in str(mysql_db.execute.call_args.args[0])
     release_mysql()
     assert "RELEASE_LOCK" in str(mysql_db.execute.call_args.args[0])
+
+
+def test_import_replace_blocks_concurrent_submission_and_preserves_question_identity(tmp_path, monkeypatch):
+    """P1-01: Concurrent submission between dependency check and DELETE cannot create orphan or cross-question records."""
+    import threading
+    import time
+    from fastapi import HTTPException
+    from sqlalchemy import event
+    from sqlalchemy.orm import sessionmaker
+    import backend.app as appmod
+    from backend import db as database
+    from backend.models import Question, Submission, WrongBook
+
+    incoming = [{
+        "platform": "questions_v2",
+        "category": "Redis",
+        "tags": "Redis",
+        "difficulty": 2,
+        "question_text": "替换后的新题",
+        "reference_answer": "新答案",
+        "keywords": "考点",
+    }]
+    monkeypatch.setattr(importer, "load_questions", lambda *a, **k: iter(incoming))
+
+    engine = _make_wal_sqlite_engine(tmp_path / "concurrent_submit_replace.db")
+    database.Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+    monkeypatch.setattr(database, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "init_db", lambda: None)
+
+    try:
+        with session_factory() as session:
+            session.add(
+                Question(id=10, platform="questions_v2", question_text="旧题", reference_answer="旧答案")
+            )
+            session.commit()
+
+        before_delete_barrier = threading.Barrier(2, timeout=5)
+        writer_finished = threading.Event()
+        writer_outcome = {}
+
+        def _concurrent_submission_writer():
+            with session_factory() as sub_db:
+                try:
+                    q_snapshot = sub_db.get(Question, 10)
+                    assert q_snapshot is not None
+                    sub_db.rollback()
+                    before_delete_barrier.wait()
+                    appmod._persist_answer_result(
+                        sub_db, q_snapshot, "并发作答", False, "错解", "概念混淆", "agent",
+                    )
+                    sub_db.commit()
+                    writer_outcome["status"] = "created"
+                except HTTPException as exc:
+                    sub_db.rollback()
+                    writer_outcome["status"] = exc.status_code
+                except BaseException as exc:  # pragma: no cover - diagnostic fallback
+                    sub_db.rollback()
+                    writer_outcome["error"] = exc
+                finally:
+                    writer_finished.set()
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def _pause_before_delete(_conn, _cursor, statement, _params, _ctx, _executemany):
+            if statement.lstrip().upper().startswith("DELETE FROM QUESTIONS"):
+                before_delete_barrier.wait()
+                time.sleep(0.2)
+                writer_outcome["blocked_before_delete"] = not writer_finished.is_set()
+
+        writer_thread = threading.Thread(target=_concurrent_submission_writer)
+        writer_thread.start()
+        try:
+            result = importer.import_questions(tmp_path, replace=True)
+        finally:
+            writer_thread.join(timeout=10)
+
+        assert not writer_thread.is_alive()
+        assert "error" not in writer_outcome, writer_outcome.get("error")
+        assert writer_outcome.get("blocked_before_delete") is True
+        assert writer_outcome.get("status") == 404
+        assert result == (1, 1, 0)
+
+        with session_factory() as session:
+            questions = session.query(Question).order_by(Question.id).all()
+            assert len(questions) == 1
+            assert questions[0].id > 10
+            assert questions[0].question_text == "替换后的新题"
+            assert session.query(Submission).count() == 0
+            assert session.query(WrongBook).count() == 0
+    finally:
+        engine.dispose()

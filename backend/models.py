@@ -2,7 +2,7 @@
 类名 = 表名 CamelCase；字段名 = 列名；类型按 PRAGMA table_info 推断。
 所有字段 nullable 与默认值对齐原库，保证 app.py 的读写与现有数据兼容。
 """
-from sqlalchemy import Column, Integer, Float, String, Text, DateTime, Date, Boolean, UniqueConstraint
+from sqlalchemy import Column, Integer, Double, String, Text, DateTime, Date, Boolean, UniqueConstraint
 from sqlalchemy.sql import func as sqlfunc
 from .db import Base
 from .timeutil import utcnow_naive
@@ -57,7 +57,7 @@ class ReviewSchedule(Base):
     last_reviewed_at = Column(DateTime)
     review_count = Column(Integer)
     status = Column(String(20))
-    ease_factor = Column(Float, default=2.5)
+    ease_factor = Column(Double, default=2.5)
     interval_days = Column(Integer, default=0)
     schedule_mode = Column(String(20), default="ebbinghaus")
     sm2_repetitions = Column(Integer, default=0)

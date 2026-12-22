@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import warnings
 
 try:
     from .import_questions_v2 import DEFAULT_SOURCE, load_questions
@@ -35,7 +36,9 @@ def historical_titles(source: Path) -> dict[str, set[str]]:
             if not line.strip():
                 continue
             item = json.loads(line)["item"]
-            aliases[item["id"]].add(item["title"].strip())
+            title = (item.get("title") or "").strip()
+            if title:
+                aliases[item["id"]].add(title)
     return aliases
 
 
@@ -46,9 +49,9 @@ def _quote(name: str) -> str:
 def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = False, prune: bool = False) -> dict:
     questions = {item["source_id"]: item for item in load_questions(source, with_source_id=True)}
     aliases = historical_titles(source)
-    path = path.resolve(strict=True)
-    if not path.is_file():
+    if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"数据库文件不存在: {path}")
+    path = path.resolve(strict=True)
     uri = path.as_uri()
     conn = sqlite3.connect(uri + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -71,26 +74,38 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
             elif sid in mappings and conn.execute("SELECT 1 FROM questions WHERE id=?", (mappings[sid],)).fetchone():
                 raise ValueError(f"源 ID {sid} 对应题目的平台已改变，拒绝覆盖")
 
-        # Exact current titles take precedence over historical aliases globally.
-        for historical in (False, True):
-            proposals = {}
-            for sid, item in questions.items():
-                if sid in assignments:
-                    continue
-                titles = aliases.get(sid, set()) if historical else {item["question_text"]}
-                candidates = [qid for qid, row in rows.items() if qid not in used
-                              and (qid not in owners or owners[qid] == sid)
-                              and row["question_text"] in titles]
-                if len(candidates) > 1:
-                    raise ValueError(f"源 ID {sid} 匹配多个数据库题目 {candidates}，需人工确认")
-                if candidates:
-                    qid = candidates[0]
-                    if qid in proposals:
-                        raise ValueError(f"数据库题目 {qid} 匹配多个源 ID，需人工确认")
-                    proposals[qid] = sid
-            for qid, sid in proposals.items():
-                assignments[sid] = qid
-                used.add(qid)
+        # Unified candidate matching across current titles and historical aliases
+        # for all unmapped source IDs: any ambiguity (1 source -> N rows or
+        # N sources -> 1 row, including current vs historical title overlap) must fail.
+        sid_candidates: dict[str, list[int]] = {}
+        qid_claimants: dict[int, list[str]] = defaultdict(list)
+        for sid, item in questions.items():
+            if sid in assignments:
+                continue
+            titles = {item["question_text"]} | aliases.get(sid, set())
+            candidates = sorted(
+                qid for qid, row in rows.items()
+                if qid not in used
+                and (qid not in owners or owners[qid] == sid)
+                and row["question_text"] in titles
+            )
+            if candidates:
+                sid_candidates[sid] = candidates
+                for qid in candidates:
+                    qid_claimants[qid].append(sid)
+
+        for sid, candidates in sid_candidates.items():
+            if len(candidates) > 1:
+                raise ValueError(f"源 ID {sid} 匹配多个数据库题目 {candidates}，需人工确认")
+        for qid, claimants in qid_claimants.items():
+            if len(claimants) > 1:
+                raise ValueError(
+                    f"数据库题目 {qid} 匹配多个源 ID {sorted(claimants)}，需人工确认"
+                )
+        for sid, candidates in sid_candidates.items():
+            qid = candidates[0]
+            assignments[sid] = qid
+            used.add(qid)
 
         obsolete = sorted(set(rows) - used)
         obsolete_set = set(obsolete)
@@ -132,7 +147,7 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
         try:
             # A separate read connection snapshots the pre-write DB while this
             # connection holds the reserved write lock; backing up it would block.
-            with contextlib.closing(sqlite3.connect(uri + "?mode=ro", uri=True)) as reader, \
+            with contextlib.closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=30)) as reader, \
                  contextlib.closing(sqlite3.connect(partial_path)) as destination:
                 reader.backup(destination)
                 mode_row = destination.execute("PRAGMA journal_mode=DELETE").fetchone()
@@ -147,10 +162,19 @@ def sync_database(path: Path, source: Path = DEFAULT_SOURCE, *, write: bool = Fa
             published = True
             backup = str(final_path)
         finally:
+            cleanup_targets = []
             if not published:
-                partial_path.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm", "-journal"):
-                Path(f"{partial_path}{suffix}").unlink(missing_ok=True)
+                cleanup_targets.append(partial_path)
+            cleanup_targets.extend(Path(f"{partial_path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+            for target in cleanup_targets:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    warnings.warn(
+                        f"无法清理同步临时备份文件 {target}: {cleanup_exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         conn.execute(f"CREATE TABLE IF NOT EXISTS {MAP_TABLE} (source_id TEXT PRIMARY KEY, question_id INTEGER NOT NULL UNIQUE)")
         # Legacy app deletes and --replace must also detach source identity.
         # Otherwise SQLite could reuse a row ID and map it to the wrong source.

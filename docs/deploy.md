@@ -62,19 +62,13 @@ docker compose exec app python scripts/import_questions_v2.py
 POSTGRES_DB=interview_memory
 POSTGRES_USER=interview
 POSTGRES_PASSWORD=replace_with_a_strong_random_password
-# 若 POSTGRES_PASSWORD 包含 @ : / # % ? 等 URL 保留字符，额外设置其百分号编码值：
-# POSTGRES_PASSWORD_URLENCODED=...
 
 TZ=Asia/Shanghai
 APP_AUTH_USER=admin
 APP_AUTH_PASSWORD=replace_with_a_strong_password
 ```
 
-> 若 `POSTGRES_PASSWORD` 含有 URL 保留字符（如 `@`、`:`、`/`、`#`、`%`、`?`），请用以下命令生成编码结果并填入 `POSTGRES_PASSWORD_URLENCODED`（`db` 容器使用原始 `POSTGRES_PASSWORD`，`app` 拼接 `DATABASE_URL` 时优先使用 `POSTGRES_PASSWORD_URLENCODED`）：
->
-> ```bash
-> python3 -c "from urllib.parse import quote; print(quote('你的原始密码', safe=''))"
-> ```
+> 密码中可直接使用 `@`、`:`、`/`、`#`、`%`、`?` 等特殊字符：`docker-compose.postgres.yml` 会将结构化变量（`POSTGRES_HOST`、`POSTGRES_PORT`、`POSTGRES_DB`、`POSTGRES_USER`、`POSTGRES_PASSWORD`）传入应用，由后端 `SQLAlchemy URL.create()` 自动安全转义，无需手工拼接或百分号编码连接串。
 
 2. 组合启动并导入题库：
 
@@ -84,6 +78,21 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --buil
 # 首次导入精选题库
 docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec app \
   python scripts/import_questions_v2.py
+```
+
+3. **已有持久卷（`pgdata`）修改数据库密码**：
+
+PostgreSQL 官方镜像只在首次初始化空卷 `pgdata` 时使用 `POSTGRES_PASSWORD` 设置角色密码；之后仅修改 `.env` 中的 `POSTGRES_PASSWORD` 不会更新已有数据库角色密码，会导致 `app` 启动鉴权失败。轮换密码请按以下顺序操作：
+
+```bash
+# 1. 在运行中的 db 容器内更新数据库角色密码（请把 <新密码> 替换为实际值，单引号需双写转义）
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec -T db \
+  sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER USER \"'"$POSTGRES_USER"'\" WITH PASSWORD '\''<新密码>'\'';"'
+
+# 2. 同步更新 .env 中的 POSTGRES_PASSWORD=<新密码>
+
+# 3. 重建应用与数据库容器使新环境变量生效
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 ```
 
 说明：
@@ -280,7 +289,7 @@ curl -u "$APP_AUTH_USER:$APP_AUTH_PASSWORD" http://127.0.0.1:8000/api/admin/jobs
   mkdir -p backups
   ts="$(date +%F-%H%M%S)"
   tmp="backups/pg-${ts}-$$.sql.tmp"
-  out="backups/pg-${ts}.sql"
+  out="backups/pg-${ts}-$$.sql"
   trap 'rm -f "$tmp"' EXIT
 
   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec -T db \
@@ -292,7 +301,12 @@ curl -u "$APP_AUTH_USER:$APP_AUTH_PASSWORD" http://127.0.0.1:8000/api/admin/jobs
   echo "PostgreSQL backup written to $out"
   ```
 
-  > 说明：命令在 `db` 容器内读取真实的 `$POSTGRES_USER` 与 `$POSTGRES_DB`；一旦 `pg_dump` 返回非零或产出为空，`trap` 仅删除本次临时文件 `$tmp`，绝不截断或破坏已有的历史 `.sql` 备份。
+  > 说明：命令在 `db` 容器内读取真实的 `$POSTGRES_USER` 与 `$POSTGRES_DB`；文件名包含秒级时间戳与 PID（`$$`），同一天甚至同一秒多次执行也不会覆盖或截断已有备份；一旦 `pg_dump` 返回非零或产出为空，`trap` 仅删除本次临时文件 `$tmp`。
+
+  **备份安全性验证步骤**（建议上线前演练一次）：
+  1. **同日重复备份**：连续运行上述备份脚本两次，确认 `ls -la backups/pg-*.sql` 中保留两份独立的非空 `.sql` 文件，首份文件大小与校验和未变。
+  2. **错误用户名演练**：临时将命令中的 `-U "$POSTGRES_USER"` 改为 `-U invalid_user` 执行，确认脚本以非零状态退出、`backups/` 下无残留 `.tmp` 文件，且前序有效 `.sql` 备份完好无损。
+  3. **数据库不可用演练**：在维护窗口停止 `db` 容器（`docker compose -f docker-compose.yml -f docker-compose.postgres.yml stop db`）后运行备份脚本，确认脚本报错退出、不生成 0 字节 `.sql` 文件且已有备份不被破坏，演练后重新启动 `db`。
 
 ### `questions_v2` 精选题库原位同步（本地 SQLite）
 
