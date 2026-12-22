@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine
@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from backend import models, retry
 from backend.db import Base
 from backend.retry_models import JudgmentRetry
+from backend.timeutil import utcnow_naive
 
 
 @pytest.fixture
@@ -475,3 +476,267 @@ def test_legacy_pending_missing_activity_row_recovers_and_creates_activity(datab
         assert activity.answered == 1
         assert activity.correct == int(correct)
         assert activity.wrong == int(not correct)
+
+
+def _local_day_utc_noon(day: date) -> datetime:
+    local_tz = datetime.now().astimezone().tzinfo
+    return (
+        datetime(day.year, day.month, day.day, 12, 0, tzinfo=local_tz)
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
+
+
+def test_missing_activity_row_with_multiple_pending_submissions_counts_all_answered(database, monkeypatch):
+    sessions, _ = database
+    day = date.today() - timedelta(days=3)
+    noon = _local_day_utc_noon(day)
+    with sessions() as db:
+        q = models.Question(
+            question_text="question",
+            reference_answer="reference",
+            created_at=noon - timedelta(days=1),
+        )
+        db.add(q)
+        db.flush()
+        sub1 = models.Submission(
+            question_id=q.id, user_answer="answer-1", judge_by="pending", submitted_at=noon,
+        )
+        sub2 = models.Submission(
+            question_id=q.id, user_answer="answer-2", judge_by="pending",
+            submitted_at=noon + timedelta(minutes=1),
+        )
+        db.add_all([sub1, sub2])
+        db.flush()
+        retry.enqueue_pending(db, sub1, activity_day=day)
+        retry.enqueue_pending(db, sub2, activity_day=day)
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid1, sid2 = sub1.id, sub2.id
+        assert db.get(models.Activity, day) is None
+
+    async def judge(_question, _reference, answer):
+        if answer == "answer-1":
+            return True, "ok", "", "agent"
+        return False, "bad", "wrong reason", "agent"
+
+    monkeypatch.setattr(retry, "judge", judge)
+    assert retry.run_pending_retries() == 2
+    assert retry.run_pending_retries() == 0
+
+    with sessions() as db:
+        assert db.get(models.Submission, sid1).is_correct is True
+        assert db.get(models.Submission, sid2).is_correct is False
+        assert db.query(JudgmentRetry).count() == 0
+        activity = db.get(models.Activity, day)
+        assert activity is not None
+        assert activity.answered == 2
+        assert activity.correct == 1
+        assert activity.wrong == 1
+
+
+@pytest.mark.parametrize("recovered_correct", [True, False])
+def test_missing_activity_row_rebuilds_exact_day_totals_without_double_counting(
+    database, monkeypatch, recovered_correct,
+):
+    sessions, _ = database
+    day = date.today() - timedelta(days=3)
+    noon = _local_day_utc_noon(day)
+    other_day_noon = _local_day_utc_noon(day - timedelta(days=1))
+    with sessions() as db:
+        q = models.Question(
+            question_text="question",
+            reference_answer="reference",
+            created_at=other_day_noon - timedelta(days=1),
+        )
+        db.add(q)
+        db.flush()
+        db.add_all([
+            models.Submission(
+                question_id=q.id, user_answer="other-day", is_correct=True,
+                judge_by="agent", submitted_at=other_day_noon,
+            ),
+            models.Submission(
+                question_id=q.id, user_answer="ok", is_correct=True,
+                judge_by="agent", submitted_at=noon - timedelta(hours=2),
+            ),
+            models.Submission(
+                question_id=q.id, user_answer="ng", is_correct=False,
+                judge_by="agent", submitted_at=noon - timedelta(hours=1),
+            ),
+        ])
+        pending_sub = models.Submission(
+            question_id=q.id, user_answer="pending", judge_by="pending", submitted_at=noon,
+        )
+        db.add(pending_sub)
+        db.flush()
+        retry.enqueue_pending(db, pending_sub, activity_day=day)
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid = pending_sub.id
+        assert db.get(models.Activity, day) is None
+
+    async def judge(*_args):
+        return recovered_correct, "recovered", "" if recovered_correct else "reason", "agent"
+
+    monkeypatch.setattr(retry, "judge", judge)
+    assert retry.run_pending_retries() == 1
+    assert retry.run_pending_retries() == 0
+
+    with sessions() as db:
+        assert db.get(models.Submission, sid).is_correct is recovered_correct
+        activity = db.get(models.Activity, day)
+        assert activity is not None
+        assert activity.answered == 3
+        assert activity.correct == 1 + int(recovered_correct)
+        assert activity.wrong == 1 + int(not recovered_correct)
+
+
+def test_concurrent_increment_activity_and_pending_recovery_preserve_invariant(database):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import backend.app as appmod
+
+    sessions, _ = database
+    day = date.today() - timedelta(days=2)
+    noon = _local_day_utc_noon(day)
+    with sessions() as db:
+        q = models.Question(
+            question_text="question",
+            reference_answer="reference",
+            created_at=noon - timedelta(days=1),
+        )
+        db.add(q)
+        db.flush()
+        sub = models.Submission(
+            question_id=q.id, user_answer="pending", judge_by="pending", submitted_at=noon,
+        )
+        db.add(sub)
+        db.flush()
+        retry.enqueue_pending(db, sub, activity_day=day)
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid = sub.id
+        assert db.get(models.Activity, day) is None
+
+    now = utcnow_naive()
+    claim = retry._claim(sid, now)
+    assert claim is not None
+
+    barrier = Barrier(2)
+
+    def new_answer():
+        barrier.wait(timeout=5)
+        with sessions() as db:
+            appmod._increment_activity(db, True, day)
+            db.commit()
+
+    def recover():
+        barrier.wait(timeout=5)
+        return retry._complete(claim, (False, "recovered", "wrong", "agent"), now)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        f_answer = workers.submit(new_answer)
+        f_recover = workers.submit(recover)
+        f_answer.result(timeout=20)
+        assert f_recover.result(timeout=20) is True
+
+    # Repeated _complete with the same claim must be idempotent and never double-count.
+    assert retry._complete(claim, (False, "duplicate", "wrong", "agent"), now) is False
+
+    with sessions() as db:
+        activity = db.get(models.Activity, day)
+        assert activity is not None
+        assert activity.correct == 1
+        assert activity.wrong == 1
+        assert activity.answered >= activity.correct + activity.wrong
+        assert activity.answered == 2
+
+
+def test_repeated_complete_and_run_pending_retries_with_missing_activity_no_duplicate_counts(
+    database, monkeypatch,
+):
+    sessions, _ = database
+    day = date.today() - timedelta(days=3)
+    noon = _local_day_utc_noon(day)
+    with sessions() as db:
+        q = models.Question(
+            question_text="question",
+            reference_answer="reference",
+            created_at=noon - timedelta(days=1),
+        )
+        db.add(q)
+        db.flush()
+        sub = models.Submission(
+            question_id=q.id, user_answer="answer", judge_by="pending", submitted_at=noon,
+        )
+        db.add(sub)
+        db.flush()
+        retry.enqueue_pending(db, sub, activity_day=day)
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid = sub.id
+
+    now = utcnow_naive()
+    claim = retry._claim(sid, now)
+    assert claim is not None
+    assert retry._complete(claim, (True, "recovered", "", "agent"), now) is True
+    assert retry._complete(claim, (True, "duplicate", "", "agent"), now) is False
+
+    async def judge(*_args):
+        pytest.fail("already completed submission must not be re-judged")
+
+    monkeypatch.setattr(retry, "judge", judge)
+    assert retry.run_pending_retries() == 0
+
+    with sessions() as db:
+        activity = db.get(models.Activity, day)
+        assert activity is not None
+        assert activity.answered == 1
+        assert activity.correct == 1
+        assert activity.wrong == 0
+
+
+def test_fast_path_update_bumps_under_counted_answered_and_null_submitted_at_guard(database):
+    sessions, _ = database
+    day1 = date.today() - timedelta(days=4)
+    day2 = date.today() - timedelta(days=5)
+    noon1 = _local_day_utc_noon(day1)
+    with sessions() as db:
+        q = models.Question(
+            question_text="question",
+            reference_answer="reference",
+            created_at=noon1 - timedelta(days=3),
+        )
+        db.add(q)
+        db.flush()
+        # Case 1: existing activity row already has answered=1, correct=1, wrong=0 from a
+        # concurrent new answer; recovering an earlier pending wrong must bump answered to 2.
+        sub1 = models.Submission(
+            question_id=q.id, user_answer="a1", judge_by="pending", submitted_at=noon1,
+        )
+        # Case 2: synthetic legacy submission with submitted_at=None and missing activity row.
+        sub2 = models.Submission(
+            question_id=q.id, user_answer="a2", judge_by="pending", submitted_at=None,
+        )
+        db.add_all([sub1, sub2])
+        db.add(models.Activity(day=day1, answered=1, correct=1, wrong=0))
+        db.flush()
+        retry.enqueue_pending(db, sub1, activity_day=day1, judge_input=(q.question_text, q.reference_answer))
+        retry.enqueue_pending(db, sub2, activity_day=day2, judge_input=(q.question_text, q.reference_answer))
+        db.query(JudgmentRetry).update({"next_attempt_at": utcnow_naive() - timedelta(seconds=1)})
+        db.commit()
+        sid1, sid2 = sub1.id, sub2.id
+
+    now = utcnow_naive()
+    claim1 = retry._claim(sid1, now)
+    claim2 = retry._claim(sid2, now)
+    assert claim1 is not None and claim2 is not None
+    assert retry._complete(claim1, (False, "wrong", "err", "agent"), now) is True
+    assert retry._complete(claim2, (True, "ok", "", "agent"), now) is True
+
+    with sessions() as db:
+        act1 = db.get(models.Activity, day1)
+        assert (act1.answered, act1.correct, act1.wrong) == (2, 1, 1)
+        act2 = db.get(models.Activity, day2)
+        assert (act2.answered, act2.correct, act2.wrong) == (1, 1, 0)

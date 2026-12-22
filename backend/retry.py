@@ -6,7 +6,7 @@
 import asyncio
 import logging
 import uuid
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -160,25 +160,56 @@ def _complete(claim, result, now):
         ).update({"is_correct": is_correct, "explanation": explanation, "judge_by": source},
                  synchronize_session=False)
         if changed:
-            # 原提交已计入 answered；仅补充当时日期的正误计数。
+            # 原提交已计入 answered；仅补充当时日期的正误计数，并维护 answered >= correct + wrong。
             field = models.Activity.correct if is_correct else models.Activity.wrong
+            new_graded = (
+                func.coalesce(models.Activity.correct, 0)
+                + func.coalesce(models.Activity.wrong, 0)
+                + 1
+            )
+            cur_answered = func.coalesce(models.Activity.answered, 0)
+            activity_update = {
+                models.Activity.answered: case((cur_answered < new_graded, new_graded), else_=cur_answered),
+                field: func.coalesce(field, 0) + 1,
+            }
             updated = db.query(models.Activity).filter_by(day=retry.activity_day).update(
-                {field: func.coalesce(field, 0) + 1}, synchronize_session=False,
+                activity_update, synchronize_session=False,
             )
             if not updated:
-                # Fallback for legacy databases missing the original activity row.
+                # Fallback for legacy databases missing the original activity row:
+                # rebuild that local day's exact totals from submissions (the current
+                # submission has already been updated in this transaction).
+                local_tz = datetime.now().astimezone().tzinfo
+                day_start = datetime(
+                    retry.activity_day.year, retry.activity_day.month, retry.activity_day.day,
+                    tzinfo=local_tz,
+                )
+                utc_start = day_start.astimezone(timezone.utc).replace(tzinfo=None)
+                utc_end = (day_start + timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
+                answered_cnt, correct_cnt, wrong_cnt = db.query(
+                    func.count(models.Submission.id),
+                    func.coalesce(func.sum(case((models.Submission.is_correct.is_(True), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((models.Submission.is_correct.is_(False), 1), else_=0)), 0),
+                ).filter(
+                    models.Submission.submitted_at >= utc_start,
+                    models.Submission.submitted_at < utc_end,
+                ).one()
+                answered_cnt = int(answered_cnt or 0)
+                correct_cnt = max(int(correct_cnt or 0), 1 if is_correct else 0)
+                wrong_cnt = max(int(wrong_cnt or 0), 0 if is_correct else 1)
+                answered_cnt = max(answered_cnt, correct_cnt + wrong_cnt, 1)
                 try:
                     with db.begin_nested():
                         db.add(models.Activity(
                             day=retry.activity_day,
-                            answered=1,
-                            correct=1 if is_correct else 0,
-                            wrong=0 if is_correct else 1,
+                            answered=answered_cnt,
+                            correct=correct_cnt,
+                            wrong=wrong_cnt,
                         ))
                         db.flush()
                 except IntegrityError:
                     db.query(models.Activity).filter_by(day=retry.activity_day).update(
-                        {field: func.coalesce(field, 0) + 1}, synchronize_session=False,
+                        activity_update, synchronize_session=False,
                     )
             if is_correct is False:
                 # 晚到的旧错只更新历史次数和首错时间，保留近期掌握状态。
