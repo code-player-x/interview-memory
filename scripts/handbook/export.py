@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[1]
 BANK = SOURCE / 'crawler/questions_v2'
 SECTION = Path('07-面试题库')
+VISUALS = SECTION / 'visual-notes'
 LEVELS = {'1': '基础', '2': '进阶', '3': '挑战'}
 MAIN = SECTION / 'README.md'
 LOOKUP = SECTION / '题号索引.md'
@@ -142,7 +143,70 @@ def load(handbook):
     return plan, topics, questions, location, digest.hexdigest()[:12]
 
 
-def question(item):
+def check_existing_visuals(handbook, pages, records):
+    """A missing record must not silently strip an illustration on the next update."""
+    missing = set()
+    for page in set(pages):
+        path = handbook / page
+        if not path.is_file():
+            continue
+        for section in re.split(r'(?m)(?=^## q[0-9]+$)', read(path))[1:]:
+            qid = section.splitlines()[0][3:]
+            answer = section.partition('\n### 参考答案\n\n')[2]
+            if answer.startswith('```mermaid\n') or re.match(r'!\[.*?\]\(.*?visual-notes/images/', answer):
+                if records.get(qid, {}).get('status') != 'done':
+                    missing.add(qid)
+    if missing:
+        raise ValueError('Existing illustrations missing from progress.json: ' + ', '.join(sorted(missing)[:10]))
+
+
+def valid_png(path):
+    if not path.is_file() or path.stat().st_size < 45:
+        return False
+    with path.open('rb') as stream:
+        if stream.read(16) != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR':
+            return False
+        stream.seek(-12, os.SEEK_END)
+        return stream.read() == b'\x00\x00\x00\x00IEND\xae\x42\x60\x82'
+
+
+def load_visuals(handbook, pages_by_id):
+    """Read optional, separately maintained illustrations. Never regenerate or delete them."""
+    handbook = handbook.resolve()
+    folder = handbook / VISUALS
+    records = json.loads(read(folder / 'progress.json'))['questions'] if folder.exists() else {}
+    check_existing_visuals(handbook, pages_by_id.values(), records)
+    visuals = {}
+    for qid in pages_by_id:
+        entry = records.get(qid)
+        if not entry or entry['status'] != 'done' or entry['class'] == 'C':
+            continue
+        category = entry['class']
+        if category not in ('A', 'B'):
+            raise ValueError(f'Unknown illustration type for {qid}')
+        subdir = 'mermaid' if category == 'A' else 'images'
+        note = folder / subdir / f'{qid}.md'
+        if Path(entry['file']) != note.relative_to(folder) or note.resolve() != note:
+            raise ValueError(f'Unexpected illustration path for {qid}')
+        text = read(note)
+        if not text.startswith(f'# {qid} · '):
+            raise ValueError(f'Wrong illustration note for {qid}')
+        if category == 'A':
+            blocks = re.findall(r'^```mermaid\n.+?^```$', text, re.M | re.S)
+            if len(blocks) != 1 or blocks[0].count('```') != 2:
+                raise ValueError(f'Expected one Mermaid diagram for {qid}')
+            visuals[qid] = blocks[0]
+        else:
+            image = note.with_suffix('.png')
+            labels = re.findall(r'^!\[([^\]\n]+)\]\(\./' + qid + r'\.png\)$', text, re.M)
+            if (len(labels) != 1 or Path(entry['image']) != image.relative_to(folder)
+                    or image.resolve() != image or not valid_png(image)):
+                raise ValueError(f'Missing or mismatched PNG for {qid}')
+            visuals[qid] = '!' + link(pages_by_id[qid], image.relative_to(handbook), labels[0])
+    return visuals
+
+
+def question(item, visual=None):
     qid = item['id']
     title = item['title']
     answer = clean(item['answer']).removeprefix('**回答：**').lstrip()
@@ -163,13 +227,13 @@ def question(item):
         f'**难度** {item["level"]}　·　**频次** {item["freq"]}/5　·　[回到题单](#题单)', '',
         '### 考点', '', clean(item['kaodian']), '',
         '### 答题思路', '', clean(item['framework']), '',
-        '### 参考答案', '', answer, '',
+        '### 参考答案', '', *([visual, ''] if visual else []), answer, '',
         '### 面试追问', '', clean(item['followup']), '',
         '### 参考资料', '', '\n\n'.join(sources), '',
     ]
 
 
-def topic_page(topic, topics, questions):
+def topic_page(topic, topics, questions, visuals):
     page = topic['path']
     neighbors = [t for t in topics.values() if t['slug'] == topic['slug']]
     pos = neighbors.index(topic)
@@ -189,7 +253,7 @@ def topic_page(topic, topics, questions):
         lines.append(f'| [{qid}](#{qid}) | {item["level"]} | {title} |')
     lines.append('')
     for qid in topic['keys']:
-        lines += question(questions[qid])
+        lines += question(questions[qid], visuals.get(qid))
     nav = [link(page, page.parent / 'README.md', '返回分类')]
     if pos:
         prev = neighbors[pos - 1]
@@ -215,6 +279,7 @@ def category_page(section, questions):
 
 def render(handbook):
     plan, topics, questions, location, digest = load(handbook)
+    visuals = load_visuals(handbook, {qid: topics[key]['path'] for qid, key in location.items()})
     output = {}
 
     def save(path, lines):
@@ -226,12 +291,13 @@ def render(handbook):
         return link(page, topics[location[qid]]['path'], label or qid, '#' + qid)
 
     for t in topics.values():
-        save(t['path'], topic_page(t, topics, questions))
+        save(t['path'], topic_page(t, topics, questions, visuals))
     for section in plan.values():
         save(*category_page(section, questions))
     cs = re.sub(r'\bq[0-9]+\b', lambda m: jump(CS, m[0]), read(HERE / 'cs336.md.in'))
     save(CS, cs.splitlines())
-    index = ['# 题号索引', '', '[返回题库](README.md)', '',
+    visual_nav = ' · [可视化笔记](visual-notes/index.md)' if (handbook / VISUALS / 'index.md').is_file() else ''
+    index = ['# 题号索引', '', '[返回题库](README.md)' + visual_nav, '',
              '按原题号查找。用浏览器或编辑器的页面查找输入题号或关键词，点击题号打开题目。', '']
     last = None
     for qid in sorted(questions, key=lambda k: (int(k[1:]), k)):
@@ -244,7 +310,7 @@ def render(handbook):
     total = len(questions)
     sourced = sum(bool(item['refs']) for item in questions.values())
     unlinked = sum(not (item['origin'] or item['refs']) for item in questions.values())
-    lines = ['# AI 面试题库', '', '[手册首页](../README.md) · [题号索引](题号索引.md) · [CS336 面试复盘](CS336面试复盘.md)', '',
+    lines = ['# AI 面试题库', '', '[手册首页](../README.md) · [题号索引](题号索引.md) · [CS336 面试复盘](CS336面试复盘.md)' + visual_nav, '',
              f'**{total:,} 题 · {len(plan)} 个分类 · {len(topics)} 个专题**', '',
              '先从专题题单里选一道题，试着用一分钟讲清关键机制和适用条件。点击题号核对答题思路和参考答案，再用面试追问检验自己能否把结论用到新场景。', '',
              '## 从一条面试追问开始', '']
@@ -276,6 +342,19 @@ def render(handbook):
     return output
 
 
+def unexpected_files(home, pages):
+    """Check for stale generated pages without traversing independent batch outputs."""
+    managed = {page.parts[1] for page in pages}
+    extras = []
+    for child in (home / SECTION).iterdir():
+        if child.is_dir() and child.name not in managed and (child / 'progress.json').is_file():
+            continue
+        for path in ([child] if child.is_file() else child.rglob('*')):
+            if path.is_file() and path.relative_to(home) not in pages:
+                extras.append(path.relative_to(home))
+    return sorted(extras)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--handbook', type=Path, required=True, help='Path to the handbook checkout')
@@ -292,9 +371,9 @@ def main():
     if args.output:
         dest.mkdir(parents=True, exist_ok=False)
     else:
-        actual = {p.relative_to(home) for p in (home / SECTION).rglob('*') if p.is_file()}
-        if actual - pages.keys():
-            parser.error('Review unexpected or retired pages before updating: ' + str(sorted(actual - pages.keys())[:5]))
+        extras = unexpected_files(home, pages)
+        if extras:
+            parser.error('Review unexpected or retired pages before updating: ' + str(extras[:5]))
     if args.update:
         import subprocess
         if subprocess.check_output(['git', '--no-optional-locks', '-C', str(home), 'status', '--porcelain', '--', str(SECTION)]):
