@@ -117,7 +117,7 @@ def test_followup_corrections_preserve_ids_and_rendered_domains():
             assert item["id"] not in rows
             rows[item["id"]] = (source.stem, item)
 
-    assert len(rows) == 3494
+    assert len(rows) == 3656
     assert all(rows[qid][0] == "redis" for qid in ("q0411", "q0412", "q0413"))
     assert rows["q0583"][0] == "mysql"
     assert "score < :last_score" in rows["q0583"][1]["answer"]
@@ -126,14 +126,60 @@ def test_followup_corrections_preserve_ids_and_rendered_domains():
     assert all("<cite" not in item["answer"] for _, item in rows.values())
 
 
+def test_history_coverage_points_to_published_questions():
+    rows = {
+        row["id"]: row
+        for file in (CURATION_DIR / "authored").glob("[!_]*.jsonl")
+        for row in map(json.loads, file.read_text(encoding="utf-8").splitlines())
+    }
+    history = (CURATION_DIR / "history_coverage.tsv").read_text(encoding="utf-8").splitlines()
+    targets = {}
+    for line in history[1:]:
+        key, status, ids = line.split("\t")
+        assert key and key not in targets, key
+        assert status in {"保留", "已有", "补充", "新增", "非独立题"}, key
+        if status == "非独立题":
+            assert ids == "-", key
+            targets[key] = set()
+            continue
+        linked = ids.split(",")
+        assert len(linked) == len(set(linked)) and set(linked) <= rows.keys(), key
+        targets[key] = set(linked)
+
+    assert len(targets) == 17306
+    original = {key for key in targets if re.fullmatch(r"q\d+", key)}
+    assert len(original) == 4885
+    assert set().union(*targets.values()) == rows.keys()
+    assert all(targets[key] == {key} for key in original & rows.keys())
+    assert targets["q0102"] == {"q7901"}
+    assert targets["q1165"] == {"q1051"}
+    assert "共享专家" in rows["q1051"]["answer"]
+    assert "激活预算" in rows["q1051"]["answer"]
+    assert targets["nov-Q044"] == {"q7044"}
+    assert "vsetvli" in rows["q7044"]["answer"]
+
+    for field in ("title", "answer"):
+        normalized = {" ".join(row[field].casefold().split()) for row in rows.values()}
+        assert len(normalized) == len(rows)
+    for qid, item in rows.items():
+        assert item["kaodian"].strip() and item["framework"].strip(), qid
+        assert item["kaodian"].split() != item["framework"].split(), qid
+        assert item["followup"].strip(), qid
+
+
 def test_audit_corrections_are_replayed_and_merges_are_archived():
-    from curate_full_v2 import curate_item
+    from curate_full_v2 import TOPIC_FIXES, clean_editorial_fields, curate_item
     from reviewed_audit_fixes import HEADING_REPAIRS, MERGED_INTO, OVERRIDES
+    from scripts.sync_questions_v2 import historical_titles
     rows = {}
     for file in (CURATION_DIR / "authored").glob("*.jsonl"):
         rows.update((r["id"], r) for r in map(json.loads, file.read_text().splitlines()) if r)
+    aliases = historical_titles(CURATION_DIR / "authored")
     for qid, fix in OVERRIDES.items():
-        assert rows[qid]["title"] == fix["title"], qid
+        title = TOPIC_FIXES.get(qid, {}).get("title", fix["title"])
+        if title != fix["title"]:
+            assert fix["title"] in aliases[qid], qid
+        assert rows[qid]["title"] == title, qid
         assert curate_item(rows[qid]) == rows[qid], qid
     assert not set(MERGED_INTO) & set(rows)
     assert set(MERGED_INTO.values()) <= set(rows)
@@ -146,9 +192,18 @@ def test_audit_corrections_are_replayed_and_merges_are_archived():
     assert "反向 AllReduce 属于训练问题" in rows["q3108"]["answer"]
     assert "TypeError" in rows["q2061"]["answer"]
     assert "EndpointSlice 控制器" in rows["q0940"]["answer"]
+    assert "NotReady" in rows["q0940"]["title"]
+    assert "已有 TCP 连接" in rows["q0940"]["answer"]
+    assert "EventSource" in rows["q3136"]["answer"]
+    assert "WebSocket" in rows["q3136"]["answer"]
+    assert "为什么 ChatGPT 用 SSE" not in rows["q3136"]["answer"]
     assert "并不会因此自动删除 scope 属性" in rows["q2483"]["answer"]
     assert "**一、HTTP**" not in rows["q2834"]["answer"]
     for qid, replacements in HEADING_REPAIRS.items():
         for old, new in replacements:
             assert old not in rows[qid]["answer"]
-            assert new in rows[qid]["answer"]
+            # Exercise the legacy repair even when a later review rewrote the section.
+            legacy = dict(rows[qid], answer=old + "\n\n示例正文。")
+            assert new in clean_editorial_fields(legacy)["answer"]
+            if qid != "q3136":
+                assert new in rows[qid]["answer"]

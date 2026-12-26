@@ -16,7 +16,7 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = ROOT / "crawler" / "questions_v2" / "authored"
-CURATED_QUESTION_COUNT = 3494
+CURATED_QUESTION_COUNT = 3656
 # 固定 64 位整数咨询锁键（小于 signed int64 上限），用于在 PostgreSQL 上按来源串行化
 # questions_v2 导入/替换，避免空表时 FOR UPDATE 无行可锁导致双份重复导入。
 PG_IMPORT_V2_LOCK_KEY = 0x515632494D504F52

@@ -1,6 +1,6 @@
 # 前端工程
 
-> 题目数量：**425** ｜ 渲染时间：自动 ｜ 源：authored/frontend.jsonl
+> 题目数量：**436** ｜ 渲染时间：自动 ｜ 源：authored/frontend.jsonl
 
 ---
 
@@ -82,69 +82,31 @@
 
 ---
 
-## 4. 团队为何要建设低代码平台？它适合哪些场景？
-
-> 原题 ID：`q1471`
-
-**高频程度**：★★★
-
-**考察点**：考察对低代码价值的本质理解：需求与研发供需失衡下的分层交付，而不是追技术时髦。
-
-**回答框架**：
-
-1) 先讲业务痛点（供需失衡）；2) 用稳定层/变化层/探索层分层解释定位；3) 讲收益与边界，不吹成万能。
-
-**参考回答**：
-
-我们做低代码不是因为时髦，而是业务和研发的供需关系失衡了。
-
-- 软件交付可以拆三层：稳定层是表单、列表、增删改查、权限、审批流、报表，模式高度重复，在 CRUD 密集的中后台项目中可能占比较高，可统计近几期同类需求工时；
-- 变化层是各业务不同的规则、算法和第三方集成；
-- 探索层是还没想清楚、要快速试错的新业务。
-
-- 低代码的定位就是把稳定层用可视化建模加元数据驱动加运行时解释固化下来，让产品甚至业务方能拖拽出页面和流程；
-- 变化层通过插件、脚本、自定义组件和 API 扩展点留给专业开发；
-- 探索层用低代码快速搭 MVP。
-
-类比就是乐高：标准砖块工厂做好按图纸拼，遇到异形结构再用 3D 打印补。它不替代工程师，而是把工程师从拧螺丝变成设计图纸和造特殊零件。
-
-适用场景是标准化程度高、变化可枚举的中后台系统，不适合交互高度定制、强实时或极致性能的 C 端页面。
-
-选型时先拿典型需求试用开源和采购方案，对比定制能力、许可成本和迁移难度。自建要把编辑器、运行时、版本兼容、插件扩展与长期支持都计入成本。只有多条业务线持续复用带来的工时节省能覆盖这些投入，且现成方案难以满足关键约束，自建才有优势。
-
-**常见追问**：低代码最容易被吐槽「复杂需求还是要写代码」，你怎么保证它不会做成四不像？
-
----
-
-## 5. 如何在 Vue 应用中使用 Vuex 管理状态？
+## 4. 如何在 Vue 3 组件里接入 Vuex 4，读取派生状态并提交异步操作？
 
 > 原题 ID：`q1795`
 
 **高频程度**：★★★★
 
-**考察点**：考察 Vuex 五大核心概念与单向数据流，以及为什么必须用 mutation 修改 state。
+**考察点**：考察 store 安装、响应式读取、模块命名空间和异步操作的错误处理。
 
 **回答框架**：
 
-1) 定义 store 与 state/getter/mutation/action/module；2) 说清单向数据流链路；3) 讲 mapXxx 辅助函数与模块化；4) 补充响应式原理。
+注册 store 和模块，借助 computed 读取，dispatch 异步操作并在 action 中 commit，最后处理失败。
 
 **参考回答**：
 
-- Vuex 是 Vue 的集中式状态管理库，核心是应用内共享的 store，由五部分组成：state 是唯一数据源；
-- getters 是从 state 派生的计算属性并带缓存；
-- mutations 是同步修改 state 的唯一方式；
-- actions 处理异步逻辑、完成后 commit mutation；
-- modules 把 store 拆成模块解决单一 store 膨胀问题。
+以购物车为例，在 `createStore` 的 `modules` 下注册 `cart` 模块，配置 `namespaced: true`、`state: () => ({ items: [] })`、统计件数的 getter `count` 和替换列表的同步 mutation `replace`。应用入口先 `app.use(store)`，再挂载应用。
 
-使用上组件里用 this.$store 访问，或者用 mapState、mapGetters、mapMutations、mapActions 减少样板代码：读数据用 computed 加 mapState 或 mapGetters，改数据用 commit，异步用 dispatch。
+在组件的 setup 中从 vuex 引入 useStore，执行 `const store = useStore()`，用 `computed(() => store.getters['cart/count'])` 读取件数。只把当时的数字赋给局部变量不会跟踪后续变化。按属性访问的 getter 可利用响应式缓存，若 getter 返回查询函数，每次调用函数仍会执行查询，不会按参数记忆结果。
 
-Vuex 3 借助内部 Vue 实例的 data 实现响应式，Vuex 4 用 reactive 包装状态。Vue 3 在 app.use(store) 后，可在 setup 中用 const store = useStore() 获取实例，用 computed(() => store.state.count) 订阅读取。点击按钮后视图 dispatch action，action 完成请求后 commit mutation，mutation 同步更新 state，依赖该状态的视图随之更新；强制用 mutation 改 state 是为了让每次变更可追踪，DevTools 能记录 mutation 日志并支持时间旅行调试。大型项目里我会按业务域拆 modules 并开启 namespaced 避免命名冲突；Vuex 3 和 4 已进入维护期，Vue 3 新项目更推荐 Pinia。
+点击刷新时等待 `store.dispatch('cart/reload')`。模块内的 action 可写为 `async reload({ commit }) { const items = await api.loadCart(); commit('replace', items) }`。请求成功后同步写入模块状态，依赖该数据的视图随之更新。让 action 返回异步结果，组件才能在 catch 中展示失败并在 finally 中复位加载状态。使用选项式 API 时可改用带模块名的 mapGetters 和 mapActions。
 
-**常见追问**：Vuex 的 mutation 为什么必须同步？如果我在 mutation 里写异步会出什么问题？
+**常见追问**：如果刷新后组件仍展示旧件数，怎样区分 getter 读取丢失响应性、命名空间错误和异步请求未结束？
 
 ---
 
-## 6. 如何使用 Nuxt.js 实现服务端渲染？
+## 5. 如何使用 Nuxt.js 实现服务端渲染？
 
 > 原题 ID：`q1797`
 
@@ -172,7 +134,7 @@ Nuxt 是基于 Vue 的元框架，把 SSR 的复杂流程封装成开箱即用�
 
 ---
 
-## 7. reactive 解构后为什么可能丢响应式？
+## 6. reactive 解构后为什么可能丢响应式？
 
 > 原题 ID：`q1873`
 
@@ -186,17 +148,18 @@ Nuxt 是基于 Vue 的元框架，把 SSR 的复杂流程封装成开箱即用�
 
 **参考回答**：
 
-Vue 3 的 reactive 基于 Proxy：读 obj.foo 触发 get 拦截并收集依赖，改 obj.foo 触发 set 拦截并通知依赖更新。而 const { foo } = obj 等价于 const foo = obj.foo，这一步只发生了一次 get，把当前值取出来赋给一个普通变量。
+读 Vue 3 的 reactive 属性会经过 Proxy 的 get。只有在渲染、计算属性求值等正在收集依赖的上下文中读取，才会建立相应的订阅。setup 里写 `const { count, user } = state` 只读取一次这两个属性。
 
-之后 foo 和原 Proxy 对象再无关联：读它不经过 get，改它不经过 set，依赖收集与触发都断了，所以视图不再更新。分两种情况：解构出来是原始值时彻底丢失，改它完全没反应；解构出来是嵌套对象引用时，这个引用本身仍是被代理过的对象，改它的内部属性还能触发更新，但把这个变量重新赋值不行。
+- 若 count 为数字，后续渲染只读这个局部快照。即使 `state.count++`，快照也不会变。把声明改成 let 后重新给局部变量赋值，同样不会写入 state。
+- 若 user 是普通嵌套对象，深层 reactive 通常返回它的代理。模板读取 `user.name` 仍可响应 `user.name` 的变化，但整个 `state.user` 被替换后，局部 user 仍指向旧代理。
 
-解决办法是用 toRefs(obj) 或 toRef(obj, 'foo')，把每个属性转成带 get/set 的 ref，保持对原对象的访问链路；作为 setup 返回或 <script setup> 声明的顶层 ref，模板中会自动解包。普通对象内嵌的 ref 在模板表达式中做运算时通常仍需 .value。把 obj.foo 的原始值直接传给函数也只传入当时的值，需要持续读取时可传 ref 或 () => obj.foo。Pinia 的 storeToRefs 就是做同样的事。
+需要跟随属性替换时，直接读 `state.user`，或用 `toRef(state, 'user')`、`toRefs(state)` 保留属性访问。向组合式函数传入 ref 或 `() => state.user`，并在需要收集依赖时再读取。Pinia 提取状态和 getter 可用 storeToRefs。
 
 **常见追问**：那 toRefs 和 toRef 有什么区别？如果解构的是 ref 本身会不会丢？
 
 ---
 
-## 8. 前端如何处理半截代码块、半截表格、半截链接？
+## 7. 前端如何处理半截代码块、半截表格、半截链接？
 
 > 原题 ID：`q1876`
 
@@ -221,7 +184,7 @@ Vue 3 的 reactive 基于 Proxy：读 obj.foo 触发 get 拦截并收集依赖�
 
 ---
 
-## 9. 深拷贝、浅拷贝、结构化数据更新在 Vue 状态管理里分别会遇到什么坑？
+## 8. 深拷贝、浅拷贝、结构化数据更新在 Vue 状态管理里分别会遇到什么坑？
 
 > 原题 ID：`q1895`
 
@@ -245,7 +208,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 ---
 
-## 10. Pinia 里哪些状态应该放 store，哪些应该留在组件内部？
+## 9. Pinia 里哪些状态应该放 store，哪些应该留在组件内部？
 
 > 原题 ID：`q1897`
 
@@ -271,7 +234,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 ---
 
-## 11. 条件分支怎么表达？如果两个分支条件冲突，前端要不要校验？
+## 10. 条件分支怎么表达？如果两个分支条件冲突，前端要不要校验？
 
 > 原题 ID：`q1900`
 
@@ -281,7 +244,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 **回答框架**：
 
-1) 三类条件表达方式（嵌套结构/扁平规则/表达式 DSL）；2) 冲突本质是无优先级导致同时命中；3) 前端要校验但只做体验优化，后端兜底最终一致性。
+先建模条件，再定义单选、多选及命中顺序，最后划分前端提示和后端裁决的职责。
 
 **参考回答**：
 
@@ -291,19 +254,19 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 - 二是扁平规则列表，按顺序或优先级匹配；
 - 三是表达式 DSL，condition 字段直接存 age 大于 18 且 vip 为 true 这类字符串，由后端解析为 AST，仅允许白名单字段和运算符，限制嵌套深度与求值开销，禁止用 eval 或 new Function 执行用户输入。
 
-冲突指两个分支条件可能同时为真，比如规则 1 要求金额大于 100，规则 2 要求金额大于 100 且用户等级是 VIP；如果是扁平列表又没定义优先级，同一请求会命中多条，结果不确定。前端要不要校验？要，但定位是提前发现、提升体验，不是最终裁决。对数值区间、有限枚举等可判定的子集，前端可以在编辑时做静态检查：条件区间是否重叠、是否互斥、是否缺少兜底分支、是否存在永远不可达的分支，并在保存前提示。复杂表达式用边界用例与历史数据回放验证，不承诺找出全部冲突。单选分支还要用优先级或 first-match 语义把冲突定义清楚，并把最终判定交给后端执行引擎，因为前端拿不到完整上下文（用户实时等级、风控状态），也可能被绕过。
+重叠表示多个分支可能同时命中。多选流程若允许并行并定义了结果合并规则，重叠可能正是预期。单选流程才需要排除歧义，比如规则 1 要求金额大于 100，规则 2 要求金额大于 100 且用户等级是 VIP；如果没规定首个命中或优先级等策略，同一请求会命中多条，结果不确定。前端要不要校验？要，但定位是提前发现、提升体验，不是最终裁决。对数值区间、有限枚举等可判定的子集，前端可以在编辑时做静态检查：条件区间是否重叠、是否互斥、是否缺少兜底分支、是否存在永远不可达的分支，并在保存前提示。复杂表达式用边界用例与历史数据回放验证，不承诺找出全部冲突。单选分支还要用优先级或 first-match 语义把冲突定义清楚，并把最终判定交给后端执行引擎，因为前端拿不到完整上下文（用户实时等级、风控状态），也可能被绕过。
 
 **常见追问**：如果规则数上千条，前端每次编辑都全量做冲突检测会不会很卡？你怎么优化？
 
 ---
 
-## 12. 流式响应和 Vue 的响应式系统怎么配合？
+## 11. 流式响应和 Vue 的响应式系统怎么配合？
 
 > 原题 ID：`q2050`
 
 **高频程度**：★★★★
 
-**考察点**：将网络解码、协议分帧和 Vue 视图更新分开控制。
+**考察点**：考察跨分块解码、更新频率与用户滚动行为如何协同。
 
 **回答框架**：
 
@@ -315,13 +278,13 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 收到字节块后用流式 TextDecoder 解码，保留跨块字符和未结束的协议记录。按 SSE 或 NDJSON 的规则解析出增量后，先放到普通缓冲区，再按动画帧或限频策略追加到响应式状态。Vue 能合并同一轮更新，但跨多次网络回调仍可能重复渲染。结束时主动刷出剩余文本。
 
-等待 DOM 刷新后再按用户滚动位置决定是否跟随到底部。取消或切换会话时，fetch 用 AbortController，原生 EventSource 用 close，手持 reader 时按需取消并释放锁。用请求编号拒绝旧流回写。
+追加前记录用户是否接近底部，写入后等待 nextTick，若用户仍在跟随模式才滚到底部。用户上滚阅读旧消息时暂停自动跟随。取消或切换会话时，fetch 用 AbortController，原生 EventSource 用 close，手持 reader 时按需取消并释放锁。用请求编号拒绝旧流回写。
 
 **常见追问**：为什么同一轮写入能被合并，流式输出仍可能需要按帧刷新？
 
 ---
 
-## 13. WebSocket 连接怎么在 Vue 组件中优雅管理？
+## 12. WebSocket 连接怎么在 Vue 组件中优雅管理？
 
 > 原题 ID：`q2052`
 
@@ -343,7 +306,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 ---
 
-## 14. 新建前端项目时，为什么优先选择 Vue 3？
+## 13. 新建前端项目时，为什么优先选择 Vue 3？
 
 > 原题 ID：`q2053`
 
@@ -359,15 +322,15 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 新项目优先选 Vue 3，主要考虑长期维护、团队协作和工具链。Vue 2 已结束官方支持，除非存在旧浏览器或关键依赖限制，一般无需继续背负迁移成本。
 
-- 第一是逻辑复用与组织：Vue2 的 Options API 把同一功能的 data、methods、computed 拆到不同选项里，逻辑一多就要来回跳；mixin 又有命名冲突、来源不清、隐式依赖的问题。Vue3 的 Composition API 允许按功能而不是按选项类型组织代码，一个 useXxx 就是可复用、可测试的逻辑单元。
+- 第一是逻辑复用与组织：Vue2 的 Options API 把同一功能的 data、methods、computed 拆到不同选项里，逻辑一多就要来回跳；mixin 又有命名冲突、来源不清、隐式依赖的问题。Vue3 的 Composition API 允许按功能而不是按选项类型组织代码，一个 useXxx 就是可复用、可测试的逻辑单元。Vue 2.7 也内置 Composition API，Vue 3 仍支持选项式 API，不能只凭 API 风格决定版本。
 - 第二是响应式原理升级：Vue 2 用 Object.defineProperty 处理已有对象属性，直接增删属性需额外处理。出于性能权衡，它没有逐项拦截数组索引，直接改下标或 length 也不会触发更新；Vue3 用 Proxy 代理整个对象，天然支持属性增删和数组索引，且惰性递归、按需代理。
-- 第三是编译期优化：静态提升、Patch Flag、Block Tree、事件缓存，让 diff 在优化路径上跳过大量静态节点，运行时更小也更容易 tree-shaking。此外 Vue3 用 TS 重写，类型推导更好，配合 Pinia、Vite 和 Vue Router 4，团队能共享类型定义和组件开发工具。
+- 第三是编译期优化：静态提升、Patch Flag、Block Tree、事件缓存，让 diff 在优化路径上跳过大量静态节点，运行时更小也更容易 tree-shaking。此外 Vue3 用 TS 重写，类型推导更好，配合 Pinia、Vite 和 Vue Router 4，团队能共享类型定义和组件开发工具。选型前可拿代表性页面试接现有组件库，检查目标浏览器、类型检查和构建结果，再估算维护成本。
 
 **常见追问**：从 Vue2 迁到 Vue3 你会怎么做？最大的坑是什么？
 
 ---
 
-## 15. AI 产品前端和传统 Web 应用的最大区别？
+## 14. AI 产品前端和传统 Web 应用的最大区别？
 
 > 原题 ID：`q2054`
 
@@ -387,38 +350,39 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 状态与体验：同样的输入可能得到不同输出，还可能报错、超时、被限流，所以要有 loading 与骨架、错误边界、重试与降级、Token 成本与延迟的可观测。分别记录首个 token 等待时间（TTFT）和生成速率（tokens/s），区分首字慢与持续输出慢。展示可核对的引用，并把用户纠错关联到对应回复。渲染模型输出时过滤危险 HTML 和 URL，防范 XSS。涉及发送、删除等操作时，先展示工具参数和影响范围，由用户确认后再交给服务端鉴权执行。
 
+前端工程师需要理解 Agent 在等待谁、哪些动作可撤销。例如发起退款时把“生成建议”“等待确认”“已提交”“结果未知”分开呈现。断线后按任务 ID 查询服务端状态，不能把缺少结束事件渲染成成功，也不要在页面重试时再次触发退款。
+
 **常见追问**：那你怎么做 AI 前端的性能优化和成本控制？比如长会话场景。
 
 ---
 
-## 16. Vue 聊天页面如何管理流式响应、取消请求和切换会话，避免旧响应覆盖新消息？
+## 15. Vue 聊天页面如何管理流式响应、取消请求和切换会话，避免旧响应覆盖新消息？
 
 > 原题 ID：`q2055`
 
 **高频程度**：★★★
 
-**考察点**：考察对 AI 接入真实难点的认知：难点不在框架，而在把异步、流式、不确定、有状态的 LLM 调用融进可预测的前端数据流。
+**考察点**：考察请求归属、响应竞态与流式 UI 的清理时序。
 
 **回答框架**：
 
-1) 异步且长耗时（loading/取消）；2) 流式返回（SSE/fetch 流解析）；3) 输出不确定（重试/降级/错误边界）；4) 有状态（多轮 messages 与上下文管理）。
+绑定会话、消息和请求，增量按帧写回，取消时先失效再中断，对所有异步出口做竞态测试。
 
 **参考回答**：
 
-我会用 useChat 封装流式请求，Pinia 按会话 ID 保存消息、状态和当前请求 ID。每次写回先核对请求 ID，避免重试或切换会话时旧响应覆盖新消息。
+用 Pinia 按会话保存消息和当前请求标识，useChat 管理控制器、读取器和缓冲区。发起请求时固定会话 ID、回复消息 ID 和本次唯一请求 ID。回调只写入捕获的目标消息，不能取当前页面的最后一条消息。
 
-- 第一，异步且长耗时：一次 LLM 调用可能几秒到几十秒，不能阻塞 UI，必须有 loading、骨架屏和取消能力（AbortController）。组件独占的请求在 onUnmounted 时取消，KeepAlive 页面在 onDeactivated 时暂停滚动监听，共享请求交给会话层管理。
-- 第二，流式返回：网络分块可能跨越字符或事件边界，要增量解码并按事件分帧，前端要边收边渲染，常见做法是 fetch 加 ReadableStream 手动解析 SSE，或用 EventSource（原生 EventSource 仅支持 GET，无法设置自定义请求头或 POST 请求体，需要这些能力时用 fetch 流）。
-- 第三，不确定性：同样输入可能得到不同输出，还可能中途报错、超时、被限流，所以要有重试、降级、错误边界和超时兜底。
-- 第四，有状态：多轮对话要维护 messages 历史，还要控制上下文长度（截断、摘要、只保留最近 N 轮），并把会话状态和 UI 状态分开管理。增量先缓存在局部变量中，再按帧批量更新当前消息的 ref，长列表用虚拟滚动。
+- 用 fetch 配合 AbortController 读取响应，增量解码 UTF-8 并按协议分帧。缓冲区按请求隔离，按帧追加文字。读取完成、动画帧、错误处理和 finally 清理时，都要核对该会话仍持有这次请求 ID。否则旧请求的 finally 也可能关掉新请求的 loading。
+- 停止生成或重试时，先让旧请求 ID 失效，取消待执行的刷新并处置残余文本，再 abort 请求或关闭 EventSource，标记当前消息已中止。浏览器取消并不保证模型立刻停算，服务端应支持向上游传播取消。
+- 切换会话时按产品约定取消旧请求或允许后台续写原会话。组件卸载时只清理自己拥有的资源，后台任务由会话层管理。正常结束时先刷新剩余文本，再标记完成。
 
-模型 API Key 只放在 Nuxt 服务端私有配置中，由 server/api 鉴权后转发，逐块透传响应并关闭中间代理缓冲，客户端取消时同步中断上游请求。
+测试时让会话 A 的最后一帧、异常和 finally 都在 B 已开始或 A 已重试后执行，核对两边的消息、加载状态与取消状态。
 
-**常见追问**：那你最后用什么方式管理会话状态和流式数据的？为什么不直接用 Pinia 存所有 messages？
+**常见追问**：如果切回同一个会话时旧请求的 finally 才运行，怎样避免它清掉新请求的加载状态？
 
 ---
 
-## 17. 你在 Vue + AI 开发中遇到过哪些坑？
+## 16. 你在 Vue + AI 开发中遇到过哪些坑？
 
 > 原题 ID：`q2067`
 
@@ -428,7 +392,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 **回答框架**：
 
-围绕前端流式交互中的边界错误、性能和取消讲真实排障案例。
+选一个可复现案例，说明分块或调度条件、根因、修复点和对照数据。
 
 **参考回答**：
 
@@ -442,7 +406,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 ---
 
-## 18. vue2和vue3 核心 diff 算法区别？
+## 17. Vue 2 和 Vue 3 更新带 key 的列表时，如何决定复用和移动哪些节点？
 
 > 原题 ID：`q2347`
 
@@ -459,18 +423,18 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 两者都是同层比较、不跨层 diff，核心区别在如何决定节点复用与移动。
 
 - Vue2 用双端比较：对新旧 children 各设首尾两个指针，每次比较四种组合（旧首对新首、旧尾对新尾、旧首对新尾、旧尾对新首），命中就复用并移动指针；
-- 都不命中就用旧节点的 key 建 map，拿新首节点去查，找到就移动，找不到就新建；
+- 都不命中时按需构建旧节点 key 到下标的映射，拿新首节点去查。找到后还要通过 sameVnode 检查才复用并按需移动，否则新建；
 - 循环结束后处理多余和缺失节点。
 
 问题是列表乱序时它是局部贪心匹配，可能产生较多次 DOM 移动。Vue3 的 patchKeyedChildren 分五步：从头部同步相同前缀、从尾部同步相同后缀、旧节点遍历完就挂载新的、新节点遍历完就卸载旧的、剩余中间段建立 keyToNewIndexMap，从新节点 key 查新下标。遍历旧节点，将匹配的旧下标加一写入按新段相对位置排列的 newIndexToOldIndexMap，0 表示需要新建。遇到新下标逆序就标记 moved。
 
-仅当 moved 为真时才求非零项的最长递增子序列（LIS）。从右向左处理新段，以右邻节点或父级给定锚点为参照，新节点挂载，复用节点中只移动 LIS 之外的部分（DOM 中通常用 insertBefore）。在同类型、唯一 key 的列表中这样能最小化复用节点的移动次数。另外 Vue3 还有编译期的 Patch Flag 和 Block Tree，diff 时能直接跳过静态节点，只遍历动态节点，这也是整体更快的原因。
+仅当 moved 为真时才求非零项的最长递增子序列（LIS）。从右向左处理新段，以右邻节点或父级给定锚点为参照，新节点挂载，复用节点中只移动 LIS 之外的部分（DOM 中通常用 insertBefore）。在同类型、唯一 key 的列表中这样能最小化复用节点的移动次数。另外 Vue3 还有编译期的 Patch Flag 和 Block Tree，diff 时能直接跳过静态节点，只遍历动态节点，这在动态部分较少的模板中能减少比较工作。
 
 **常见追问**：如果没有 key 会怎样？key 用数组索引有什么问题？
 
 ---
 
-## 19. Vue3为什么比Vue2快？
+## 18. Vue 3 通过哪些机制减少渲染开销？怎样验证实际收益？
 
 > 原题 ID：`q2348`
 
@@ -486,15 +450,15 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 可以从三个层面讲。
 
-- 第一层是编译期优化，减少重复创建和比较：静态提升把纯静态节点和属性提到 render 函数外只创建一次，后续复用；
+- 第一层是编译期优化，减少重复创建和比较：编译器可以提升不变的属性对象或缓存静态子树，后续渲染复用结果，具体生成代码取决于版本和编译配置；
 - Patch Flag 在编译时给动态节点打标记（文本、class、props），diff 时只比对被标记的动态部分；
-- Block Tree 按 v-if、v-for 把模板切块，每个 block 只收集带标记的动态子节点，diff 时跳过大量静态节点；
-- 事件缓存让内联事件函数被复用，避免每次渲染生成新函数导致子组件无谓更新。
+- Block Tree 按 v-if、v-for 把模板切块，block 收集需要跟踪的动态后代，如带动态标记的节点和组件，diff 时跳过大量静态节点；
+- 启用事件缓存时，符合条件的内联事件函数可以被复用，避免每次渲染生成新函数导致子组件无谓更新。
 
 第二层是响应式系统升级：Vue2 用 Object.defineProperty 递归遍历对象劫持每个属性，初始化有开销，直接新增、删除属性需额外处理，且出于性能权衡没有对数组下标逐项劫持；Vue3 用 Proxy 代理整个对象，支持属性增删和索引访问，而且是惰性递归，访问到才代理，初始化更快。
 
 - 第三层是运行时优化：Vue3 模块化拆分，配合 tree-shaking 让运行时体积更小；
-- diff 用最长递增子序列减少节点移动；
+- 带 key 的列表出现乱序时可用最长递增子序列减少节点移动；
 - 需要多根节点时，Fragment 可以省掉只为满足单根限制而加的包装元素。
 
 惰性代理对首屏只访问少量深层数据的页面尤其有用，可能降低初始化耗时和内存占用。实际收益应对照生产包大小、首屏耗时、更新耗时和堆快照判断。
@@ -503,7 +467,7 @@ structuredClone 能保留可克隆对象图中的共享引用和循环引用，�
 
 ---
 
-## 20. setup中如何获得组件实例？
+## 19. setup中如何获得组件实例？
 
 > 原题 ID：`q2352`
 
@@ -527,7 +491,7 @@ Vue 3 调用 setup 时已经有内部组件实例。它发生在选项式 before
 
 ---
 
-## 21. Vue 3 为什么用 Proxy 实现响应式？Reflect 和 receiver 有什么作用？
+## 20. Vue 3 为什么用 Proxy 实现响应式？Reflect 和 receiver 有什么作用？
 
 > 原题 ID：`q2353`
 
@@ -558,7 +522,7 @@ Proxy 是 ES6 新增的构造函数，用来创建对象的代理，从而拦截
 
 ---
 
-## 22. 如何理解HTML语义化？
+## 21. 如何理解HTML语义化？
 
 > 原题 ID：`q2371`
 
@@ -584,7 +548,7 @@ HTML 语义化就是编写页面时优先选择能表达内容语义的标签，
 
 ---
 
-## 23. 为什么 JavaScript 中 0.1 + 0.2 不严格等于 0.3？应如何处理浮点误差？
+## 22. 为什么 JavaScript 中 0.1 + 0.2 不严格等于 0.3？应如何处理浮点误差？
 
 > 原题 ID：`q2389`
 
@@ -611,7 +575,7 @@ JavaScript 的 Number 统一采用 IEEE 754 binary64 双精度标准，把数字
 
 ---
 
-## 24. JavaScript 基本类型为什么能访问属性和方法？装箱与拆箱机制是什么？
+## 23. JavaScript 基本类型为什么能访问属性和方法？装箱与拆箱机制是什么？
 
 > 原题 ID：`q2390`
 
@@ -627,7 +591,7 @@ JavaScript 的 Number 统一采用 IEEE 754 binary64 双精度标准，把数字
 
 字符串、数字、布尔值、Symbol 和 BigInt 等基本类型在访问属性或方法时会按语言规范发生对象包装语义，因此 `'abc'.length` 和 `'abc'.toUpperCase()` 可以工作；`null` 与 `undefined` 不能这样访问，会抛出异常。
 
-把属性赋给基本类型后通常无法保留，是因为操作面对的是临时包装语义而非可持久修改的对象。引擎未必真的分配一个可观察的临时对象，不能把“创建后立即销毁”当作必须的实现细节。显式 `new String('x')` 得到的是对象，和基本字符串在 `===` 下不同，日常应避免。对象参与需要基本值的运算时会走 ToPrimitive，先查找 `obj[Symbol.toPrimitive]`，有此方法就传入 string、number 或 default 提示调用。它必须返回原始值，返回对象会直接抛 TypeError。
+把属性赋给基本类型后通常无法保留，是因为操作面对的是临时包装语义而非可持久修改的对象。引擎未必真的分配一个可观察的临时对象，不能把“创建后立即销毁”当作必须的实现细节。例如给字符串原始值新增普通属性时，非严格模式通常静默失败，严格模式会抛 TypeError。显式 `new String('x')` 得到的是对象，和基本字符串在 `===` 下不同，日常应避免。对象参与需要基本值的运算时会走 ToPrimitive，先查找 `obj[Symbol.toPrimitive]`，有此方法就传入 string、number 或 default 提示调用。它必须返回原始值，返回对象会直接抛 TypeError。
 
 没有该方法时，普通对象在 string 提示下先试 toString() 再试 valueOf()，number 或 default 下顺序相反。跳过不可调用的方法，拿到首个原始值就结束，都失败则抛 TypeError。Date 自带的 Symbol.toPrimitive 会把 default 按 string 处理。
 
@@ -637,41 +601,31 @@ JavaScript 的 Number 统一采用 IEEE 754 binary64 双精度标准，把数字
 
 ---
 
-## 25. link 与 @import 引入 CSS 有什么区别？应如何选择？
+## 24. 首屏关键 CSS 用 link 还是 @import？如何从网络瀑布判断是否拖慢首次渲染？
 
 > 原题 ID：`q2392`
 
 **高频程度**：★★★
 
-**考察点**：考察 link 与 @import 在加载时机、解析主体、控制力和兼容性上的差异。
+**考察点**：考察样式发现时机、渲染依赖与资源提示的边界。
 
 **回答框架**：
 
-1) 归属与解析者不同（HTML 标签 vs CSS 规则）；2) 加载时机：link 并行、@import 串行瀑布；3) 两者都阻塞渲染；4) 生产环境优先用 link。
+比较直接引用和嵌套导入的请求链，区分下载与应用，再用冷缓存瀑布图和首次绘制验证。
 
 **参考回答**：
 
-两者都是引入外部 CSS 的方式，但本质不同。
+首屏必需的外部样式通常在 head 中用 `<link rel="stylesheet" href="main.css">` 引入。HTML 解析器或预加载扫描器可较早发现地址，多个独立样式表有机会并行下载。若 main.css 再通过 @import 引入 theme.css，浏览器通常要先收到并解析到该规则才能发现依赖，嵌套越深，关键路径可能越长。
 
-- 第一，归属与解析者不同：link 是 HTML 元素，写在 head 里由 HTML 解析器遇到就处理；@import 是 CSS 规则，只能写在 CSS 文件或 style 标签里，由 CSS 解析器处理。
-- 第二，加载时机不同，这是核心区别：link 的 CSS 请求在 HTML 解析到该标签时发起，浏览器通常并行下载多个 CSS，通常不直接阻塞 HTML 解析，但匹配当前媒体的头部样式表会阻塞渲染。后续解析器阻塞的同步脚本可能读取计算样式，需等待之前阻塞脚本的样式表就绪，间接拖慢解析；@import 必须先下载并解析外层 CSS，遇到 @import 才去请求被导入的 CSS，形成串行瀑布流，多层嵌套会明显拖慢首屏。
-- 第三，控制力与兼容性不同：link 可以通过 JS 动态插入、切换 disabled、配合 preload 预加载、加媒体查询 media 属性；@import 只能在 CSS 里用，支持媒体查询和 layer()、supports() 条件或分层语法，须位于普通样式规则之前，只允许 @charset 和声明层顺序的 @layer 语句等在前。
-- 第四，常见误区是 @import 不阻塞渲染，满足条件的导入会延长阻塞渲染的外层样式表的就绪时间。
+匹配当前媒体条件的头部样式表通常阻塞首次渲染，它所需的导入也可能延长等待。打印样式等不匹配当前媒体的资源仍可能下载，但不一定阻塞屏幕首次绘制。CSS 通常不直接暂停 HTML 建树，后续同步脚本等待前面样式表就绪时则可能间接拖慢解析。
 
-所以生产环境优先用 link，把关键 CSS 内联到 head 提升首屏，非关键样式可先 preload 再切换 rel。@import 主要用于把 CSS 按模块拆分，然后由构建工具合并，而不是运行时多层导入。
+冷缓存下查看 Network 中的请求发起者、资源开始时间和依赖链，再对照 Performance 中的 FCP。可将关键依赖提升为直接引用或在构建期合并，保留原层叠顺序，对照变更前后的首次绘制和页面外观。preload 只发起提前获取，不会自动应用样式。
 
-```html
-<link rel="preload" href="extra.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
-<noscript><link rel="stylesheet" href="extra.css"></noscript>
-```
-
-若 CSP 禁止内联处理器，应由获准执行的脚本绑定加载事件。
-
-**常见追问**：那首屏关键 CSS 你一般怎么提取和优化？
+**常见追问**：两个 CSS 文件都已下载，为什么只有其中一个阻塞屏幕上的首次绘制？
 
 ---
 
-## 26. typeof与instanceof的区别？
+## 25. typeof与instanceof的区别？
 
 > 原题 ID：`q2394`
 
@@ -681,7 +635,7 @@ JavaScript 的 Number 统一采用 IEEE 754 binary64 双精度标准，把数字
 
 **回答框架**：
 
-区分 typeof 类型标签、原型链判断和跨执行环境的边界。
+列举原始值、函数和数组的 typeof 结果，再推演 instanceof 的原型链查找，用跨窗口数组验证边界。
 
 **参考回答**：
 
@@ -695,7 +649,7 @@ constructor 可以被覆盖或不存在，Object.prototype.toString 的标签也
 
 ---
 
-## 27. 前端代码为什么常需要构建和打包？哪些情况下可以不打包？
+## 26. 前端代码为什么常需要构建和打包？哪些情况下可以不打包？
 
 > 原题 ID：`q2409`
 
@@ -727,7 +681,7 @@ constructor 可以被覆盖或不存在，Object.prototype.toString 的标签也
 
 ---
 
-## 28. Babel和webpack的区别？
+## 27. Babel和webpack的区别？
 
 > 原题 ID：`q2410`
 
@@ -755,7 +709,7 @@ preset-typescript 会剥离类型注解，类型检查仍交给 tsc --noEmit 等
 
 ---
 
-## 29. webpack如何实现懒加载？
+## 28. webpack如何实现懒加载？
 
 > 原题 ID：`q2411`
 
@@ -771,8 +725,8 @@ preset-typescript 会剥离类型注解，类型检查仍交给 tsc --noEmit 等
 
 懒加载的核心是代码分割加运行时按需加载。
 
-- 第一步语法层：使用动态 import()，比如 import('./module').then(...)。webpack 编译时遇到 import() 不会像静态 import 那样把模块打进当前 bundle，而是把它当作分割点。
-- 第二步编译期：为动态导入的模块生成独立 chunk 文件（如 1.js），记录 chunk 之间的依赖关系，并把 import() 调用转换成运行时的 ensure chunk 函数，形如 __webpack_require__.e(chunkId)。
+- 第一步语法层：使用动态 import()，比如 import('./module').then(...)。webpack 默认把动态 import() 当作潜在分割点。若模块已被同步引入或指定 webpackMode 为 eager，调用时不一定需要下载新文件。
+- 第二步编译期：以实际发生拆分的情况为例，为动态导入生成异步 chunk 文件（如 1.js），记录 chunk 之间的依赖关系，并把 import() 调用转换成运行时的 ensure chunk 函数，形如 __webpack_require__.e(chunkId)。
 - 第三步运行时：以 webpack 5 的 Web JSONP 加载为例，`__webpack_require__.e` 通过 `__webpack_require__.f.j` 检查 installedChunks。0 表示已加载，数组表示加载中，可复用其中的 Promise。首次请求动态插入 script，脚本执行时注册模块并完成加载。404 等加载错误通常触发 onerror，挂起则由 output.chunkLoadTimeout 控制超时（默认 120000 毫秒）。发版时保留旧资源一段时间，旧页面遇到 ChunkLoadError 可提示刷新。
 - 第四步优化：通过 webpackPrefetch 注释做空闲预取、webpackPreload 做并行预加载；Vue Router 和 React Router 的路由懒加载本质上就是动态 import，配合 Suspense 或 loading 状态。打包侧还要注意 splitChunks 提取公共依赖，避免每个懒加载 chunk 重复打包同一份库。
 
@@ -780,7 +734,7 @@ preset-typescript 会剥离类型注解，类型检查仍交给 tsc --noEmit 等
 
 ---
 
-## 30. HTML5的新特性？
+## 29. HTML5的新特性？
 
 > 原题 ID：`q2426`
 
@@ -808,7 +762,7 @@ HTML5 引入了语义化元素、原生多媒体、表单增强等能力。面�
 
 ---
 
-## 31. CSS3有什么新特性？
+## 30. CSS3有什么新特性？
 
 > 原题 ID：`q2432`
 
@@ -824,7 +778,7 @@ HTML5 引入了语义化元素、原生多媒体、表单增强等能力。面�
 
 CSS3 的最大变化是把 CSS 拆成多个独立模块（Selectors、Backgrounds、Borders、Transitions、Animations、Transforms、Flexbox、Grid、Media Queries、Fonts、Color 等），各模块可独立演进，所以它更像一套分册更新的工具箱，而不是一次版本升级。
 
-主要新特性分几类。选择器增强：属性选择器、伪类和伪元素，如 nth-child、not、checked、disabled、before/after，能少写很多 class 和 JS。盒模型与边框背景：box-sizing: border-box 让宽度包含 padding 和 border，border-radius 圆角，box-shadow 阴影，linear-gradient 和 radial-gradient 渐变，背景多图与 background-size、background-clip，能替代大量切图。
+主要新特性分几类。选择器增强：例如子串匹配属性选择器及 :nth-child()、:not()、:checked、:disabled 等伪类。:before 和 :after 在 CSS 2 已有，后续采用双冒号区分伪元素与伪类。盒模型与边框背景：box-sizing: border-box 让宽度包含 padding 和 border，border-radius 圆角，box-shadow 阴影，linear-gradient 和 radial-gradient 渐变，背景多图与 background-size、background-clip，能替代大量切图。
 
 变换与动画：transform 做 2D/3D 位移、旋转、缩放，通常不触发布局重算，已有独立合成层且内容不变时，动画还可能只需合成而避免逐帧重绘；transition 做过渡，animation 配合 keyframes 做关键帧动画。布局：Flexbox 一维布局解决垂直居中和自适应，Grid 二维布局做复杂栅格，比浮动和 table 布局清晰得多。
 
@@ -834,7 +788,7 @@ CSS3 的最大变化是把 CSS 拆成多个独立模块（Selectors、Background
 
 ---
 
-## 32. CSS有哪些属性可以继承？
+## 31. CSS有哪些属性可以继承？
 
 > 原题 ID：`q2436`
 
@@ -853,13 +807,15 @@ CSS 继承是层叠机制的一部分：当元素没有为某个可继承属性�
 - 一是字体与文本，font-family、font-size、font-weight、font-style、line-height、letter-spacing、word-spacing、text-align、text-indent、text-transform、white-space、direction、color、visibility、cursor；
 - 二是列表，list-style、list-style-type、list-style-position、list-style-image；
 - 三是表格，border-collapse、border-spacing、caption-side、empty-cells；
-- 四是其他，如 quotes、orphans、widows。不可继承的包括盒模型相关（width、height、margin、padding、border）、定位与层叠（position、top、float、z-index）、背景（background-*）、以及 display、overflow 等。为什么这样设计？因为字体会影响整段文本，继承能少写很多样式；而边框和内边距如果继承，每个子元素都长一圈边，显然不合理。需要显式控制时可以用 inherit 强制继承父值、initial 恢复初始值、unset 回到继承或初始值，还有 revert 回到浏览器默认。另外注意 line-height 继承的是计算后的值（无单位数值除外，无单位会被子元素按自身 font-size 重算），这是常见的面试加分点。
+- 四是其他，如 quotes、orphans、widows。不可继承的包括盒模型相关（width、height、margin、padding、border）、定位与层叠（position、top、float、z-index）、背景（background-*）、以及 display、overflow 等。为什么这样设计？因为字体会影响整段文本，继承能少写很多样式；而边框和内边距如果继承，每个子元素都长一圈边，显然不合理。需要显式控制时可以用 inherit 强制继承父值、initial 恢复初始值、unset 回到继承或初始值，revert 则回退当前层叠来源的效果。在作者样式中使用时，用户样式仍可能生效。
+
+line-height 继承的是计算值。父元素字号 20px，若行高为 1.5，字号 16px 的子元素继承数值 1.5，使用行高 24px。父元素改成 150% 时先算出 30px，子元素继承的就是 30px。
 
 **常见追问**：line-height 用无单位和用具体像素继承时有什么区别？
 
 ---
 
-## 33. js 函数中的 arguments是什么？
+## 32. js 函数中的 arguments是什么？
 
 > 原题 ID：`q2440`
 
@@ -884,7 +840,7 @@ arguments 是普通函数调用时通常可用的局部绑定，是一个类数�
 
 ---
 
-## 34. JavaScript 的 typeof 能判断哪些类型？
+## 33. JavaScript 的 typeof 能判断哪些类型？
 
 > 原题 ID：`q2441`
 
@@ -900,15 +856,15 @@ arguments 是普通函数调用时通常可用的局部绑定，是一个类数�
 
 typeof 是 JavaScript 的一元运算符，返回表示操作数类型的字符串，共八种返回值：undefined（未定义或未声明变量）、boolean、number（包括 NaN 和 Infinity，所以 typeof NaN 是 number）、string、symbol、bigint、function（包括 class、箭头函数、生成器函数，class 也返回 function）、object（对象、数组、null、正则、日期等除函数外的引用类型）。
 
-两个关键陷阱：typeof null 返回 object，这是早期用类型标签低三位表示 object 导致的历史遗留问题，无法修复；数组、日期、正则都返回 object，无法细分，判断数组要用 Array.isArray 或 Object.prototype.toString.call。
+两个关键陷阱：typeof null 返回 object，这是早期用类型标签低三位表示 object 导致的历史遗留问题，无法修复；数组、日期、正则都返回 object，无法细分，判断数组优先用 Array.isArray。
 
-一个特殊且有用的行为是对未声明的变量使用 typeof 不会抛 ReferenceError，会返回字符串 "undefined"，所以可以用它做存在性判断，比如 typeof window !== 'undefined' 做 SSR 侧环境判断。但同一作用域中尚未初始化的 let、const 或 class 绑定处于暂时性死区（TDZ），此时 typeof 也会抛 ReferenceError。要精确判断类型，通用方案是 Object.prototype.toString.call(x)，也可以结合 constructor、instanceof 或 Array.isArray、Number.isNaN、Number.isInteger 等专用方法。
+一个特殊且有用的行为是对未声明的变量使用 typeof 不会抛 ReferenceError，会返回字符串 "undefined"，所以可以用它做存在性判断，比如 typeof window !== 'undefined' 做 SSR 侧环境判断。但同一作用域中尚未初始化的 let、const 或 class 绑定处于暂时性死区（TDZ），此时 typeof 也会抛 ReferenceError。需要进一步区分数值时可按目标调用 Number.isNaN、Number.isFinite、Number.isInteger 等专用方法。Object.prototype.toString.call(x) 只能辅助诊断，其标签可受 Symbol.toStringTag 影响。
 
 **常见追问**：那怎么判断 NaN？isNaN 和 Number.isNaN 有什么区别？
 
 ---
 
-## 35. js 中const真的不能修改吗？
+## 34. const 和 Object.freeze 分别限制什么？冻结后的对象还有哪些可变部分？
 
 > 原题 ID：`q2444`
 
@@ -924,7 +880,7 @@ typeof 是 JavaScript 的一元运算符，返回表示操作数类型的字符�
 
 const 保证的是变量绑定不可变，也就是不能把标识符重新指向另一个值，而不是值本身不可变。对原始值来说二者等同：const a = 1 之后 a = 2 会抛 TypeError。但对对象和数组，const 只锁住引用：const obj = { x: 1 } 之后 obj.x = 2 完全合法，obj = {} 才会报错；const arr 也可以用 push、pop、splice 改内容，只是不能 arr = []。
 
-原理上 const 在词法环境中创建了一个不可变的绑定，变量无法被重新赋值，但它指向的对象本身没有任何限制。如果确实需要值层面不可变，用 Object.freeze(obj) 冻结对象，冻结后属性不可增删改（非严格模式静默失败，严格模式抛错），但要注意 freeze 是浅冻结，嵌套对象不受影响，要深冻结得递归处理；也可以用 structuredClone 复制独立但仍可修改的快照，或者用 Immer、Immutable.js 做不可变数据。
+原理上 const 在词法环境中创建了一个不可变的绑定，变量无法被重新赋值，但它指向的对象本身没有任何限制。如果确实需要值层面不可变，用 Object.freeze(obj) 冻结对象，对象不可扩展，自有属性变为不可配置，自有数据属性也变为不可写。对不可写数据属性直接赋值通常在非严格模式静默失败，在严格模式抛 TypeError。访问器属性原有的 setter 仍可能被调用。freeze 是浅冻结，例如 `const cfg = Object.freeze({ ui: { dark: false } })` 仍允许 `cfg.ui.dark = true`。深冻结普通对象图要处理共享引用和环；也可以用 structuredClone 复制独立但仍可修改的快照，或者用 Immer、Immutable.js 做不可变数据。
 
 const 具有块级作用域。进入作用域时绑定已创建，但执行声明之前尚未初始化，这段暂时性死区（TDZ）内读取会抛 ReferenceError。
 
@@ -934,7 +890,7 @@ const 具有块级作用域。进入作用域时绑定已创建，但执行声�
 
 ---
 
-## 36. 宏任务有哪些？微任务有哪些？和DOM渲染的关系？
+## 35. 宏任务有哪些？微任务有哪些？和DOM渲染的关系？
 
 > 原题 ID：`q2445`
 
@@ -960,7 +916,7 @@ Node 中还有 setImmediate 和 I/O 回调等，分别由相应事件循环阶�
 
 ---
 
-## 37. JavaScript脚本延迟加载的方式有哪些？
+## 36. JavaScript脚本延迟加载的方式有哪些？
 
 > 原题 ID：`q2446`
 
@@ -989,7 +945,7 @@ Node 中还有 setImmediate 和 I/O 回调等，分别由相应事件循环阶�
 
 ---
 
-## 38. vue事件绑定原理？
+## 37. vue事件绑定原理？
 
 > 原题 ID：`q2453`
 
@@ -1019,7 +975,7 @@ Vue 3 把 @click 编译成扁平的 onClick prop。patchEvent 在元素上缓存
 
 ---
 
-## 39. vue.$set方法的原理？
+## 38. Vue 2 的 Vue.set 和 vm.$set 如何让新增属性触发视图更新？
 
 > 原题 ID：`q2455`
 
@@ -1029,7 +985,7 @@ Vue 3 把 @click 编译成扁平的 onClick prop。patchEvent 在元素上缓存
 
 **回答框架**：
 
-按 Vue 2 源码分支解释新增属性的响应式处理与通知。
+解释新增键为何不能触发旧 setter，再按数组、已有键和观察状态区分写入路径，最后说明对象级通知。
 
 **参考回答**：
 
@@ -1043,37 +999,31 @@ Vue.set 或 vm.$set 对数组合法索引先按需扩展长度，再通过 splic
 
 ---
 
-## 40. 为什么Vue中的v-if和v-for不建议一起用？
+## 39. Vue 模板中同时用 v-if 和 v-for，应怎样分别处理逐项过滤和整组隐藏？
 
 > 原题 ID：`q2462`
 
 **高频程度**：★★★★
 
-**考察点**：考察两个指令在 Vue2/Vue3 中的编译优先级差异及带来的性能与作用域问题。
+**考察点**：考察列表过滤的成本、作用域和整组条件的正确位置。
 
 **回答框架**：
 
-1) Vue2 中 v-for 优先级更高，导致先遍历全部再判断条件、浪费性能；2) Vue3 中 v-if 优先级更高，引用同节点迭代变量时可能报错，外层条件可运行；3) 正确做法：用计算属性先过滤，或把 v-if 提到外层容器。
+先判断条件是否依赖列表项，再选择计算属性或外层条件，解释两个版本的优先级风险。
 
 **参考回答**：
 
-核心原因是两者的编译优先级在不同版本中相反。Vue2 里 v-for 优先级高于 v-if，模板上同时写 v-for 和 v-if 会被编译成先遍历整个 list，再对每个元素做条件判断。即使列表里只有少数元素满足条件，也要遍历全部数据，纯属浪费渲染性能；而且如果条件是依赖外层变量的，语义上也很含混。
+如果条件只控制列表整体，在容器或外层 template 上写 v-if，把 v-for 放到子元素。隐藏时可跳过整个列表的创建和遍历。
 
-Vue3 里优先级反过来了，v-if 高于 v-for，同一节点的 v-if 无法使用该 v-for 引入的迭代变量。例如 v-if="item.visible" 在外层没有 item 时会因读取未定义值而报错。只引用外层 showList 则可以运行，但把条件移到外层更清晰。
+如果条件依赖每个元素，用 `const visibleItems = computed(() => items.value.filter(item => item.visible))`，再遍历 visibleItems，按稳定 ID 设 key。重新计算时 filter 仍需扫描原数组，收益在于依赖不变时可以复用结果，且渲染阶段只处理可见项。单纯把过滤移入每次渲染都调用的方法没有同样的缓存效果。
 
-所以两个版本官方都不建议同时用，原因不同但结论一致。
-
-- 正确做法：如果要过滤列表，用计算属性或写一个过滤后的渲染函数，在遍历前就把数据筛好，这样只遍历需要渲染的元素；
-- 如果是要控制整块列表是否渲染，把 v-if 提到包含 v-for 的外层元素或 template 上；
-- 如果是条件渲染单个元素，把它们拆开到子组件或分开写。
-
-这样既避免无谓遍历，也避免作用域和可读性问题。
+Vue 2 同节点先执行 v-for，会对每一项判断条件。Vue 3 同节点先执行 v-if，无法访问这个 v-for 的局部变量。拆分后意图更清楚，也避免了升级时的作用域变化。
 
 **常见追问**：那如果过滤条件本身依赖响应式数据，用计算属性有什么额外收益？
 
 ---
 
-## 41. CSS 隐藏、脱离文档流与真正移除 DOM 的状态、事件和性能差异是什么？
+## 40. CSS 隐藏、脱离文档流与真正移除 DOM 的状态、事件和性能差异是什么？
 
 > 原题 ID：`q2464`
 
@@ -1103,7 +1053,7 @@ Vue3 里优先级反过来了，v-if 高于 v-for，同一节点的 v-if 无法�
 
 ---
 
-## 42. Vue 中什么时候适合直接操作 DOM？
+## 41. Vue 中什么时候适合直接操作 DOM？
 
 > 原题 ID：`q2465`
 
@@ -1127,13 +1077,13 @@ Vue 的核心是数据驱动视图，DOM 是状态的映射，所以直接操作
 
 ---
 
-## 43. 为什么组件data必须是函数？
+## 42. Vue 的 data 选项为何要求函数？Vue 2 根实例和 Vue 3 的规则有何不同？
 
 > 原题 ID：`q2468`
 
 **高频程度**：★★★★
 
-**考察点**：考察组件复用时的数据隔离，以及根实例 data 可以是对象的原因。
+**考察点**：考察实例初始化与 Vue 2 根实例的历史例外。
 
 **回答框架**：
 
@@ -1141,19 +1091,17 @@ Vue 的核心是数据驱动视图，DOM 是状态的映射，所以直接操作
 
 **参考回答**：
 
-因为组件是可复用的，如果 data 直接写成对象，所有使用该组件的实例都会引用同一个对象。JavaScript 里对象是引用类型，一个实例修改 count，其他实例会跟着变，状态互相污染，这显然不是组件化想要的效果。把 data 写成函数后，Vue 在创建每个组件实例时会调用这个函数，只要函数每次返回一个全新的对象，每个实例都拿到独立的数据副本。
+复用组件定义时，各实例通常需要自己的可变状态。选项式 API 在创建实例时调用 data 工厂。例如 `data() { return { count: 0 } }` 每次创建一个新对象，渲染三个计数器时，点击一个不会同时增加另外两个的计数。
 
-类比一下：对象像一张贴在墙上的公共表格，谁都能涂改；函数像每次复印一张新表格，各写各的。
+Vue 2 的可复用组件要求 data 为函数，但直接 `new Vue({ data: { count: 0 } })` 的根实例允许传入现成对象。这个例外并不限制页面只能有一个根实例。若多个根实例显式共用同一对象，它们仍会共享状态。Vue 3 统一要求 data 为函数，迁移根组件时也要调整。
 
-举例：一个计数器组件被渲染三次，如果 data 是对象，点其中一个数字 +1，三个都会跟着变；写成函数返回对象后各点各的互不影响。那为什么Vue 2 根实例 new Vue({ data: { ... } }) 可以写成对象？因为根实例在整个应用里只会创建一个，不存在多实例共享的问题，Vue 内部会做兼容处理；但从 Vue3 的 createApp 开始，统一要求 data 是函数，语义更一致。
-
-补充一点：Options API 中若要用 this 访问组件实例，应使用普通方法。箭头函数捕获外层 this，但 Vue 也会把实例作为 data 的第一个参数，例如 `data: vm => ({ a: vm.myProp })`。
+若需要通过 this 读取已声明的 prop，使用普通方法形式的 data。箭头函数没有自己的 this，可通过实例参数读取，例如 `data: vm => ({ initial: vm.start })`。
 
 **常见追问**：那如果两个组件之间确实需要共享同一份数据，你会怎么做？
 
 ---
 
-## 44. 在 React 里怎样把组件收到的 props 传给子组件？
+## 43. 在 React 里怎样把组件收到的 props 传给子组件？
 
 > 原题 ID：`q2469`
 
@@ -1180,7 +1128,7 @@ Vue 的核心是数据驱动视图，DOM 是状态的映射，所以直接操作
 
 ---
 
-## 45. 多个组件有相同逻辑，如何抽离？
+## 44. 多个组件有相同逻辑，如何抽离？
 
 > 原题 ID：`q2470`
 
@@ -1194,45 +1142,44 @@ Vue 的核心是数据驱动视图，DOM 是状态的映射，所以直接操作
 
 **参考回答**：
 
-多个组件有相同逻辑时，先判断重复的是纯计算无状态逻辑，还是带状态的交互逻辑，再选复用单元。纯逻辑：格式化、校验、请求封装、数据转换这类直接抽成普通工具函数或 service 模块，最容易测试也最简单。带状态的副作用逻辑：React 抽成自定义 Hook，比如 useWindowSize 内部用 useState 和 useEffect 订阅 resize 并在清理时解绑，组件只需调用一行就能拿到响应式尺寸；Vue 对应的是组合式函数 useXxx，内部用 ref 和生命周期钩子，这也是 Composition API 最大的价值。
+多个组件有相同逻辑时，先判断重复的是纯计算无状态逻辑，还是带状态的交互逻辑，再选复用单元。格式化、校验、数据转换等纯计算和不依赖组件实例的请求封装直接抽成普通工具函数或 service 模块，最容易测试也最简单。带状态的副作用逻辑：React 抽成自定义 Hook，比如 useWindowSize 内部用 useState 和 useEffect 订阅 resize 并在清理时解绑，组件只需调用一行就能拿到响应式尺寸；Vue 对应的是组合式函数 useXxx，内部用 ref 和生命周期钩子，这也是 Composition API 最大的价值。
 
-再往上还有几种模式：HOC 高阶组件（接收组件返回新组件，适合做统一注入 props 的横切逻辑，但容易造成嵌套地狱和 props 来源不清晰）、Render Props（把渲染交给回调，灵活性高但代码层级深）、Context（解决跨层传递，避免 props 钻取）。要避免的是 Mixin：Vue2 时代的 mixin 存在命名冲突、来源不清晰、隐式依赖、无法声明入参等问题，Vue3 已经用组合式函数取代它。
+再往上还有几种模式：HOC 高阶组件（接收组件返回新组件，适合做统一注入 props 的横切逻辑，但容易造成嵌套地狱和 props 来源不清晰）、Render Props（把渲染交给回调，灵活性高但代码层级深）、Context（解决跨层传递，避免 props 钻取）。要避免的是 Mixin：Vue2 时代的 mixin 存在命名冲突、来源不清晰、隐式依赖、无法声明入参等问题，Vue 3 仍支持选项式 mixin，新代码通常优先考虑组合式函数。
 
-原则是复用状态逻辑而不是复用 UI，UI 复用交给组件和插槽。
+同一个 Hook 或组合式函数的多个调用通常各自维护状态。若还要共享同一份数据，可提升到共同父级，或借助依赖注入和状态库。需要复用 UI 时再考虑组件和插槽。
+
+高阶组件接受一个组件并返回增强后的组件。例如 withLoading(Table) 返回一个包装组件，加载时显示占位符，其余时间将业务属性传给 Table。包装函数应在渲染函数外执行，否则每次渲染都可能产生新的组件类型，触发卸载并清空内部状态。约定好注入的属性名和覆盖优先级。如果只复用数据请求逻辑且无需包裹视图，自定义 Hook 往往更容易组合。
 
 **常见追问**：那自定义 Hook 之间可以互相调用吗？会有什么坑？
 
 ---
 
-## 46. 前端路由的实现原理？
+## 45. 前端路由怎样把一次站内导航和一次浏览器后退同步到页面视图？
 
 > 原题 ID：`q2473`
 
 **高频程度**：★★★★
 
-**考察点**：考察 hash 与 history 两种模式的实现机制和服务端配置差异。
+**考察点**：考察路由匹配、历史记录更新和视图同步。
 
 **回答框架**：
 
-1) 核心：拦截 URL 变化，由前端匹配路由表渲染组件，不向服务器发请求；2) hash 模式监听 hashchange；3) history 模式用 pushState 加 popstate；4) history 模式需要服务端 fallback。
+从首次解析地址讲到拦截站内导航，再解释历史遍历、异步加载和服务端入口。
 
 **参考回答**：
 
-前端路由的核心是：URL 变化时不向服务器发请求，而是由前端 JS 捕获变化并渲染对应视图。两种主流模式。Hash 模式：URL 形如 example.com/#/home，# 后面的内容变化不会触发页面刷新也不会发请求，通过监听 window 的 hashchange 事件感知变化，读取 location.hash 得到路径，匹配路由表后渲染组件。
+首次打开页面时，路由器解析当前 URL，匹配路径、参数和路由记录，将目标组件挂载到路由出口。站内导航通常无需重新请求整份 HTML，但仍可能请求异步组件和业务数据。
 
-优点是兼容性好、不需要服务端配置；缺点是 URL 带 # 不美观，对 SEO 不友好。
+1. 对普通同源站内链接，前端可拦截默认跳转，解析目标并执行导航守卫。外链、新标签打开等保留浏览器默认行为。
+2. 导航通过后，pushState 新增历史条目，replaceState 改写当前条目。调用本身不会触发 popstate，因此路由器还要更新当前路由，驱动视图切换。
+3. 浏览器前进、后退时，处理 popstate，按目标地址重新匹配并恢复视图，避免再次 push 产生循环。简单的片段路由也可通过修改 location.hash 和监听 hashchange 实现。
+4. 异步导航用标识区分先后，避免旧请求完成后覆盖新页面。直接刷新普通路径会请求服务器，需让服务器识别应用路由，并保留静态资源和接口的真实错误响应。
 
-- History 模式：利用 HTML5 History API 的 pushState 和 replaceState，它们能在不刷新页面的前提下改变 URL 并往历史栈里压一条记录；
-- 用户点击链接时前端拦截默认跳转，调用 pushState 并渲染组件；
-- 浏览器前进后退时触发 popstate 事件，前端据此匹配并渲染。
-
-History 模式 URL 干净、和真实路径一致，但有个硬性要求：直接访问或刷新这个子路径时浏览器会真的向服务器请求该路径，服务端必须配置 fallback（把未匹配的路径全部返回 index.html，如 Nginx 的 try_files），否则会 404。此外 Vue Router 4 还提供 memory 模式用于 SSR 和服务端测试，React Router 也有类似抽象。
-
-**常见追问**：那 history 模式下的 404 页面该怎么处理？和 fallback 冲突吗？
+**常见追问**：登录成功后返回原地址，什么时候应当使用 replace 而不是 push？
 
 ---
 
-## 47. 描述vue组件生命周期（有父子组件的情况呢），每个生命周期都做了什么？
+## 46. 描述vue组件生命周期（有父子组件的情况呢），每个生命周期都做了什么？
 
 > 原题 ID：`q2476`
 
@@ -1260,7 +1207,7 @@ Vue3 还把 beforeDestroy/destroyed 改名为 beforeUnmount/unmounted，组合�
 
 ---
 
-## 48. vue中 动态组件和keep-alive的区别？
+## 47. Vue 动态组件与 KeepAlive 怎样配合切换并保留组件状态？
 
 > 原题 ID：`q2478`
 
@@ -1274,9 +1221,11 @@ Vue3 还把 beforeDestroy/destroyed 改名为 beforeUnmount/unmounted，组合�
 
 **参考回答**：
 
-动态组件指用 <component :is="currentComponent"> 根据变量动态决定渲染哪个组件，它解决的是同一位置渲染不同组件的问题。默认情况下切换时 Vue 会销毁旧组件、创建新组件，所以旧组件的内部状态（输入框内容等局部数据）都会丢，生命周期会完整走一遍 unmounted 再 mounted。
+动态组件指用 `<component :is="currentComponent" />` 根据变量动态决定渲染哪个组件，它解决的是同一位置渲染不同组件的问题。未缓存且类型或 key 改变时 Vue 会销毁旧组件、创建新组件，所以旧组件的内部状态（输入框内容等局部数据）都会丢，生命周期会完整走一遍 unmounted 再 mounted。
 
-keep-alive 是 Vue 内置的抽象组件，本身不渲染 DOM，用来包裹动态组件或路由组件，把不活跃的组件实例缓存到内存里。被缓存的组件切换时不再走 unmounted，而是触发 deactivated；再次激活时不再走 mounted，而是触发 activated，状态、DOM、内部数据都保留下来，所以表单填写到一半切走再回来内容还在。
+keep-alive 是 Vue 内置的抽象组件，本身不渲染 DOM，用来包裹动态组件或路由组件，把不活跃的组件实例缓存到内存里。被缓存的组件切换时不再走 unmounted，而是触发 deactivated；再次激活时不再走 mounted，而是触发 activated，局部状态可以保留，所以表单填写到一半切走再回来内容还在。
+
+activated 在首次挂载时也会执行，deactivated 在最终卸载时也会执行，监听器的注册与清理要避免重复。
 
 它的常用配置有 include 和 exclude（按组件名决定哪些缓存）以及 max（限制缓存数量，超出按 LRU 淘汰）。
 
@@ -1292,11 +1241,13 @@ keep-alive 是 Vue 内置的抽象组件，本身不渲染 DOM，用来包裹动
 
 include 匹配组件名，和路由名无关。Vue 3.2.34 起 <script setup> 可从文件名推断名称，3.3 起可用 `defineOptions({ name: "UserList" })` 显式声明。
 
+动态组件由 component 的 is 决定当前渲染谁，异步组件则把加载时机推迟到需要渲染时。Vue 3 可通过 defineAsyncComponent 包装动态 import，同时设置加载中、失败和超时界面。KeepAlive 解决的是切换后的实例复用，和代码何时下载是两个问题。
+
 **常见追问**：那被 keep-alive 缓存的页面，怎么在重新激活时刷新数据？
 
 ---
 
-## 49. 如何减少DOM操作？
+## 48. 如何减少DOM操作？
 
 > 原题 ID：`q2479`
 
@@ -1312,10 +1263,10 @@ include 匹配组件名，和路由名无关。Vue 3.2.34 起 <script setup> 可
 
 DOM 操作慢，不是因为 DOM 本身是慢对象，而是每次修改都可能触发样式计算、布局和绘制，还可能跨越 JS 引擎与渲染引擎的边界，而强制同步布局代价更大。减少 DOM 操作的本质是减少触发重排重绘的次数和访问真实 DOM 的次数。常见做法：
 
-- 第一，批量读写，避免布局抖动。浏览器有渲染队列会攒着变更，但如果你先改样式又立刻读 offsetHeight、getBoundingClientRect，就会强制刷新队列触发同步布局。正确姿势是所有读操作先做完，再统一写。
-- 第二，用 DocumentFragment 或离线 DOM 批量操作：先把节点创建好挂在 fragment 上，最后一次插入文档，只触发一次布局；也可以用 display: none 把容器摘掉、操作完再放回来。
-- 第三，用 class 切换代替逐条改 style，减少样式计算次数。
-- 第四，动画优先用 transform 和 opacity，它们只触发合成层，不引起重排重绘，必要时用 will-change 提升为独立图层。
+- 第一，批量读写，避免布局抖动。浏览器有渲染队列会攒着变更，但如果你先改样式又立刻读 offsetHeight、getBoundingClientRect，在样式变更使几何信息失效时可能触发同步布局。正确姿势是所有读操作先做完，再统一写。
+- 第二，用 DocumentFragment 或离线 DOM 批量操作：先把节点创建好挂在 fragment 上，最后一次插入文档，使节点组织和插入分离。浏览器本就可能合并连续写入，不能据此保证布局次数或性能收益。
+- 第三，用 class 切换代替逐条改 style，让同一类样式变化集中表达。
+- 第四，动画优先用 transform 和 opacity，通常可以避免逐帧布局，是否能仅合成取决于分层和绘制条件。用性能面板核实，确有需要才短期使用 will-change 提示优化。
 - 第五，用虚拟列表只渲染视口内的节点，长列表从几千个 DOM 降到几十个。
 - 第六，优先状态驱动，用框架的 diff 批量更新代替手工 DOM 操作。此外还有事件委托减少监听器数量、用 requestAnimationFrame 把 DOM 写入对齐到渲染帧。
 
@@ -1323,7 +1274,7 @@ DOM 操作慢，不是因为 DOM 本身是慢对象，而是每次修改都可�
 
 ---
 
-## 50. vue如何兼容IE？
+## 49. vue如何兼容IE？
 
 > 原题 ID：`q2480`
 
@@ -1349,7 +1300,7 @@ Vue 2 已结束官方支持，IE11 桌面应用在多数常规 Windows 环境也
 
 ---
 
-## 51. vue图片懒加载？
+## 50. vue图片懒加载？
 
 > 原题 ID：`q2482`
 
@@ -1365,9 +1316,9 @@ Vue 2 已结束官方支持，IE11 桌面应用在多数常规 Windows 环境也
 
 图片懒加载的核心思想是：页面初始只加载可视区域内的图片，视口外的图片等即将进入视口时再设置真实 src 发起请求。收益是减少首屏网络请求和带宽、加快首屏渲染、节省内存，长列表和图片站效果最明显。简单场景可直接用 `<img loading="lazy" src="photo.jpg" width="640" height="480" alt="">`，由浏览器决定请求时机，无需额外 JS。
 
-需要自定义触发距离时可用以下方案。传统方案是监听 scroll 和 resize 事件，用 getBoundingClientRect 或 offsetTop 计算图片位置，判断是否进入视口，进入就把 data-src 换成 src；缺点是滚动回调非常频繁，需要节流，而且读几何属性会强制同步布局，性能差。
+需要自定义触发距离时可用以下方案。传统方案是监听 scroll 和 resize 事件，用 getBoundingClientRect 或 offsetTop 计算图片位置，判断是否进入视口，进入就把 data-src 换成 src；缺点是滚动回调非常频繁，需要节流，如果布局已失效，读几何属性还可能强制同步布局。
 
-现代方案是 IntersectionObserver，浏览器异步观察目标元素与视口（或指定根元素）的交叉状态，交叉时触发回调，不需要监听滚动，也没有频繁计算布局的开销，性能好得多。Vue 里标准做法是封装一个自定义指令 v-lazy：Vue 3 指令的 mounted 钩子里给元素设置占位图并创建 observer，回调里替换 src 并 unobserve 该元素，unmounted 时断开 observer 防止泄漏。Vue 2 对应钩子为 inserted 和 unbind。
+现代方案是 IntersectionObserver，浏览器异步观察目标元素与视口（或指定根元素）的交叉状态，交叉时触发回调，不需要监听滚动，也没有频繁计算布局的开销，性能好得多。Vue 里标准做法是封装一个自定义指令 v-lazy：Vue 3 指令的 mounted 钩子里给元素设置占位图并创建 observer，用 rootMargin 设置提前加载距离。初次通知不一定相交，仅在 entry.isIntersecting 为真时设置真实 src 并 unobserve。列表复用元素时在 updated 中处理换源，unmounted 时移除观察，共享 observer 不能为一个元素的卸载而断开全部观察。Vue 2 对应钩子为 inserted 和 unbind。
 
 工程细节上还要考虑：显式宽高、aspect-ratio 或预留尺寸的占位容器可降低 CLS，loading 只影响加载时机、加载失败时兜底图片、首屏关键图片用 preload 或直接加载不懒加载、以及配合 CDN 的响应式图（srcset）按屏幕选尺寸。
 
@@ -1375,7 +1326,7 @@ Vue 2 已结束官方支持，IE11 桌面应用在多数常规 Windows 环境也
 
 ---
 
-## 52. vue SSR？
+## 51. 怎样在 Vue 3 中实现 SSR 并防止跨请求状态污染？
 
 > 原题 ID：`q2487`
 
@@ -1385,7 +1336,7 @@ Vue 2 已结束官方支持，IE11 桌面应用在多数常规 Windows 环境也
 
 **回答框架**：
 
-按服务端生成、客户端激活和请求隔离说明 Vue 3 SSR。
+从逐请求创建应用讲到状态序列化与客户端激活，再分析不匹配的原因。
 
 **参考回答**：
 
@@ -1399,7 +1350,7 @@ SSR 可改善首屏内容可见性和部分爬虫的可访问性，但会增加�
 
 ---
 
-## 53. Vue-router有几种模式？
+## 52. Vue Router 3 的 mode 与 Vue Router 4 的 history 工厂怎样对应？
 
 > 原题 ID：`q2491`
 
@@ -1409,7 +1360,7 @@ SSR 可改善首屏内容可见性和部分爬虫的可访问性，但会增加�
 
 **回答框架**：
 
-区分 Vue Router 3 的 mode 与 Vue Router 4 的 history 工厂。
+列出浏览器和非浏览器模式，解释默认值、URL 表现与初始导航责任。
 
 **参考回答**：
 
@@ -1423,7 +1374,7 @@ Hash 路由把客户端路径放在 # 后，片段不会随 HTTP 请求发给服
 
 ---
 
-## 54. webpack的rule，loader的执行流是怎么样的？
+## 53. webpack的rule，loader的执行流是怎么样的？
 
 > 原题 ID：`q2532`
 
@@ -1439,9 +1390,9 @@ Hash 路由把客户端路径放在 # 后，片段不会随 HTTP 请求发给服
 
 webpack 把每个 import/require 的文件当作一个模块。构建时先根据 module.rules 里的 test、include、exclude 等条件判断某个模块命中哪些 rule，命中后把该 rule 的 use 数组里的 loader 串成一条 loader 链。
 
-单条 use 在 normal 阶段的执行顺序是：从右到左、从下到上，也就是数组里最后一个 loader 最先执行，它的输出作为上一个 loader 的输入，最左边的 loader 输出被 webpack 当作该模块的最终 JS 源码去解析。举个常见配置：对 .css 用 [style-loader, css-loader, postcss-loader]，实际执行顺序是 postcss-loader 处理前缀，css-loader 把 CSS 转成 JS 模块，style-loader 再把样式注入 DOM。
+单条 use 在 normal 阶段的执行顺序是：从右到左、从下到上，也就是数组里最后一个 loader 最先执行，它的输出作为上一个 loader 的输入，输出应能被配置的模块类型解析。例如没有 pitch 短路时，`[a, b, c]` 依次执行 c、b、a 的 normal 方法。
 
-另外 loader 还有 pitch 阶段：从左边第一个 loader 开始依次调用 pitch 方法，如果某个 loader 的 pitch 返回了值，就会跳过后续 loader 直接进入正常阶段并回传给左边的 loader，style-loader 正是利用这个机制在 pitch 阶段返回注入代码。
+另外 loader 还有 pitch 阶段：从左边第一个 loader 开始依次调用 pitch 方法，如果某个 loader 的 pitch 返回了值，就会跳过后续 loader 直接进入正常阶段并回传给左边的 loader，例如 `[style-loader, css-loader, postcss-loader]` 中，style-loader 可以在 pitch 返回引入剩余请求的模块代码。剩余请求再执行 postcss-loader 与 css-loader，样式注入 DOM 则发生在浏览器运行时。
 
 - 关键细节：loader 本质是导出函数的模块，接收 source、map、meta 参数；
 - 可以同步或异步（用 this.async() 返回 callback）；
@@ -1455,7 +1406,7 @@ webpack 把每个 import/require 的文件当作一个模块。构建时先根�
 
 ---
 
-## 55. 如何从零初始化一个 Vue 3 项目，并设计工具链与目录结构？
+## 54. 如何从零初始化一个 Vue 3 项目，并设计工具链与目录结构？
 
 > 原题 ID：`q2541`
 
@@ -1490,7 +1441,7 @@ webpack 把每个 import/require 的文件当作一个模块。构建时先根�
 
 ---
 
-## 56. vue2的响应式、双向绑定如何实现的？
+## 55. Vue 2 中从表单输入到视图更新的依赖通知链路是什么？
 
 > 原题 ID：`q2544`
 
@@ -1500,7 +1451,7 @@ webpack 把每个 import/require 的文件当作一个模块。构建时先根�
 
 **回答框架**：
 
-分开解释 Vue 2 的依赖追踪、异步更新和表单双向绑定。
+说明 Observer 和 Watcher 的关系，补充数组限制，再拆解表单属性与更新事件。
 
 **参考回答**：
 
@@ -1514,7 +1465,7 @@ v-model 把属性绑定与输入事件组合起来。文本框常用 value 与 i
 
 ---
 
-## 57. Vue 2 与 Vue 3 在响应式、组织方式和性能上有什么区别？
+## 56. Vue 2 与 Vue 3 在响应式、组织方式和性能上有什么区别？
 
 > 原题 ID：`q2545`
 
@@ -1530,17 +1481,19 @@ v-model 把属性绑定与输入事件组合起来。文本框常用 value 与 i
 
 可以从五个维度对比。响应式原理：Vue2 用 Object.defineProperty 递归劫持对象属性，监听不到属性新增删除、数组索引和 length 变化，可用 Vue.set、Vue.delete 或 splice 处理。Vue 2 还包装了 push、pop、shift、unshift、splice、sort、reverse 七个变异方法；Vue3 用 Proxy 代理整个对象，能监听属性增删、数组索引、并惰性代理嵌套对象。Map 与 Set 使用专用的 collectionHandlers 包装读取、写入和迭代操作，要通过代理访问才能正确追踪。
 
-代码组织：Vue2 以 Options API 为主，同一功能的代码分散在 data、methods、computed 里，复杂组件难维护，复用靠 mixin（有命名冲突、来源不清的问题）；Vue3 引入 Composition API 和 script setup，可以按功能组织逻辑，组合式函数是干净的可复用单元，还支持更好的类型推导。
+代码组织：Vue2 以 Options API 为主，同一功能的代码分散在 data、methods、computed 里，复杂组件难维护，复用靠 mixin（有命名冲突、来源不清的问题）；Vue3 支持 Composition API 和 script setup，可以按功能组织逻辑，组合式函数是干净的可复用单元，还支持更好的类型推导。
 
-性能与体积：Vue3 有静态提升、Patch Flag、Block Tree、事件缓存等编译期优化，diff 用最长递增子序列减少节点移动，运行时按模块拆分支持 tree-shaking，体积更小、首屏更快。TypeScript 支持：Vue2 的 Options API 对 TS 推导不友好，需要 vue-class-component 或 Vue.extend 绕路；Vue3 用 TS 重写，defineComponent 和 script setup 都有很好的类型支持。
+性能与体积：Vue3 有静态提升、Patch Flag、Block Tree、事件缓存等编译期优化，diff 用最长递增子序列减少节点移动，运行时按模块拆分支持 tree-shaking，可能减少下载和更新开销，实际收益需测量。TypeScript 支持：较早的 Vue 2 项目常用 Vue.extend 辅助推导，Vue 2.7 已支持 defineComponent、Composition API 和 script setup，底层仍使用 Vue 2 的响应式机制；Vue3 用 TS 重写，defineComponent 和 script setup 都有很好的类型支持。
 
-新能力：Vue3 新增 Fragment（多根节点）、Teleport（传送门）、Suspense（异步组件占位）、多 v-model、自定义渲染器 API 等，API 上把 beforeDestroy 改为 beforeUnmount，filter 被移除，$listeners 合并进 $attrs。
+新能力：Vue3 新增 Fragment（多根节点）、Teleport（传送门）、Suspense（协调异步依赖的实验性组件）、多 v-model、自定义渲染器 API 等，API 上把 beforeDestroy 改为 beforeUnmount，filter 被移除，$listeners 合并进 $attrs。
+
+Vue 3 支持 Fragment，可以用一组子节点表示一个组件的根输出，减少为了满足单根要求而引入的包装元素。多根时框架无法唯一决定透传属性该落在哪个元素，需把 $attrs 显式绑定到合适的根节点。
 
 **常见追问**：那从 Vue2 迁移到 Vue3，你会优先迁移哪部分？
 
 ---
 
-## 58. Vue3具体是用proxy怎么做的？
+## 57. Vue 3 的 Proxy 写入如何区分新增和修改，避免沿原型链重复通知？
 
 > 原题 ID：`q2546`
 
@@ -1550,7 +1503,7 @@ v-model 把属性绑定与输入事件组合起来。文本框常用 value 与 i
 
 **回答框架**：
 
-解释 Vue 3 Proxy 的读取追踪、写入分类和原型链防重复触发。
+依次检查旧键、旧值、Reflect.set 与 receiver，再推演数组越界写入的通知。
 
 **参考回答**：
 
@@ -1560,11 +1513,13 @@ reactive 通常缓存原始对象到代理的映射。读取时通过 Reflect.ge
 
 通知依赖后，组件更新可以被调度和合并。删除键、数组长度变化与迭代依赖要单独考虑，ref 基本值则通过 .value 访问器工作。
 
+数组索引与 length 有联动。读取 items.length 的依赖要在写入超出现有长度的索引时更新，缩短 length 又会使被截掉的索引失效。数组迭代与普通对象枚举的依赖也可能不同，所以只拦截一个已有属性的赋值无法覆盖这些变化。
+
 **常见追问**：在代理对象的原型链上写入属性时，为什么要检查 receiver？
 
 ---
 
-## 59. vue中还有其他方法实现v-model双向绑定吗？
+## 58. 不用 v-model 语法糖时，怎样用 prop、事件和可写 computed 实现组件双向绑定？
 
 > 原题 ID：`q2550`
 
@@ -1574,13 +1529,22 @@ reactive 通常缓存原始对象到代理的映射。读取时通过 Reflect.ge
 
 **回答框架**：
 
-说明显式属性事件、可写计算属性与 Vue 版本对应的双向绑定接口。
+写出默认和命名模型的等价形式，再说明计算属性的 getter、setter 和草稿提交策略。
 
 **参考回答**：
 
-Vue 3 子组件默认接收 modelValue，更新时 emit('update:modelValue', value)。父组件可以直接使用属性绑定和对应的更新事件。命名模型 v-model:title 则对应 title 与 update:title。
+Vue 3 子组件默认接收 modelValue，更新时 emit('update:modelValue', value)。父组件可以显式写 `<Editor :model-value="name" @update:model-value="name = $event" />`。命名模型 v-model:title 则对应 title 与 update:title。
 
-如果子组件想在模板中直接绑定变量，可以用可写 computed，getter 读取 prop，setter 发更新事件。Vue 3.4 起可用 defineModel 宏简化声明，底层也提供 useModel 辅助函数。VueUse 的 useVModel 属于第三方工具。Vue 2 组件默认是 value 与 input。
+如果子组件想在模板中直接绑定变量，可以用可写 computed，getter 读取 prop，setter 发更新事件。子组件的 setup 已接收 props 和 emit 时，可定义如下计算属性，再在内部输入框绑定 `v-model="text"`。
+
+```js
+const text = computed({
+  get: () => props.modelValue,
+  set: value => emit('update:modelValue', value)
+})
+```
+
+Vue 3.4 起可用 defineModel 宏简化声明，底层也提供 useModel 辅助函数。VueUse 的 useVModel 属于第三方工具。Vue 2 组件默认是 value 与 input。
 
 不要直接改只读 prop。如果业务需要暂存草稿，明确外部值更新时如何同步，以及在输入、失焦或确认时提交，避免双向 watch 互相触发。
 
@@ -1588,7 +1552,7 @@ Vue 3 子组件默认接收 modelValue，更新时 emit('update:modelValue', val
 
 ---
 
-## 60. 如何研究vue2/vue3的原理，你是怎么学习的？
+## 59. 如何研究vue2/vue3的原理，你是怎么学习的？
 
 > 原题 ID：`q2553`
 
@@ -1613,7 +1577,7 @@ Vue 3 子组件默认接收 modelValue，更新时 emit('update:modelValue', val
 
 ---
 
-## 61. webpack或者vite中可以使用proxy解决跨域，它解决跨域的原理是什么？
+## 60. webpack或者vite中可以使用proxy解决跨域，它解决跨域的原理是什么？
 
 > 原题 ID：`q2555`
 
@@ -1637,7 +1601,7 @@ Vue 3 子组件默认接收 modelValue，更新时 emit('update:modelValue', val
 
 ---
 
-## 62. 分别为一个组件设置v-if和v-show，值由false变成true，或者由true变成false，组件的生命周期会怎么执行？
+## 61. 分别为一个组件设置v-if和v-show，值由false变成true，或者由true变成false，组件的生命周期会怎么执行？
 
 > 原题 ID：`q2558`
 
@@ -1667,7 +1631,7 @@ KeepAlive 缓存动态组件或 v-if 切换的组件，单纯的 v-show 不触�
 
 ---
 
-## 63. 一个vue单文件是怎么生成线上的代码的？
+## 62. 一个vue单文件是怎么生成线上的代码的？
 
 > 原题 ID：`q2560`
 
@@ -1681,19 +1645,19 @@ KeepAlive 缓存动态组件或 v-if 切换的组件，单纯的 v-show 不触�
 
 **参考回答**：
 
-一个 .vue 文件本质是自定义格式，浏览器不认识，必须经过编译和打包。以 Vite 加 Vue3 为例分几步。
+一个 .vue 文件本质是自定义格式，浏览器不认识，加载前需要编译成标准 JS 和 CSS，是否再合并模块取决于构建方式。以 Vite 加 Vue3 为例分几步。
 
 - 第一步解析：@vue/compiler-sfc 的 parse 方法把 SFC 源码按顶层块拆成 descriptor，包含 template、script、script setup、style 和 customBlocks。
-- 第二步编译 script：普通 script 直接作为组件选项对象；script setup 会被编译成 setup 函数，defineProps、defineEmits 生成对应声明，defineExpose 转为 expose 调用。Vue 3.4+ 的 defineModel 默认声明 modelValue prop 与 update:modelValue 事件，并通过 useModel 辅助函数返回可读写的 ref。模板渲染函数可按配置内联。
+- 第二步编译 script：普通 script 是模块代码，默认导出通常是组件定义；script setup 会被编译成 setup 函数，defineProps、defineEmits 生成对应声明，defineExpose 转为 expose 调用。Vue 3.4+ 的 defineModel 默认声明 modelValue prop 与 update:modelValue 事件，并通过 useModel 辅助函数返回可读写的 ref。模板渲染函数可按配置内联。
 - 第三步编译 template：编译器把模板转成 render 函数代码，Vue3 会做静态提升、Patch Flag 标记、Block Tree 优化，并处理指令、插槽和事件，产物里会从 vue 导入 createElementVNode 等辅助函数。
 - 第四步编译 style：根据是否 scoped 和是否 module 做处理，scoped 会追加属性选择器并给元素打 data-v 标记，CSS 模块会生成类名映射对象；开发态由 Vite 的 CSS 插件和客户端运行时代码插入或热更新 style 标签，生产态通常提取成独立 CSS 文件。
-- 第五步打包与产物：Vite 8 生产构建使用 Rolldown（更早的常规版本用 Rollup） 把所有模块按依赖图合并、tree-shaking、压缩、按路由做代码分割，输出带 hash 的 JS 和 CSS 文件，配合 index.html 引入；部署时再配 CDN 缓存和 gzip 或 brotli 压缩。
+- 第五步打包与产物：Vite 8 生产构建使用 Rolldown（更早的常规版本用 Rollup） 把所有模块按依赖图合并、tree-shaking、压缩、根据动态导入等分割点按需拆包，输出带 hash 的 JS 和 CSS 文件，配合 index.html 引入；部署时再配 CDN 缓存和 gzip 或 brotli 压缩。
 
 **常见追问**：那 script setup 里的顶层变量为什么能直接在模板里用？原理是什么？
 
 ---
 
-## 64. scope是怎么做的样式隔离的？
+## 63. Vue 单文件组件的 scoped 样式怎样通过属性选择器实现隔离？
 
 > 原题 ID：`q2561`
 
@@ -1707,7 +1671,7 @@ KeepAlive 缓存动态组件或 v-if 切换的组件，单纯的 v-show 不触�
 
 **参考回答**：
 
-Vue 单文件组件里 style scoped 的隔离不是靠 Shadow DOM，而是靠编译期改写选择器加运行时给元素打标记。原理分两步：编译阶段，Vue 编译器为每个组件生成一个唯一 ID（形如 data-v-7ba5bd90，基于文件路径和内容），对 style scoped 里每条 CSS 规则，对普通选择器在末级目标处插入属性选择器，比如把 .title 改写成 .title[data-v-7ba5bd90]，复合选择器 .a .b 会变成 .a .b[data-v-7ba5bd90]。有伪元素时属性放在伪元素之前，例如 .title[data-v-7ba5bd90]::before；渲染阶段，同一个 ID 作为自定义属性加到该组件模板渲染出的所有元素上。
+Vue 单文件组件里 style scoped 的隔离不是靠 Shadow DOM，而是靠编译期改写选择器加运行时给元素打标记。原理分两步：编译阶段，构建工具为组件生成作用域 ID（形如 data-v-7ba5bd90，具体生成方式取决于工具和配置），对 style scoped 里每条 CSS 规则，对普通选择器在末级目标处插入属性选择器，比如把 .title 改写成 .title[data-v-7ba5bd90]，复合选择器 .a .b 会变成 .a .b[data-v-7ba5bd90]。有伪元素时属性放在伪元素之前，例如 .title[data-v-7ba5bd90]::before；渲染阶段，同一个 ID 作为自定义属性加到该组件模板渲染出的所有元素上。
 
 浏览器匹配时只有同时拥有这个属性、又符合选择器的元素才命中，样式就限定在本组件。几个边界要注意：
 
@@ -1715,13 +1679,13 @@ Vue 单文件组件里 style scoped 的隔离不是靠 Shadow DOM，而是靠编
 - 二是父组件的样式无法命中子组件内部元素，因为属性选择器加在最后一级，需要深度选择器穿透；
 - 三是动态渲染的 HTML（v-html 内容）不会被加上 data-v 属性，所以 scoped 样式对它们不生效，要用深度选择器或全局样式；
 - 四是 scoped 会提升一点选择器权重，覆盖时要留意优先级；
-- 五是同名类名在不同组件里互不影响，但全局样式仍然会渗透进来，所以最好配合命名约定或 CSS Modules、Tailwind 等方案。
+- 五是不同组件内部的同名类通常得到隔离，但子组件根元素和继承属性仍可能受父组件影响，但全局样式仍然会渗透进来，所以最好配合命名约定或 CSS Modules、Tailwind 等方案。
 
 **常见追问**：那如果我想让某个类名全局生效，scoped 里应该怎么写？
 
 ---
 
-## 65. 为什么用deep就可以击穿scope的样式限制？
+## 64. Vue 的 :deep() 怎样改变 scoped 选择器的匹配范围？
 
 > 原题 ID：`q2562`
 
@@ -1731,7 +1695,7 @@ Vue 单文件组件里 style scoped 的隔离不是靠 Shadow DOM，而是靠编
 
 **回答框架**：
 
-通过选择器编译结果解释 Vue 单文件组件 scoped 和深度选择器。
+对比编译前后的选择器，指出标记保留位置，再讨论 Shadow DOM 和第三方组件边界。
 
 **参考回答**：
 
@@ -1745,7 +1709,7 @@ scoped 样式由 Vue 单文件组件编译器给选择器和相应 DOM 添加作
 
 ---
 
-## 66. 有做过工程化的事情吗？说一下你对工程化的了解，对webpack的了解？
+## 65. 怎样用一次 Webpack 构建优化经历说明自己做过的前端工程化工作？
 
 > 原题 ID：`q2573`
 
@@ -1755,7 +1719,7 @@ scoped 样式由 Vue 单文件组件编译器给选择器和相应 DOM 添加作
 
 **回答框架**：
 
-用实际工程改动解释构建依赖图、转换、产物和效果测量。
+界定个人职责，定位构建瓶颈，解释改动所在阶段，再用同环境冷、热构建记录验证。
 
 **参考回答**：
 
@@ -1769,41 +1733,31 @@ Webpack 从入口解析依赖，按规则用 loader 转换模块，通过插件�
 
 ---
 
-## 67. 虚拟dom能提升代码性能吗？
+## 66. 怎样验证虚拟 DOM 是否减少了列表更新的实际开销？
 
 > 原题 ID：`q2576`
 
 **高频程度**：★★★★
 
-**考察点**：考察对虚拟 DOM 价值的辩证理解：不是性能银弹，而是可维护性与批量更新的取舍。
+**考察点**：区分 VNode 构造与比较、实际 DOM 写入和浏览器布局绘制成本。
 
 **回答框架**：
 
-1) 虚拟 DOM 不保证更快，多了 diff 和 VNode 开销；2) 真实收益是声明式编程、跨平台、可预测更新、批量最小化 DOM 操作；3) 极端场景手写 DOM 或静态 HTML 更快；4) 给出判断场景。
+确定等价基线，分别测初次挂载、稀疏更新和重排，拆解开销后再判断。
 
 **参考回答**：
 
-要辩证看：虚拟 DOM 本身不保证提升性能。它的原理是在内存中用 JS 对象描述真实 DOM，更新时先生成新 VNode 树，与旧树 diff 得到待应用的变更集，再批量 patch 到真实 DOM。它带来的是可维护性，不是无条件的速度。为什么不一定更快：
+先确定比较基线。将整张表重建与仅更新一个单元格比较，会同时混入算法与 DOM 操作量的差异。可选同一份可交互的列表，一版使用框架和稳定业务 key，一版手工维护节点引用和增量更新，保证输入、排序、焦点与最终界面行为一致。
 
-- 一是真实 DOM 操作本身并不慢，慢的是频繁读写触发的样式计算、布局、绘制以及跨引擎通信；虚拟 DOM 通过批量更新减少了无效操作，但 diff 本身有 CPU 和内存开销；
-- 二是对简单静态页面，虚拟 DOM 比直接 innerHTML 或手写 DOM 更慢，因为多了一层 VNode 创建和 diff；
-- 三是极端性能场景，比如高频动画和大量节点，直接操作 DOM 或用 Canvas 会更优。
+用生产构建分别测初次创建、连续修改一行、批量筛选和重排。固定数据量、设备、预热与操作轨迹，记录脚本耗时、分配量、DOM 增删移动、布局绘制及输入到下一次显示的延迟。测量应覆盖更新落地，不能只计设置状态的同步时间。
 
-它的真实价值在三处：
+虚拟节点的构造与比较需要 CPU 和内存。若旧实现经常整表重建，复用节点、按需更新和框架批处理可能显著减少工作。若目标节点已知且只改一个文本，直接写入可能更便宜。若耗时集中在大量可见行的布局，应优先验证虚拟列表等策略。最后再把实测收益与声明式代码的维护成本一起权衡。
 
-- 一是声明式编程模型，开发者只描述状态对应的 UI，不用手工维护 DOM 与状态的同步，大幅降低复杂交互的出错概率；
-- 二是跨平台能力，抽象的节点描述可交给不同平台的渲染器处理，例如 React Native 和历史上的 Weex；
-- 三是可预测的更新，配合 key 和批量调度有助于减少重复更新，在中大型应用里整体表现更稳定。
-
-Svelte 可以通过编译生成针对性更新逻辑，SolidJS 可以用细粒度响应式直接更新相应 DOM，两者也能提供声明式体验。
-
-虚拟 DOM 是用可接受的运行时开销换声明式开发体验和跨端能力，性能收益需要基于具体更新模式实测，选它主要是因为工程收益而非纯性能。
-
-**常见追问**：那为什么 React 不直接用手写 DOM 加优化？框架的取舍点在哪？
+**常见追问**：两版 DOM 写入次数相同，为什么输入延迟仍会不同？
 
 ---
 
-## 68. Vue 组件触发 emit 后，父组件监听回调与后续代码的执行顺序如何确定？
+## 67. Vue 子组件调用 emit 时，父组件监听函数、后续同步代码和 DOM 更新按什么顺序执行？
 
 > 原题 ID：`q2581`
 
@@ -1813,7 +1767,7 @@ Svelte 可以通过编译生成针对性更新逻辑，SolidJS 可以用细粒�
 
 **回答框架**：
 
-区分组件事件回调的同步调用、异步函数续段和视图刷新顺序。
+在触发前、父组件回调、触发后和 DOM 更新后分别记录日志，对比同步执行和异步等待的边界。
 
 **参考回答**：
 
@@ -1827,7 +1781,7 @@ provide/inject 用于跨组件提供和获取依赖，和事件派发是不同�
 
 ---
 
-## 69. webpack，自己写过loader和plugin吗？
+## 68. 如何设计和验证自定义 Webpack loader 与 plugin？
 
 > 原题 ID：`q2584`
 
@@ -1837,7 +1791,7 @@ provide/inject 用于跨组件提供和获取依赖，和事件派发是不同�
 
 **回答框架**：
 
-说明 loader 的模块转换和 plugin 的生命周期扩展，区分亲自实现与配置。
+从亲自承担的需求出发，对比单模块转换与全局资源处理，再说明增量重建验证。
 
 **参考回答**：
 
@@ -1851,33 +1805,33 @@ Plugin 通过 apply 接收 compiler，订阅编译生命周期。例如在 Webpa
 
 ---
 
-## 70. Vite 与 webpack 在开发、热更新和生产构建上有什么差异？
+## 69. 从 webpack 迁到 Vite，怎样比较首次打开、热更新和生产构建，决定是否值得迁移？
 
 > 原题 ID：`q2599`
 
 **高频程度**：★★★★
 
-**考察点**：考察对构建工具两种范式的理解：bundle-based 与 unbundled 开发态，以及生产态打包差异。
+**考察点**：在相同项目上分开测量开发服务启动、页面就绪、热更新边界与生产产物兼容性。
 
 **回答框架**：
 
-比较应用源码加载、依赖优化、HMR 更新边界、生产构建及插件迁移成本，标明版本。
+固定版本和缓存条件，对比冷启动与首次渲染，分别修改叶子组件和公共依赖，最后检查线上产物与迁移成本。
 
 **参考回答**：
 
-webpack 常规开发模式先从入口构建依赖图，再生成可交付给浏览器的资源。它支持缓存、增量编译和热模块替换。修改一个模块通常不必重建整个项目，是否整页刷新取决于更新能否被接受。
+使用同一份业务代码、依赖版本和机器，记录两套工具及插件版本。区分首次无缓存、重复启动和浏览器已缓存的情形，分别多测几次。
 
-Vite 的常规开发模式通过浏览器原生 ESM 加载应用源码，按请求转换模块，同时预构建部分第三方依赖以解决 CommonJS 兼容与请求过多的问题。文件变化时基于模块依赖图查找热更新边界，无法安全局部替换时也可能整页刷新。
+- **首次打开**。webpack 常规开发构建从入口生成包，Vite 按需转换源码的开发模式可以较早开始监听端口，但首次访问仍要请求和转换模块。分别记录启动到端口就绪、打开页面到可交互的时间，检查依赖优化和网络瀑布。仅看终端启动耗时可能漏掉首访代价。
+- **热更新**。分别改一个局部组件和一个被多处引用的公共模块，记录保存到界面变化的时间、受影响模块和表单状态是否保留。两者都依赖能接受更新的边界。发生整页刷新时先检查插件、模块依赖和更新处理逻辑。
+- **生产构建**。对齐浏览器目标、压缩和源码映射设置，比较构建耗时、首屏传输量和异步路由加载。验证原有 loader、插件处理的特殊资源、环境变量和部署路径能否正常工作。
 
-生产环境两者都支持打包、代码拆分和消除未使用代码。早期 Vite 默认用 esbuild 预构建依赖、Rollup 打生产包。Vite 8 采用 Rolldown 统一打包链路。路由是否按需加载还取决于动态导入等代码组织方式。
+如果只是服务监听得更早，首访和高频修改没有改善，还要重写关键插件，就应把维护与回归成本列入决策。
 
-选型时比较真实项目的冷启动、热更新时间、生产输出、旧插件和特殊资源的迁移成本。仅凭工具名称无法保证产物一定更小。
-
-**常见追问**：那 Vite 开发态用原生 ESM，为什么还需要预构建依赖？
+**常见追问**：如果 Vite 启动明显更快，首次进入大型路由却更慢，你会如何区分请求串行等待和插件转换过慢？
 
 ---
 
-## 71. webpack的module、bundle、chunk分别指的是什么？
+## 70. webpack的module、bundle、chunk分别指的是什么？
 
 > 原题 ID：`q2600`
 
@@ -1887,15 +1841,15 @@ Vite 的常规开发模式通过浏览器原生 ESM 加载应用源码，按请�
 
 **回答框架**：
 
-1) module 是源码文件，最小构建单元；2) chunk 是内部按依赖图分组的代码块，来源有 entry、动态导入、splitChunks；3) bundle 是 chunk 处理后输出到磁盘的文件；4) 三者的包含关系与对应场景。
+区分模块图、分块策略和输出资源，举例说明其多对多关系。
 
 **参考回答**：
 
-三者是 webpack 构建流程不同阶段的产物。module 是模块：webpack 把项目里每个被 import 或 require 的文件都视为一个 module，比如每个 .js、.css、.png、.vue 文件，它是最小构建单元。webpack 从 entry 出发递归解析依赖，形成 module graph，每个 module 有唯一标识（通常是相对路径或 hash），并带有 loader 处理后的源码。
+三者是 webpack 构建流程不同阶段的产物。module 是模块：webpack 把项目里每个被 import 或 require 的文件都视为一个 module，比如每个 .js、.css、.png、.vue 文件，它是最小构建单元。webpack 从 entry 出发递归解析依赖，形成 module graph，模块标识还可能包含 loader 请求、资源查询参数等。同一文件按不同请求处理可能形成不同模块，也有不直接对应源文件的模块。
 
 chunk 是代码块：webpack 内部按依赖关系和分包策略把一组 module 组合成 chunk，它是打包过程中的逻辑单位。chunk 的来源通常有三种：入口配置产生的 entry chunk、动态 import 或代码分割产生的 async chunk、以及 splitChunks 优化产生的公共 chunk（vendor）。
 
-chunk 之间还有父子关系和加载依赖。bundle 是产物文件：chunk 经过最终处理（合并、压缩、加运行时代码、加 hash 文件名）后输出到磁盘的文件，一个 chunk 可能输出多个资源文件。例如使用 MiniCssExtractPlugin 时，入口 chunk 可以同时产出 main.js 和 main.css。多个 module 可组成一个 chunk，同一 module 也可能出现在多个 chunk 中。
+chunk 之间还有父子关系和加载依赖。bundle 是产物文件：chunk 经过最终处理（合并、压缩、加运行时代码、加 hash 文件名）后形成的文件，可写入磁盘，也可由开发服务器从内存提供，一个 chunk 可能输出多个资源文件。例如使用 MiniCssExtractPlugin 时，入口 chunk 可以同时产出 main.js 和 main.css。多个 module 可组成一个 chunk，同一 module 也可能出现在多个 chunk 中。
 
 理解这三个概念能解释很多配置问题，比如为什么某个依赖没被 tree-shaking、为什么动态导入会多出一个 js 文件。
 
@@ -1903,7 +1857,7 @@ chunk 之间还有父子关系和加载依赖。bundle 是产物文件：chunk �
 
 ---
 
-## 72. v-html 的原理？
+## 71. v-html 的原理？
 
 > 原题 ID：`q2604`
 
@@ -1927,7 +1881,7 @@ CSP 是额外防护。script-src-attr 可专门限制内联事件处理器，缺
 
 ---
 
-## 73. 路由的hash和history模式的区别？
+## 72. 路由的hash和history模式的区别？
 
 > 原题 ID：`q2606`
 
@@ -1957,7 +1911,7 @@ CSP 是额外防护。script-src-attr 可专门限制内联事件处理器，缺
 
 ---
 
-## 74. Vue模版编译原理？
+## 73. Vue 3 模板怎样从源码经过 AST 转换生成客户端渲染函数？
 
 > 原题 ID：`q2609`
 
@@ -1974,38 +1928,39 @@ CSP 是额外防护。script-src-attr 可专门限制内联事件处理器，缺
 Vue 的模板不是浏览器能直接执行的代码，编译器的任务是把类 HTML 的模板转成渲染函数。以 Vue3 为例分三步。
 
 - 第一步 parse 解析：用词法分析和语法分析把模板字符串解析成抽象语法树 AST，识别标签、属性、插值、指令 v-if/v-for/v-bind、插槽和事件，并处理嵌套关系，可以类比成把一句话拆成主谓宾结构。Vue3 的解析器对性能做了优化，处理大量静态文本时更快。
-- 第二步 transform 转换与优化：遍历 AST 做语义转换，Vue3 的 transform 是插件式流水线，常见转换包括把 v-if 转成条件表达式、把 v-for 转成渲染列表调用、把静态节点提升到 render 函数外（hoistStatic）、给动态节点打 Patch Flag 标记、按结构指令切分 Block Tree 以便 diff 时跳过静态节点、以及缓存内联事件处理函数。
-- 第三步 generate 代码生成：把转换后的 AST 拼成可执行的 render 函数代码，Vue3 产物是从 vue 导入 createElementVNode、toDisplayString 等辅助函数并返回虚拟节点树，相比 Vue2 的 with(this) 写法性能更好、也更利于 tree-shaking 和打包体积优化。最终 render 函数执行得到 VNode，交给渲染器 patch 成真实 DOM。需要补充的是，编译可以发生在构建时（vue-loader、compiler-sfc 预编译，生产推荐）或运行时（完整版 Vue 带 compiler），运行时编译对性能不友好且体积更大。
+- 第二步 transform 转换与优化：遍历 AST 做语义转换，Vue3 的 transform 是插件式流水线，常见转换包括把 v-if 转成条件表达式、把 v-for 转成渲染列表调用、根据编译配置提升静态属性或缓存静态子树、给动态节点打 Patch Flag 标记、按结构指令切分 Block Tree 以便 diff 时跳过静态节点、以及缓存内联事件处理函数。
+- 第三步 generate 代码生成：把转换后的 AST 拼成可执行的 render 函数代码，以客户端模块模式为例，产物从 vue 导入 createElementVNode、toDisplayString 等辅助函数并返回虚拟节点树，按需导入有利于 tree-shaking，不能仅凭输出形式判断实际运行速度。最终 render 函数执行得到 VNode，交给渲染器 patch 成真实 DOM。需要补充的是，编译可以发生在构建时（vue-loader、compiler-sfc 预编译，生产推荐）或运行时（完整版 Vue 带 compiler），运行时编译对性能不友好且体积更大。
 
 **常见追问**：那 Patch Flag 具体是怎么在 diff 时省掉工作的？
 
 ---
 
-## 75. Vue 的 nextTick 其本质是对 JavaScript 执行原理 EventLoop 的一种应用？
+## 74. Vue 3 中先登记 nextTick 回调再改状态，为什么可能读到旧 DOM？
 
 > 原题 ID：`q2615`
 
 **高频程度**：★★★★
 
-**考察点**：用浏览器事件循环解释 Vue 2 和 Vue 3 的更新队列与 nextTick。
+**考察点**：考察 nextTick 绑定的刷新批次、Promise 微任务顺序和绘制边界。
 
 **回答框架**：
 
-用浏览器事件循环解释 Vue 2 和 Vue 3 的更新队列与 nextTick。
+在初始无待刷新任务时，分别推演先登记与后登记的回调队列，再区分 DOM 提交和屏幕绘制。
 
 **参考回答**：
 
-数据改变后，Vue 通常把多次组件更新合并，等当前同步代码结束后统一刷新。nextTick 让用户代码排在本轮 DOM 补丁完成之后，不能保证浏览器已绘制，也不会自动等待其他网络请求。
+假设组件已挂载，模板展示 count，初始为 0，当前没有待刷新的任务。Vue 3 通常通过 Promise 微任务安排 flushJobs，nextTick 会接到当前刷新 Promise 上。没有待刷新任务时，它使用一个已兑现的 Promise。
 
-Vue 2 的典型实现把更新 Watcher 放入队列，利用 nextTick 调度 flushSchedulerQueue。nextTick 维护回调队列，在支持的环境优先用原生 Promise，其次按实现和环境选 MutationObserver、setImmediate 或 setTimeout。后两者不是微任务。
+1. 先执行 `nextTick(readDOM)`，再执行 `count.value++`。前者先把读取回调排进微任务队列，后者才安排刷新。回调可能读到状态 1 和 DOM 文本 0。
+2. 先执行 `count.value++`，再 `await nextTick()` 后读 DOM。此时已安排刷新，读取发生在这批组件更新提交之后，通常看到文本 1。
 
-Vue 3 调度器使用已解决的 Promise 安排 flushJobs，currentFlushPromise 表示待完成的刷新。nextTick 返回相关 Promise 或在其上登记回调。没有待刷新的工作时只会接到已解决的 Promise。先更改状态再等待 nextTick，最后读取 DOM。
+若原本已有刷新在排队，第一种写法的观察结果可能不同，不能据此保证先登记也总能读到新 DOM。nextTick 也不承诺浏览器已经绘制像素，或异步接口已经返回。
 
-**常见追问**：为什么提前登记 nextTick 再修改状态，回调可能看不到预期的 DOM？
+**常见追问**：如果同一调用栈连续修改三次 count，何时测量更新后元素的高度比较合适？
 
 ---
 
-## 76. 左侧固定 200px、右侧自适应的两栏布局，如何用浮动、定位、Flex 和 Grid 实现？
+## 75. 左侧固定 200px、右侧自适应的两栏布局，如何用浮动、定位、Flex 和 Grid 实现？
 
 > 原题 ID：`q2618`
 
@@ -2023,7 +1978,7 @@ Vue 3 调度器使用已解决的 Promise 安排 flushJobs，currentFlushPromise
 
 缺点是必须处理父容器高度塌陷，右侧整块已预留 200px，文字不会因为高度超过左栏而绕回左侧。也可让右栏通过 overflow: hidden 建立 BFC 避让浮动，但要留意内容裁剪。第二种绝对定位加留白：父容器 position relative，左侧 absolute 加 left 0 加 width 200px，右侧 margin-left 200px 或 padding-left 200px。
 
-原理是绝对定位元素脱离文档流，右侧靠外边距或内边距避让；缺点是父容器高度需要自己撑开或让左侧也写高度，维护成本高。第三种 Flex：父容器 display flex，左侧 flex 0 0 200px（不放大不缩小固定 200px），右侧 flex: 1 通常展开为 1 1 0%，在容器宽度确定时从零基准分配空间。flex: auto 为 1 1 auto，先考虑指定宽度或内容尺寸。
+原理是绝对定位元素脱离文档流，右侧靠外边距或内边距避让；缺点是父容器自动高度通常由正常流的右栏撑开。如果左栏更高，单独设置左栏高度仍不能撑开父容器，需给父容器预留高度或改用 Flex、Grid，维护成本高。第三种 Flex：父容器 display flex，左侧 flex 0 0 200px（不放大不缩小固定 200px），右侧 flex: 1 通常展开为 1 1 0%，在容器宽度确定时从零基准分配空间。flex: auto 为 1 1 auto，先考虑指定宽度或内容尺寸。
 
 这是目前最推荐的写法，语义清晰、不用清浮动、右侧内容也不会跑偏，还能轻松改成右侧固定左自适应。第四种 Grid：父容器 display grid 加 grid-template-columns 200px 1fr，右轨也可写 minmax(0, 1fr)。Flex 和 Grid 的右侧子项都可用 min-width: 0 允许收缩，再按需设置长文本换行或溢出处理，表达力最强，适合更复杂的栅格布局。对比来说，浮动和定位属于历史方案，主要问题是副作用多；Flex 和 Grid 是现代方案，其中 Flex 适合一维布局、Grid 适合二维，日常这个需求我一般直接用 Flex。
 
@@ -2031,31 +1986,33 @@ Vue 3 调度器使用已解决的 Promise 安排 flushJobs，currentFlushPromise
 
 ---
 
-## 77. js的内存是怎么进行管理的？
+## 76. JavaScript 如何管理内存？变量离开作用域后，对象会立即释放吗？
 
 > 原题 ID：`q2620`
 
 **高频程度**：★★★★
 
-**考察点**：考察内存分配、可达性判断与垃圾回收机制，以及常见的泄漏与排查手段。
+**考察点**：考察对象生命周期、强引用可达性和垃圾回收时机。
 
 **回答框架**：
 
-1) 三阶段：分配、使用、释放；2) 栈与堆的分工；3) 可达性分析与标记清除，配合分代回收；4) 常见泄漏与排查工具。
+按分配、使用和释放解释，举例说明栈帧退出与堆对象存活的关系，再补充引擎差异和外部资源清理。
 
 **参考回答**：
 
-JS 的内存管理是自动的，分三个阶段：分配、使用、释放。
+JavaScript 引擎负责内存分配和自动垃圾回收。语言规范并不要求所有原始值都放栈上、对象都实际分配到堆上。常见实现用调用栈管理活动函数，用堆保存可跨调用存活的对象，并可通过优化消除部分分配。
 
-- 第一，分配：声明变量、创建对象、函数调用都会分配内存，规范不限定原始值的存储位置。V8 可用带标记的立即数 Smi 表示小整数，字符串虽是原始值也可由堆上对象表示，对象、数组、函数等引用类型分配在堆上。
-- 第二，使用：读写变量、访问对象属性，这一步由开发者掌控。
-- 第三，释放：由垃圾回收器自动完成，核心思想是可达性：从根（全局对象、当前调用栈上的变量、宿主持有的活动句柄等）出发，能通过引用链访问到的对象就是可达的会保留，不可达的才回收。主流算法是标记清除：先标记所有可达对象，再清除未标记的；配合分代回收（新生代用 Scavenge 复制算法、老生代用标记整理）和增量、并发回收降低卡顿。常见的内存泄漏包括：意外的全局变量（未声明就赋值挂到 window 上）、闭包长期持有大对象、未清理的 setInterval 长期持有回调引用的大对象（一次性 setTimeout 通常只持有到执行或取消，长延时或递归调度才更需注意）、addEventListener 绑定后组件卸载没解绑、游离 DOM 引用（节点从 DOM 移除但 JS 里还留着引用）、Map 或 Set 或不设上限的缓存累积。排查手段：Chrome DevTools 的 Memory 面板做堆快照对比、Performance 面板看内存曲线是否持续上升、用 Allocation instrumentation 看分配来源；工程上还要注意用 WeakMap、WeakSet 关联对象元数据或记录成员，WeakRef 适合可随时失效的弱引用、给定时器和监听器统一在卸载时清理、缓存加容量上限或淘汰策略。
+函数返回后，调用栈帧可以退出，但对象是否能回收取决于可达性。从全局对象、活动执行上下文和宿主持有的回调等根出发，仍有强引用路径的对象会保留。两个相互引用但整体不可达的对象也可以回收。反过来，若全局监听器引用的闭包还在读取局部数据，这些数据就可能继续存活。
 
-**常见追问**：那 WeakMap 为什么能帮助避免内存泄漏？它的 key 有什么特点？
+引擎可通过标记清除、整理、分代、增量和并发等策略控制开销。例如 V8 的一些实现使用 Scavenger 复制年轻代存活对象。具体算法随版本和配置而变。不可达表示具备回收条件，不保证立即释放，也不保证进程占用马上下降。
+
+定时器、事件监听和连接需要按业务生命周期显式清理，不能靠垃圾回收器决定何时停止工作。
+
+**常见追问**：两个对象互相引用时，为什么有时能被回收，有时却会一直存活？
 
 ---
 
-## 78. 组件库会有一个像 modal 的这个组件，有没有想过如何实现一个通用的这个组件？
+## 77. 如何设计通用 Modal 的挂载位置、焦点管理、键盘交互和组件 API？
 
 > 原题 ID：`q2640`
 
@@ -2071,9 +2028,9 @@ JS 的内存管理是自动的，分三个阶段：分配、使用、释放。
 
 实现通用 Modal 要同时兼顾渲染位置、交互细节、无障碍和 API 设计。
 
-- 第一是渲染位置：Modal 需要覆盖整页，但通常写在业务组件内部，如果直接渲染在父组件中，会被父级的 overflow、z-index、transform 影响（比如 非 none 的 transform 建立新的包含块，fixed 子元素改为相对该祖先定位。同时产生的层叠上下文会限制 z-index 的比较范围）。因此可用 ReactDOM.createPortal 或 Vue 的 Teleport 把内容渲染到 body 下，同时用容器元素统一管理 z-index 层级。现代浏览器也可用原生 <dialog> 的 showModal() 进入顶层，并让背景内容不可交互。
+- 第一是渲染位置：Modal 需要覆盖整页，但通常写在业务组件内部，如果直接渲染在父组件中，会被父级的 overflow、z-index、transform 影响（比如 非 none 的 transform 建立新的包含块，fixed 子元素改为相对该祖先定位。同时产生的层叠上下文会限制 z-index 的比较范围）。因此可用 ReactDOM.createPortal 或 Vue 的 Teleport 把内容渲染到 body 下，同时用容器元素统一管理 z-index 层级。现代浏览器也可用原生 `<dialog>` 的 showModal() 进入顶层，并让背景内容不可交互。
 - 第二是视觉结构：遮罩层用固定定位铺满视口，内容区居中或按配置定位（top、center、drawer 方向），配合进入退出动画。
-- 第三是无障碍与交互：打开时把焦点移到弹窗内第一个可聚焦元素或容器本身，关闭时把焦点还给触发元素；用焦点陷阱让 Tab 循环在弹窗内；监听 Esc 关闭；给弹窗加 role 为 dialog 和 aria-modal、aria-labelledby 属性；打开时锁定 body 滚动，且要在多个弹窗叠加时用引用计数正确恢复滚动条；点击遮罩是否关闭要可配置。
+- 第三是无障碍与交互：打开时把焦点移到弹窗内第一个可聚焦元素或容器本身，关闭时把焦点还给触发元素；用焦点陷阱让 Tab 循环在弹窗内；监听 Esc 关闭；自定义实现要提供 dialog 角色、aria-modal 与可访问名称，并通过 inert 等方式限制背景交互。仅设置 ARIA 属性不会实现焦点限制。多层弹窗只让最上层响应 Esc，关闭一层后将焦点恢复到下层合适位置；打开时锁定 body 滚动，且要在多个弹窗叠加时用引用计数正确恢复滚动条；点击遮罩是否关闭要可配置。
 - 第四是 API 设计：声明式用 visible 或 modelValue 加事件，命令式提供 show、confirm 这类静态方法返回 Promise，方便链式调用；还要支持标题、内容插槽、自定义页脚、宽度、是否销毁（destroyOnClose）、挂载容器等配置。
 - 第五是工程细节：用 Suspense 或懒加载减小包体、支持服务端渲染避免 document 未定义、注意 z-index 冲突和嵌套弹窗的层级管理。
 
@@ -2081,7 +2038,7 @@ JS 的内存管理是自动的，分三个阶段：分配、使用、释放。
 
 ---
 
-## 79. Promise.all、race、allSettled 和 any 的行为及使用场景有什么区别？
+## 78. Promise.all、race、allSettled 和 any 的行为及使用场景有什么区别？
 
 > 原题 ID：`q2642`
 
@@ -2095,23 +2052,22 @@ JS 的内存管理是自动的，分三个阶段：分配、使用、释放。
 
 **参考回答**：
 
-四个方法的核心区别在于何时 resolve、何时 reject，以及是否短路。
+四种静态方法都接收可迭代对象，普通值也可参与。组合方法返回一个新的 Promise。下述行为假设输入能正常迭代，若迭代本身抛错，连 allSettled 也可能拒绝。
 
-- Promise.all：全部成功才成功，任意一个失败立即失败并短路；
-- 成功时返回值和输入顺序一致的数组（不是完成顺序），失败时返回第一个失败的原因；
-- 适合并发请求多个接口、全部拿到才渲染。
+- `all` 要求全部兑现，结果数组按输入顺序排列。任一项先被观察到拒绝，就用它的原因拒绝。适合页面必须同时取得用户与权限数据的场景。
+- `race` 采用最先敲定的一项，无论成功还是失败。适合给等待操作设置截止时间。
+- `allSettled` 等所有项敲定，按输入顺序返回每项的 status 和 value 或 reason。批量操作需要逐条报告成败时选它。
+- `any` 采用最先兑现的值。只有全部拒绝才以 AggregateError 拒绝，errors 按输入顺序收集失败原因。适合多个等价数据源中任选一个成功结果。
 
-要注意普通值可直接参与组合，thenable 则按其最终状态处理，传空数组会立即成功返回空数组。Promise.race：谁先敲定就跟着谁，不管是成功还是失败，第一个 settled 的结果决定整体结果；适合做超时控制（把业务请求和延时 reject 的 Promise 一起 race）。
+空输入时 all、allSettled 兑现为空数组，race 一直 pending，any 以 errors 为空的 AggregateError 拒绝。即使返回的 Promise 已敲定，then 回调也不会同步执行。短路只决定组合结果，停止其余请求要另行取消。
 
-Promise.allSettled：输入正常迭代时等所有项都敲定，即使其中有失败也会 fulfilled，返回值是每个元素带 status 的数组，成功是 fulfilled 带 value、失败是 rejected 带 reason；适合批量操作要统计成功失败明细的场景，比如批量提交、批量删除。Promise.any：只要有一个成功就成功并返回第一个成功的值，全部失败才 reject，且 reject 的是一个 AggregateError，里面 errors 数组收集了所有失败原因；适合多个镜像源、多个候选接口只要一个能用的场景，这也是 ES2021 新增的。
+若把 race 用于超时重试，每次尝试使用新的 AbortController，在 finally 中清除计时器，并限制总截止时间和次数。写入请求超时可能只是回执丢失，重试前先查结果或确认服务端支持幂等。
 
-all 和 race 属于 ES2015，allSettled 属于 ES2020。空数组时 all 与 allSettled 都兑现为 []，race 一直 pending，any 以 errors 为空的 AggregateError 拒绝。传入 null 等不可迭代值时，四个方法都返回以 TypeError 拒绝的 Promise。另外这四个方法都接收可迭代对象，内部都会 Promise.resolve 包装每一项。
-
-**常见追问**：那手写 Promise.all 需要注意哪些点？
+**常见追问**：两个镜像请求按相反顺序失败，any 的 errors 和 allSettled 的结果各按什么顺序排列？
 
 ---
 
-## 80. 如何根据受校验的 Schema 将结构化描述安全地渲染为组件树？
+## 79. 如何根据受校验的 Schema 将结构化描述安全地渲染为组件树？
 
 > 原题 ID：`q2654`
 
@@ -2132,13 +2088,13 @@ all 和 race 属于 ES2015，allSettled 属于 ES2020。空数组时 all 与 all
 - 第三，递归渲染：写一个渲染器，根据 type 从注册表取组件，仅传白名单 props，做类型检查和默认值填充。链接与图片地址先用 URL 解析，再校验协议和目标域名白名单，例如仅允许可信 HTTPS 来源。校验完成后再递归处理 children 作为插槽或子节点；对未知 type 或校验失败渲染兜底组件并上报。
 - 第四，状态与事件回填：模型给的往往只是初始展示结构，真正的交互需要绑定业务状态和事件处理函数，常见做法是把渲染器的上下文（当前会话、表单值、API 调用能力）通过 Context 或 provide 注入，组件里通过约定的 key 引用；事件则通过动作描述（如 action 为调用某接口或设置某字段）映射到预注册的处理器，而不是让模型直接生成函数。
 
-工程上还要考虑：渲染结果的安全净化（防 XSS）、流式渲染时的增量更新、以及同一份 schema 的顺序稳定（用稳定 key 避免重渲染）。
+工程上还要考虑：渲染结果的安全净化（防 XSS）、流式渲染时的增量更新、以及同级节点身份（用稳定唯一的 key 帮助复用，展示顺序仍由 children 决定）。涉及业务写入时，还要由可信服务校验参数和权限，不能把动作已注册视为用户已获授权。
 
 **常见追问**：那模型输出的结构不合法或者引用了不存在的组件，你会怎么处理？
 
 ---
 
-## 81. 前端框架如何把组件描述渲染并提交到真实 DOM？
+## 80. 前端框架如何把组件描述渲染并提交到真实 DOM？
 
 > 原题 ID：`q2664`
 
@@ -2162,7 +2118,7 @@ all 和 race 属于 ES2015，allSettled 属于 ES2020。空数组时 all 与 all
 
 ---
 
-## 82. 低代码平台如何用 JSON Schema 定义组件间的数据与事件联动？
+## 81. 低代码平台如何用 JSON Schema 定义组件间的数据与事件联动？
 
 > 原题 ID：`q2666`
 
@@ -2189,7 +2145,7 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 ---
 
-## 83. 低代码编辑器如何实现组件拖拽、边界检测、吸附与自动落位？
+## 82. 低代码编辑器如何实现组件拖拽、边界检测、吸附与自动落位？
 
 > 原题 ID：`q2688`
 
@@ -2214,42 +2170,31 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 ---
 
-## 84. 在ES6，let 和 const 有什么区别？
+## 83. 循环中何时能用 const，何时要用 let？为什么 for...of 每轮可以绑定不同值？
 
 > 原题 ID：`q2690`
 
 **高频程度**：★★★★
 
-**考察点**：考察块级作用域声明与 var 的差异，以及 const 绑定不可变的语义。
+**考察点**：考察块级绑定、逐轮初始化与循环更新表达式的区别。
 
 **回答框架**：
 
-1) 初始化和重新赋值要求；2) 都是块级作用域、都有暂时性死区；3) const 只锁绑定不锁值；4) 与 var 的提升和重复声明差异。
+区分普通声明、传统计数循环和 for...of，再用闭包判断每轮保存的绑定。
 
 **参考回答**：
 
-两者都是 ES6 引入的块级作用域声明，用来替代 var 的函数作用域和变量提升问题。区别主要有三点：
+let 和 const 都有块级作用域与暂时性死区。普通 const 声明需要初值，之后不能对同一绑定重新赋值。let 允许重新赋值，执行到无初值的声明时初始化为 undefined。
 
-- 第一，初始化要求，普通 const 声明必须赋初值。执行到 let x 声明时 x 才初始化为 undefined，在此之前仍处于 TDZ；
-- 第二，重新赋值，let 允许后续重新赋值，const 不允许对绑定重新赋值，否则抛 TypeError；
-- 第三，语义上 let 表示变量、const 表示常量引用，工程里默认用 const、需要重新赋值时才用 let，能减少意外修改。
+在 `for (let i = 0; i < 3; i++)` 中，更新表达式需要改写 i。换成 const 后第一次执行 i++ 就会抛 TypeError。循环头声明的 let 会为迭代建立独立绑定，因此把 `() => i` 依次存入数组，结束后再调用会分别得到 0、1、2。
 
-通俗类比：let 像一个可换内容的盒子，const 像把盒子焊死在某个位置，盒子本身不能换，但盒子里的东西（对象属性、数组元素）还能改。Object.freeze 也只做浅冻结，未冻结的嵌套对象仍可修改。
+`for (const item of items)` 每轮用当前项初始化一个新绑定，下一轮无需给旧绑定赋值。循环体内不可重新给 item 赋值，但若它指向可变对象，仍可修改其属性。若改用循环外声明的同一个 let 变量接收每轮值，闭包会共享该绑定。
 
-两者还有几个共同点，也是相对 var 的改进：
-
-- 都是块级作用域，只在最近的 {} 内有效，适合循环和条件分支；
-- 都存在暂时性死区（TDZ），声明前访问会抛 ReferenceError，不像 var 那样提升为 undefined；
-- 都不允许在同一作用域重复声明；
-- 在全局作用域下也不会挂到 window 上。
-
-另外要注意循环里用 let 会为每次迭代创建独立绑定，所以能正确配合闭包，这是经典面试点。
-
-**常见追问**：那 for 循环里用 let 和 var 声明 i，配合 setTimeout 输出有什么差别？
+**常见追问**：把循环头中的 let i 挪到循环外声明，循环结束后各个回调读到什么？
 
 ---
 
-## 85. 低代码项目里，在线 js 开发是怎么实现的？
+## 84. 低代码平台如何实现在线 JavaScript 编辑、预览和版本发布？
 
 > 原题 ID：`q2692`
 
@@ -2259,23 +2204,21 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 **回答框架**：
 
-分开在线编辑、构建、运行时隔离、最小权限桥接和发布治理。
+统一脚本输入输出契约，连接编辑器与构建服务，再讲预览权限、错误定位和发布回滚。
 
 **参考回答**：
 
-在线编辑器负责补全、类型声明、静态诊断和版本管理。保存时记录源码、依赖版本和编译结果，预览与正式发布分开，限制可导入的依赖并支持回滚。转译、语法检查均不能证明代码安全。
+先约定脚本入口、输入数据和可调用的宿主 API，按版本生成类型声明。编辑器依据声明提供补全和参数提示，在后台执行语法检查与静态诊断。保存草稿时记录源代码、依赖清单和版本，构建服务校验允许使用的依赖，转译后生成固定版本产物和源码映射。
 
-**浏览器侧**  不可信内容可放在独立来源的受限 iframe 中，只启用确实需要的 sandbox 能力。避免让同源脚本同时获得脚本执行和恢复同源权限。由宿主通过受控消息接口提供有限能力，校验来源、发送窗口、消息结构和权限。若沙箱使用不透明来源，不能只依赖 origin 字符串，应使用受控通道和实例绑定。不给脚本直接访问宿主凭据或任意网络请求的能力。
+预览使用独立数据快照和受限执行环境，只通过受控接口读取必要数据。对保存、通知等有副作用的动作提供模拟实现，避免预览误写线上数据。运行错误带上脚本版本和调用位置，通过源码映射定位到编辑器行列。每次重跑释放上一次的订阅和资源，忽略迟到结果。
 
-**服务端**  Node.js 的 vm 只提供运行上下文，不是运行不可信脚本的安全边界。按风险选择受限解释器、独立低权限进程、加固容器或微虚拟机，限制网络、文件、系统调用、CPU、内存、执行时间和输出大小。敏感操作经服务端逐次鉴权，超时可强制终止，记录审计信息。
+发布前按真实运行时版本做契约测试、权限检查和审核。页面绑定通过验证的产物版本，先灰度再放量，失败时回切旧版本。类型检查和构建成功不证明脚本安全，正式运行仍需执行隔离、资源限制和服务端授权。
 
-界面联动可在前端完成，涉及持久数据及业务授权的操作由后端把关。上线前验证越权拒绝、资源耗尽时的隔离和失败恢复。
-
-**常见追问**：那你会把脚本放前端沙箱跑还是服务端跑？各自的取舍是什么？
+**常见追问**：预览能运行，发布后却提示宿主方法不存在，怎样核对类型声明、脚本产物和运行时版本？
 
 ---
 
-## 86. 在线 JS 代码如何保证安全性？
+## 85. 在线 JS 代码如何保证安全性？
 
 > 原题 ID：`q2693`
 
@@ -2285,7 +2228,7 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 **回答框架**：
 
-先定义信任边界，再限制脚本的宿主能力、网络和资源。
+明确不可信代码能接触的资源，划分执行环境和通信权限，再限制资源消耗并设计终止与清理机制。
 
 **参考回答**：
 
@@ -2299,7 +2242,7 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 ---
 
-## 87. 页面加载时如何减少布局抖动（CLS）？
+## 86. 页面加载时如何减少布局抖动（CLS）？
 
 > 原题 ID：`q2694`
 
@@ -2309,7 +2252,7 @@ JSON Schema 用来约束联动规则 DSL 的字段、类型和枚举范围。平
 
 **回答框架**：
 
-预留布局空间，减少字体替换和异步内容插入引发的非预期位移。
+先用性能记录定位发生位移的元素和原因，再按图片尺寸、字体和动态内容处理，最后复测真实页面。
 
 **参考回答**：
 
@@ -2323,7 +2266,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 ---
 
-## 88. 低代码平台，前后端是怎么分工的？
+## 87. 低代码平台，前后端是怎么分工的？
 
 > 原题 ID：`q2698`
 
@@ -2357,7 +2300,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 ---
 
-## 89. 如何从边界、构建、测试和版本治理设计一套前端组件库？
+## 88. 如何从边界、构建、测试和版本治理设计一套前端组件库？
 
 > 原题 ID：`q2702`
 
@@ -2376,7 +2319,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 - 第一，需求盘点，统计多个项目里重复出现的组件，确定边界，避免把业务逻辑塞进通用库，通用库只保留无业务耦合的能力，业务组件放到上层包。
 - 第二，技术选型，确定框架、样式方案（CSS 变量、CSS-in-JS、Tailwind）、构建工具（Vite 库模式、Rollup、tsup），优先输出 ESM，按消费环境补 CJS，只有直接用 script 接入时才考虑 UMD。框架依赖放入 peerDependencies，构建时设为 external，避免重复打包。生成 .d.ts，在 exports 对应条件分支中将 types 放在匹配的运行时条件之前。按组件导出子路径和独立 CSS，保留全量样式入口，并在 sideEffects 中标记样式文件以免被误删。
 - 第三，开发与文档，用 Storybook 或自研文档站做组件预览和 API 文档，属性表从 TS 类型或 props 描述自动生成，配可交互示例。
-- 第四，测试，单元测试用 Vitest 加 Testing Library，视觉回归用 Chromatic 或 Playwright 截图对比，交互和可访问性用 axe 扫描。
+- 第四，测试，单元测试用 Vitest 加 Testing Library，视觉回归用 Chromatic 或 Playwright 截图对比，用交互测试覆盖键盘操作和焦点恢复，结合 axe 扫描与人工读屏检查评估可访问性。
 - 第五，发布与治理，遵循 SemVer 语义化版本，多包可用 pnpm workspaces 组织依赖，配合 Changesets 管理版本与 changelog，破坏性变更要出迁移指南和 codemod；同时配 CI 做 lint、构建、测试、发布校验，并在 npm 或私有源上做权限和审计。
 - 第六，运营，收集使用反馈、统计组件引用率，定期淘汰废弃组件。
 
@@ -2384,7 +2327,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 ---
 
-## 90. JS内存泄漏有哪些情况？
+## 89. JS内存泄漏有哪些情况？
 
 > 原题 ID：`q2711`
 
@@ -2411,7 +2354,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 ---
 
-## 91. 前端如何处理敏感数据？加密、脱敏与访问控制的边界是什么？
+## 90. 前端如何处理敏感数据？加密、脱敏与访问控制的边界是什么？
 
 > 原题 ID：`q2712`
 
@@ -2421,7 +2364,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 **回答框架**：
 
-按数据最小化、传输保护、展示脱敏与服务端授权分清边界。
+从接口返回到展示、缓存和日志追踪敏感字段，分别说明数据最小化、授权校验和脱敏的责任边界。
 
 **参考回答**：
 
@@ -2435,7 +2378,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 ---
 
-## 92. 在 Vue 里面挂载全局方法？
+## 91. Vue 2 和 Vue 3 怎样注册全局方法？setup 中怎样访问相同能力？
 
 > 原题 ID：`q2713`
 
@@ -2451,7 +2394,7 @@ CLS 衡量可见元素的非预期布局偏移，按会话窗口累积并取最�
 
 所谓全局方法，就是希望在每个组件里都能直接调用、不用反复 import 的函数，比如 $http、$formatDate、$message。Vue2 的做法是挂在 Vue.prototype 上，因为组件实例的原型链最终指向 Vue.prototype，所以所有实例都能通过 this.$xxx 访问。
 
-Vue3 取消了全局 Vue 对象，改成挂在 app.config.globalProperties 上，写法是 app.config.globalProperties.$formatDate = fn，组件里在 Options API 中仍可用 this.$formatDate 访问；模板中也可以直接调用 $formatDate(value)。<script setup> 的脚本逻辑没有组件 this，可直接 import 或通过 inject 获取。
+Vue3 取消了全局 Vue 对象，改成挂在 app.config.globalProperties 上，写法是 app.config.globalProperties.$formatDate = fn，组件里在 Options API 中仍可用 this.$formatDate 访问；模板中也可以直接调用 $formatDate(value)。<script setup> 的脚本逻辑没有组件 this，可直接 import。若要使用 inject，需要另外通过 app.provide 或祖先组件 provide 提供同一个函数，单独设置 globalProperties 不会自动注册注入值。
 
 TypeScript 下还要用 declare module 给 ComponentCustomProperties 补充类型，否则没有提示。这种方式的缺点比较明显：
 
@@ -2470,7 +2413,7 @@ TypeScript 下还要用 declare module 给 ComponentCustomProperties 补充类�
 
 ---
 
-## 93. 自己有对 webpack 了解吗？ webpack的整体流程？
+## 92. 自己有对 webpack 了解吗？ webpack的整体流程？
 
 > 原题 ID：`q2720`
 
@@ -2496,7 +2439,7 @@ Compiler 的 emit 在写出前触发，产物写入 output.path 对应的输出�
 
 ---
 
-## 94. 画布区里的组件是 自由布局吗？
+## 93. 画布区里的组件是 自由布局吗？
 
 > 原题 ID：`q2721`
 
@@ -2530,7 +2473,7 @@ Compiler 的 emit 在写出前触发，产物写入 output.path 对应的输出�
 
 ---
 
-## 95. 讲一下低代码这个系统是怎么设计、怎么实现的？在实现上有哪些难度啊？
+## 94. 讲一下低代码这个系统是怎么设计、怎么实现的？在实现上有哪些难度啊？
 
 > 原题 ID：`q2729`
 
@@ -2564,31 +2507,31 @@ Compiler 的 emit 在写出前触发，产物写入 output.path 对应的输出�
 
 ---
 
-## 96. 自定义组件它的渲染的流程是什么？我不太想问这个过程？
+## 95. 自定义组件重新渲染时，React 和 Vue 如何决定保留还是重置局部状态？
 
 > 原题 ID：`q2737`
 
 **高频程度**：★★★
 
-**考察点**：分别解释 React 与 Vue 3 从组件定义到真实 DOM 的渲染与更新。
+**考察点**：考察组件类型、树中位置、同级 key 和局部状态的关系。
 
 **回答框架**：
 
-分别解释 React 与 Vue 3 从组件定义到真实 DOM 的渲染与更新。
+先区分重新执行渲染和重新挂载，再对比同一位置更新、切换身份和列表重排。
 
 **参考回答**：
 
-以下讨论框架组件。React 函数组件接收 props 并执行函数得到元素描述，函数组件没有类组件那样的 this 实例。渲染阶段借助 Fiber 组织工作，协调新旧子树。在相应并发模式下部分渲染工作可以被暂停或重做。提交阶段落实 DOM 变化与引用，随后按规则执行副作用。
+以用户编辑器为例。父级把 userId 从 A 改成 B，若仍在同一位置渲染同类型组件且 key 不变，React 通常保留其 Hook 状态，Vue 通常复用组件实例。渲染函数可以再次执行，输入草稿却仍来自 A，不能把 props 更新当成重新初始化。
 
-Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻辑，渲染副作用生成 VNode 并追踪依赖。首次挂载创建 DOM，后续依赖变化后排队合并更新，再做 patch。编译时可用静态提升和动态标记减少比较量。常规同步 patch 不应与 React 的可中断渲染混为一谈。
+如果业务要求切换用户就丢弃旧草稿，可把 userId 设为组件的 key。在普通未缓存场景中，身份变化会让旧组件卸载、新组件挂载，局部状态随之重置。若需保留每位用户的草稿，应按用户 ID 提升保存，再按当前 ID 读取。
 
-两者更新时都需要判断身份与复用条件，最终布局和绘制由浏览器完成。
+列表重排时，稳定且同级唯一的 key 帮助框架跟踪原来的项目。用数组下标容易让旧状态留在错误的行。key 的匹配受父级边界和组件类型限制，不能保证跨父级复用，也不能阻止组件再次执行渲染逻辑。
 
-**常见追问**：组件函数重新运行为什么不代表对应的 DOM 一定会被替换？
+**常见追问**：切换用户要重置编辑器，却希望保留工具栏状态，应把 key 放在哪一层？
 
 ---
 
-## 97. 低代码平台最大的工程痛点是什么？现有方案如何缓解？
+## 96. 低代码平台最大的工程痛点是什么？现有方案如何缓解？
 
 > 原题 ID：`q2739`
 
@@ -2612,7 +2555,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 98. 你这个低代码平台的组件是动态加载的吗？整体打包的？
+## 97. 低代码组件什么时候随应用打包，什么时候按需加载或独立发布？
 
 > 原题 ID：`q2742`
 
@@ -2622,13 +2565,13 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **回答框架**：
 
-1) 主流做法是动态加载而非整体打包；2) 组件独立发布，运行时按 Schema 用到的组件按需拉取；3) 常见方案：动态 import、Module Federation、script 加载 UMD；4) 权衡首屏体积、版本一致性与缓存。
+先看物料规模与发布频率，再区分本地分包和远程注册，最后处理依赖、版本与失败回退。
 
 **参考回答**：
 
-低代码平台的核心是让用户通过拖拽配置生成页面，组件库往往很大，几十甚至上百个组件。如果整体打包进主应用，会导致首屏加载慢、更新要整包发版、也无法支持第三方物料接入。
+低代码平台的核心是让用户通过拖拽配置生成页面，组件库往往很大，几十甚至上百个组件。少量基础组件可以随主应用构建，第三方组件也可在构建时接入。若把全部低频组件塞进首屏包，可能增加下载和执行成本，更新物料通常还要重发应用。
 
-所以主流做法是动态加载。具体是：组件以独立模块形式发布，比如 UMD 或 ESM 包，平台在运行时根据页面 Schema 里实际用到的组件列表，用动态 import 或加载远程脚本来获取。常见加载方式有四种：
+低频组件可按需加载。本地动态导入能拆分加载时机，若还要独立发布，则需额外的远程模块或物料注册机制。具体是：组件以独立模块形式发布，比如 UMD 或 ESM 包，平台在运行时根据页面 Schema 里实际用到的组件列表，用动态 import 或加载远程脚本来获取。常见加载方式有四种：
 
 - 一是基于构建工具的 dynamic import 加代码分割，产物按组件分 chunk，运行时按需请求；
 - 二是基于 SystemJS 或 Module Federation 的远程模块，每个物料是独立构建和部署的子应用，主应用在运行时远程加载并共享公共依赖，版本可以独立演进；
@@ -2646,7 +2589,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 99. 就你不可能直接使用原生DOM进行操作把？总归是有一些封装的吧？代码是怎么组成的？拖拽这个能力作为一个比较独立的功能，你们没有任何封装？
+## 98. 低代码编辑器如何封装可复用的拖拽能力，划分 DOM 操作、状态与业务逻辑？
 
 > 原题 ID：`q2748`
 
@@ -2660,7 +2603,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **参考回答**：
 
-确实不会直接裸操作原生 DOM，而是通过分层封装。先说不裸操作的原因：直接 querySelector 加 addEventListener 会导致状态与视图不同步、事件监听泄漏、逻辑无法复用、难以单测、跨框架迁移成本高。现代前端用声明式框架把状态到视图的映射交给运行时，DOM 操作被收敛到框架内部以及少量 ref、指令里，只有第三方库初始化、Canvas 绘制、尺寸测量这类场景才直接碰 DOM。
+我会把 DOM 读写和事件订阅封装在独立层。若各业务组件分别查询和修改节点，且缺少明确的清理时机，容易导致状态与视图不同步、事件监听泄漏、逻辑无法复用、难以单测、跨框架迁移成本高。现代前端用声明式框架把状态到视图的映射交给运行时，DOM 操作被收敛到框架内部以及少量 ref、指令里，只有第三方库初始化、Canvas 绘制、尺寸测量这类场景才直接碰 DOM。
 
 **代码的四个层次**
 
@@ -2687,7 +2630,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 100. 低代码平台如何管理大量页面并支持设计态与运行态？
+## 99. 低代码平台如何管理大量页面并支持设计态与运行态？
 
 > 原题 ID：`q2750`
 
@@ -2717,7 +2660,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 101. 低代码平台通常交付哪些产物？如何从 Schema 生成可运行页面？
+## 100. 低代码平台通常交付哪些产物？如何从 Schema 生成可运行页面？
 
 > 原题 ID：`q2752`
 
@@ -2727,7 +2670,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **回答框架**：
 
-从版本化 Schema 解释低代码平台的交付物和两种页面生成路径。
+列出组件、页面描述和发布产物，沿一次渲染解释组件查找、属性绑定、事件注册和版本校验。
 
 **参考回答**：
 
@@ -2741,7 +2684,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 102. 低代码画布中组件宽高如何记录？应选择 px、百分比还是相对单位？
+## 101. 低代码画布中组件宽高如何记录？应选择 px、百分比还是相对单位？
 
 > 原题 ID：`q2754`
 
@@ -2751,7 +2694,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **回答框架**：
 
-区分设计坐标、缩放后的 CSS 像素和设备像素，并保存可响应的布局意图。
+先区分画布坐标和运行时容器，再比较不同尺寸单位在缩放、嵌套和窗口变化下的表现。
 
 **参考回答**：
 
@@ -2765,7 +2708,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 103. 有没有说一些 解耦方面的 或者说是 复用方面的 做得比较好的组件 可以讲一下？
+## 102. 有没有说一些 解耦方面的 或者说是 复用方面的 做得比较好的组件 可以讲一下？
 
 > 原题 ID：`q2761`
 
@@ -2793,7 +2736,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 104. React 在什么情况下更新虚拟 DOM 树？render 阶段如何工作？
+## 103. React 在什么情况下更新虚拟 DOM 树？render 阶段如何工作？
 
 > 原题 ID：`q2768`
 
@@ -2814,11 +2757,13 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 - 第三，render 阶段：React 从根开始遍历 Fiber，结合本次优先级及自身和子树的待处理更新决定能否跳过（bailout）。有时只需继续进入相关子树，根组件函数无需重跑。受影响的组件返回新的 React Element，与 current 树中的子 Fiber 协调，在 workInProgress 树记录变更，通过 type 和 key 判断节点是复用、更新还是新建删除，这一步是纯计算、不产生副作用、可以中断。
 - 第四，commit 阶段：把 diff 结果一次性写入真实 DOM，包括属性更新、节点增删移动，然后按顺序执行副作用清理与回调，比如 useLayoutEffect 在浏览器绘制前同步执行、useEffect 通常在绘制后执行，交互触发时也可能提前。需要说明的是，render 不等于重建整棵树：只要父组件状态变了，React 默认会递归渲染子组件，所以要用 React.memo、useMemo、useCallback 控制传播范围；Vue 会追踪渲染依赖，父级传入新对象引用等 prop 变化同样能触发子组件更新。
 
+Fiber 让渲染工作可以按单元推进。概念上沿 child 向下处理，完成节点后找 sibling，没有兄弟就沿 return 回到父级继续完成工作。遍历的是内部工作树，真实 DOM 修改集中到提交阶段。并发渲染可以在工作单元之间让出主线程、重做或丢弃未提交工作，因此渲染函数应保持纯净。
+
 **常见追问**：那 React 的批处理在什么情况下会失效？
 
 ---
 
-## 105. 低代码组件资源中心如何管理组件版本、依赖和兼容性？
+## 104. 低代码组件资源中心如何管理组件版本、依赖和兼容性？
 
 > 原题 ID：`q2774`
 
@@ -2828,7 +2773,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **回答框架**：
 
-用不可变版本、依赖解析与升级验证管理低代码组件资源。
+描述组件发布时的元数据与依赖约束，再用一次不兼容升级说明如何锁定版本、迁移和回退。
 
 **参考回答**：
 
@@ -2842,7 +2787,7 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 ---
 
-## 106. 低代码平台支持同一组件的多个版本时，组件数据也要按版本隔离吗？
+## 105. 低代码平台支持同一组件的多个版本时，组件数据也要按版本隔离吗？
 
 > 原题 ID：`q2775`
 
@@ -2870,13 +2815,13 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 - 第一，按实例隔离，每个组件实例独立持有状态，这是最自然的，跨实例不共享；
 - 第二，按版本加命名空间，把持久化数据或 store 的 key 加上版本前缀，比如 userForm.v2，代价是数据迁移要处理；
 - 第三，做数据 schema 版本与迁移函数，在读取旧数据时升级到当前结构，写入时统一为新结构，这是长期方案；
-- 第四，如果确实需要版本间独立，就用独立的 store 实例或 iframe 隔离，避免互相影响。结论是：组件代码可以多版本共存，但数据要做统一契约，靠 schema 版本而不是组件版本来管理，这样才能在不破坏老版本的前提下平滑演进。
+- 第四，如果确实需要版本间独立，可按版本创建独立 store。iframe 可分开脚本全局环境，但同源且处于同一存储分区的页面仍可共享 localStorage 等数据，持久化键也要隔离。结论是：组件代码可以多版本共存，但数据要做统一契约，靠 schema 版本而不是组件版本来管理，这样才能在不破坏老版本的前提下平滑演进。
 
 **常见追问**：那数据 schema 升级时，历史数据怎么迁移？在线迁移还是懒迁移？
 
 ---
 
-## 107. 低代码平台的编辑态与预览态有哪些差异？如何共享 Schema 与渲染逻辑？
+## 106. 低代码平台的编辑态与预览态有哪些差异？如何共享 Schema 与渲染逻辑？
 
 > 原题 ID：`q2782`
 
@@ -2899,13 +2844,13 @@ Vue 3 把模板编译成渲染函数，组件实例运行 setup 等初始化逻�
 
 **共享 Schema 与渲染逻辑**
 
-Schema 只记录业务组件、布局、数据绑定和动作声明。选中态、拖拽坐标与辅助线放在独立编辑器状态里。两种模式共用组件注册表、递归渲染器、主题变量和基础样式，通过 mode 切换交互。编辑时由 Wrapper 或 Overlay 提供选中框和手柄，拦截点击以免误触提交、跳转等动作。预览时移除增强层，使用同一份 Schema 快照恢复实际事件绑定。
+Schema 只记录业务组件、布局、数据绑定和动作声明。选中态、拖拽坐标与辅助线放在独立编辑器状态里。两种模式共用组件注册表、递归渲染器、主题变量和基础样式，通过 mode 切换交互。编辑时由 Wrapper 或 Overlay 提供选中框和手柄，拦截点击以免误触提交、跳转等动作。预览时移除增强层，使用同一份 Schema 快照恢复事件绑定。对提交、支付、通知等操作使用测试数据源或模拟动作，服务端也要限制预览身份的权限，防止误写生产数据。
 
 **常见追问**：那预览态和真实线上运行的差异怎么保证最小？
 
 ---
 
-## 108. 编辑态的时候，比如说左侧肯定会有一些组件，拖拽的时候会拖入到画布区，你们是怎么渲染出来的？比如用iframe 还是直接渲染出来的？
+## 107. 低代码画布拖入组件后，怎样在 iframe、同文档 DOM 和 Canvas 渲染之间选择？
 
 > 原题 ID：`q2783`
 
@@ -2915,15 +2860,15 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 
 **回答框架**：
 
-1) iframe 渲染：隔离性最好，需 postMessage 通信，可模拟真实环境；2) 同文档直接渲染：实现简单、性能好，但样式与事件容易互相污染；3) Canvas 或虚拟渲染：性能好但开发成本高；4) 选型依据与混合方案。
+比较文档环境、坐标通信与交互成本，再根据预览保真度、物料信任和实测性能选型。
 
 **参考回答**：
 
 可视化编辑器的画布渲染方案主要有三类。
 
-- 第一，iframe 渲染：画布是一个独立的 iframe，内部加载一份运行时页面，编辑器通过 postMessage 与 iframe 通信。拖拽时编辑器把 Schema 发给 iframe，iframe 内部用同一套渲染器渲染成真实 DOM。优点是天然隔离，样式和 JS 作用域不会互相污染，还能完整模拟真实页面环境（媒体查询、响应式、第三方库、甚至 SSR 环境），预览和真实线上一致性最好；缺点是通信是异步的需要序列化，编辑器和画布之间做选中、悬浮、拖拽高亮这类高频交互时延迟明显，调试也更麻烦，同时要考虑 iframe 内的滚动、缩放、坐标换算和跨域问题。拖动时可在 iframe 上方铺透明遮罩统一接收指针事件，扣除 iframe 的视口偏移和边框，按缩放比例逆变换，再加内部滚动量得到文档坐标。跨域时由两端校验 postMessage 的来源和内容。
+- 第一，iframe 渲染：画布是一个独立的 iframe，内部加载一份运行时页面，编辑器通过 postMessage 与 iframe 通信。拖拽时编辑器把 Schema 发给 iframe，iframe 内部用同一套渲染器渲染成真实 DOM。优点是文档和样式环境独立，便于在不同视口测试媒体查询和第三方库。同源窗口仍可相互访问，处理不可信物料时需另设来源与沙箱限制。验证 SSR 要实际请求服务端渲染页面并检查激活过程；缺点是通信是异步的需要序列化，编辑器和画布之间做选中、悬浮、拖拽高亮这类高频交互时延迟明显，调试也更麻烦，同时要考虑 iframe 内的滚动、缩放、坐标换算和跨域问题。拖动时可在 iframe 上方铺透明遮罩统一接收指针事件，扣除 iframe 的视口偏移和边框，按缩放比例逆变换，再加内部滚动量得到文档坐标。跨域时由两端校验 postMessage 的来源和内容。
 - 第二，同文档直接渲染：把组件直接渲染在编辑器的主文档里，用绝对定位摆放在画布容器中。优点是实现简单、交互直接、性能好、选中和拖拽都容易做；缺点是样式容易互相污染，业务组件的全局样式、z-index、transform 可能影响编辑器 UI，编辑器的辅助样式也可能影响组件，所以通常要给画布加 CSS 作用域或 Shadow DOM 隔离，并且要小心组件里对 window、document 的依赖。Shadow DOM 仍可继承字体、颜色和 CSS 自定义属性。Portal 若挂到外部 body 会离开样式作用域，可改挂到影子根内的专用容器。
-- 第三，Canvas 或虚拟渲染：只把结果绘制出来，性能好、隔离彻底，但组件必须是可序列化的描述且不支持真实交互，工作量很大，一般只用于纯展示型设计器。
+- 第三，Canvas 或虚拟渲染：只把结果绘制出来，适合大量自绘图元。可用命中检测和事件分发支持交互，但文本编辑、焦点和无障碍往往要另行实现或叠加 DOM。绘制本身不提供脚本安全隔离。
 
 实际工程里常见的是混合方案：编辑态用同文档渲染加作用域隔离保证交互体验，预览态和最终运行用 iframe 保证一致性；或者干脆全流程用 iframe，把高频交互也走 postMessage 加批量合并优化。
 
@@ -2933,7 +2878,7 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 
 ---
 
-## 109. 脚手架工具可以简单介绍一下吗？专门对外的一个组件库开发脚手架？
+## 108. 脚手架工具可以简单介绍一下吗？专门对外的一个组件库开发脚手架？
 
 > 原题 ID：`q2785`
 
@@ -2960,7 +2905,7 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 
 ---
 
-## 110. 低代码组件开发完成后，交付给平台的产物包包含哪些内容？
+## 109. 低代码组件开发完成后，交付给平台的产物包包含哪些内容？
 
 > 原题 ID：`q2786`
 
@@ -2992,7 +2937,7 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 
 ---
 
-## 111. React 和 Vue 中哪些变化会触发组件重新渲染？重渲染一定会改动 DOM 吗？
+## 110. React 和 Vue 中哪些变化会触发组件重新渲染？重渲染一定会改动 DOM 吗？
 
 > 原题 ID：`q2803`
 
@@ -3014,13 +2959,15 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 - 第四，强制更新：React 的 forceUpdate，或者故意改一个 state 计数来触发刷新；Vue 里不常见，因为数据驱动是自动的。
 - 第五，外部驱动：外部状态库（Redux、MobX、Zustand）通知订阅组件，或者路由、事件总线、全局 store 变化引起更新。理解触发条件是性能优化的基础：React 里主要是缩小更新传播范围（memo、拆分组件、状态下沉），Vue 里主要是避免在模板里读取不必要的响应式数据、用 shallowRef 处理大对象。
 
+重新渲染并不一定修改真实 DOM。例如模板只展示计数的奇偶性，计数从 1 变成 3 时，即使渲染逻辑重新执行，输出文字仍相同，框架可以跳过这次文本写入。
+
 同一轮修改常会合并。Vue 调度器会对组件更新任务去重。React 17 默认主要在 React 事件中批处理，React 18 使用 createRoot 后扩展到 Promise、定时器和原生事件。必须同步读取更新后的 DOM 时可谨慎使用 flushSync，不能据此保证固定渲染次数。
 
 **常见追问**：那 React.memo 为什么有时候看起来没生效？
 
 ---
 
-## 112. 服务端要做什么处理，达成生成 DOM 结构的目的？
+## 111. SSR 服务端如何按路由准备数据，输出 HTML 字符串或流并支持客户端激活？
 
 > 原题 ID：`q2804`
 
@@ -3030,22 +2977,22 @@ Schema 只记录业务组件、布局、数据绑定和动作声明。选中态�
 
 **回答框架**：
 
-1) 路由匹配找到对应页面；2) 渲染前完成数据预取，避免渲染空状态；3) 用框架的 SSR 能力把组件树渲染成 HTML 字符串或流；4) 同时注入状态快照供客户端 hydration，注意同构约束与性能。
+匹配路由并隔离请求，区分关键数据和可延迟内容，再讨论 HTML 输出、状态序列化和激活。
 
 **参考回答**：
 
-这里的生成 DOM 结构本质就是 SSR 的目标：让浏览器拿到的响应体本身就是完整的 HTML 标签结构，浏览器解析 HTML 时自然构建出 DOM 树，不需要等 JS 执行就能看到首屏内容。服务端要做几步。
+SSR 服务端输出 HTML 字符串或流，由浏览器解析形成 DOM。已返回的首屏内容无需等待整个客户端应用启动。服务端要做几步。
 
 - 第一，路由匹配：根据请求 URL 找到对应页面或组件，通常用框架的路由在服务端做静态匹配（比如 Vue Router 的服务端匹配或 React Router 的静态路由）。
-- 第二，数据预取：在渲染之前把页面依赖的数据取好，包括接口调用、数据库查询和缓存读取，否则渲染出来的是空状态。这一步要注意按每个请求独立创建应用实例和 store，绝不能把状态存在模块级全局变量里，否则并发请求会互相污染。
-- 第三，组件渲染：用框架的 SSR 能力把组件树转成字符串，React 用 renderToString 或更高效的 renderToPipeableStream，Vue 3 用 renderToString，流式输出可用 pipeToNodeWritable 或 renderToWebStream。vue/server-renderer 的 ESM 构建不支持 renderToNodeStream。渲染过程中会执行组件的初始化逻辑，但浏览器专有 API（window、document）不可用，需要做同构兼容或只在挂载后执行。
+- 第二，数据预取：准备首屏所需的关键数据。整页字符串渲染常先等数据就绪。支持流式渲染及异步边界的框架可以先发送页面骨架与已就绪部分，再补入较慢区域。这一步要注意按每个请求独立创建应用实例和 store，绝不能把状态存在模块级全局变量里，否则并发请求会互相污染。
+- 第三，组件渲染：用框架的 SSR 能力把组件树转成字符串，React 用 renderToString 或在 Node 环境中使用 renderToPipeableStream，Vue 3 用 renderToString，流式输出可用 pipeToNodeWritable 或 renderToWebStream。vue/server-renderer 的 ESM 构建不支持 renderToNodeStream。渲染过程中会执行组件的初始化逻辑，但浏览器专有 API（window、document）不可用，需要做同构兼容或只在挂载后执行。
 - 第四，产出响应并注入状态：把渲染出的 HTML 拼进模板，同时把预取的数据序列化后通过 script 标签注入页面（只序列化可公开字段，在 HTML 的 application/json 脚本块中可用 `JSON.stringify(state).replace(/</g, '\\u003c')` 转义小于号，避免提前闭合 script），供客户端 hydration 时复用，避免客户端再请求一次造成不一致。此外还有几个工程要点：hydration 要求服务端和客户端渲染结果一致，React 18/19 遇到无法恢复的结构差异时可能放弃对应 Suspense 边界或根的激活，改用客户端渲染，属性差异不保证修补。Vue 3 会尝试修复差异，例如丢弃不匹配的节点再挂载，部分属性可能只做检查；服务端要加缓存（页面级或组件级）和降级策略，避免渲染失败导致整站 500；还要考虑流式渲染提升首字节时间、以及错误边界在服务端的行为。
 
 **常见追问**：那 SSR 时接口很慢，怎么避免拖垮首屏？
 
 ---
 
-## 113. nodejs 相较于其他的服务端，有什么优点吗？
+## 112. Node.js 作为 BFF 或 SSR 服务的优点和局限是什么？
 
 > 原题 ID：`q2805`
 
@@ -3063,20 +3010,20 @@ Node.js 不是一门语言，而是基于 Chrome V8 引擎的 JavaScript 运行�
 
 它和 Java、Go、Python 等传统服务端方案相比，优点主要体现在几方面。
 
-- 第一，非阻塞 I/O 加事件循环：传统多线程模型（比如早期 Java 的一请求一线程）每个连接占一个线程，线程上下文切换和内存开销大；Node 用单线程事件循环处理大量并发连接，网络套接字通常由操作系统事件通知机制配合 libuv 处理，异步文件操作和部分 DNS 查询等使用 libuv 线程池。JS 主线程串行执行回调，但进程内部还有其他线程，完成后通过回调或 Promise 继续处理，所以做 API 网关、BFF、实时推送这类 I/O 密集型场景时，可减少大量空闲连接占用的线程资源。
+- 第一，非阻塞 I/O 加事件循环：采用每个请求独占一个阻塞式系统线程的方案时，大量并发等待会带来线程资源开销。连接数并不必然等于工作线程数；Node 用单线程事件循环处理大量并发连接，网络套接字通常由操作系统事件通知机制配合 libuv 处理，异步文件操作和部分 DNS 查询等使用 libuv 线程池。JS 主线程串行执行回调，但进程内部还有其他线程，完成后通过回调或 Promise 继续处理，所以做 API 网关、BFF、实时推送这类 I/O 密集型场景时，可减少大量空闲连接占用的线程资源。
 - 第二，前后端统一技术栈：前后端都用 JavaScript 和 TypeScript，类型定义、校验逻辑、工具函数可以共享，SSR 和同构渲染天然可行，团队人力和协作成本更低，这也是 BFF 模式流行的重要原因。
-- 第三，生态与开发效率：npm 是最大的包生态，框架和工具链迭代快，启动快、部署简单，适合快速迭代的业务。
-- 第四，语言特性上，异步编程模型配合 async/await 写起来接近同步代码，流式处理（Stream）非常适合大文件、日志和 SSE 这类场景。当然也要讲局限：因为主线程只有一条，CPU 密集型任务（加密、图像处理、大数据计算）会阻塞整个事件循环，需要放到 Worker 线程、子进程或独立服务里；单个 JS 主线程不能并行执行多段 JS，除 Worker 外还可用 cluster 或 PM2 起多实例加负载均衡；另外回调时代留下的错误处理习惯和内存调优也要注意。
+- 第三，生态与开发效率：npm 提供了丰富的依赖包，框架和工具链迭代快，启动快、部署简单，适合快速迭代的业务。
+- 第四，语言特性上，异步编程模型配合 async/await 写起来接近同步代码，流式处理（Stream）非常适合大文件、日志和 SSE 这类场景。当然也要讲局限：因为主线程只有一条，在事件循环线程上长时间同步执行图像处理、大数据计算等任务会阻塞其他回调，需要放到 Worker 线程、子进程或独立服务里；单个 JS 主线程不能并行执行多段 JS，除 Worker 外还可用 cluster 或 PM2 起多实例加负载均衡；另外回调时代留下的错误处理习惯和内存调优也要注意。
 
 Go 通过 goroutine 和多核调度适合网关等并发后端，Java 有成熟企业生态和 Java 21 虚拟线程，Python 的 AI 与数据工具丰富，但常规启用 GIL 的 CPython 在多线程执行纯 Python 计算时受限。具体吞吐需结合负载压测。
 
-Node 适合 I/O 密集、高并发、需要快速迭代和统一技术栈的场景，不适合重计算场景。
+Node 适合 I/O 密集、高并发、需要快速迭代和统一技术栈的场景，重计算场景需评估任务拆分与隔离成本。
 
 **常见追问**：那什么情况下你不会选 Node？会选什么？
 
 ---
 
-## 114. 怎么管理组件版本的？
+## 113. 前端组件库怎样用 SemVer、依赖锁和发布流程管理版本升级？
 
 > 原题 ID：`q2814`
 
@@ -3093,15 +3040,15 @@ Node 适合 I/O 密集、高并发、需要快速迭代和统一技术栈的场�
 组件版本管理要解决三个问题：谁依赖谁、依赖哪个版本、如何安全升级。
 
 - 第一，版本号规范：主流用语义化版本 SemVer，格式是 MAJOR.MINOR.PATCH。MAJOR 表示不兼容的破坏性变更，MINOR 表示向后兼容的新功能，PATCH 表示向后兼容的缺陷修复。类比就是 MAJOR 像换锁所有钥匙都要重配，MINOR 像加新房间不影响原来的，PATCH 像修漏水。预发布版本用 连字符（-） 加标识，比如 1.2.3-alpha.1，构建元数据用加号。
-- 第二，依赖声明与解析：在 package.json 里对完整版本号，^1.2.3 允许 2.0.0 之前的兼容升级，^0.2.3 只到 0.3.0 之前，^0.0.3 只到 0.0.4 之前。~1.2.3 仅允许补丁升级、用精确版本完全锁定、或者用范围表达式。用 peerDependencies 声明兼容的宿主框架版本，避免组件库自带另一份框架。应用还要有 lock 文件（package-lock.json、pnpm-lock.yaml、yarn.lock）锁定整棵依赖树，保证 CI 和不同机器安装结果一致；monorepo 里用 workspace 协议让包之间互相引用本地源码，并配合 pnpm 或 lerna、nx、turbo 做统一的版本发布。
+- 第二，依赖声明与解析：在 package.json 里对完整版本号，^1.2.3 允许 2.0.0 之前的兼容升级，^0.2.3 只到 0.3.0 之前，^0.0.3 只到 0.0.4 之前。~1.2.3 仅允许补丁升级、用精确版本完全锁定、或者用范围表达式。用 peerDependencies 声明兼容的宿主框架版本，构建时还需将宿主框架设为 external，避免组件库自带另一份框架。应用还要有 lock 文件（package-lock.json、pnpm-lock.yaml、yarn.lock）锁定整棵依赖树，保证 CI 和不同机器安装结果一致；monorepo 里用 workspace 协议让包之间互相引用本地源码，并配合 pnpm 或 lerna、nx、turbo 做统一的版本发布。
 - 第三，发布流程：用 Changesets 根据变更记录自动升版本、生成 changelog、打 tag 并发布到 npm 或私有源；发布要经过 CI 的 lint、构建、测试校验，破坏性变更必须写迁移指南，必要时提供 codemod。
-- 第四，升级策略：依赖尽量少而精，用 Dependabot 或 renovate 定期升级并靠测试兜底；跨 MAJOR 升级先在分支验证；对下游影响大的库可以用多版本共存（npm alias）过渡，但同一页面同时加载两个版本的 React 会出问题，所以要谨慎。对低代码物料还要额外记录 revision 和页面引用，保证老页面不被升级破坏。
+- 第四，升级策略：依赖尽量少而精，用 Dependabot 或 renovate 定期升级并靠测试兜底；跨 MAJOR 升级先在分支验证；对下游影响大的库可以用多版本共存（npm alias）过渡，但同一个组件使用的 React 与渲染器解析到的 React 若不是同一份，可能出现 Hook 调用错误，所以要谨慎。对低代码物料还要额外记录 revision 和页面引用，保证老页面不被升级破坏。
 
 **常见追问**：那 semver 的 ^ 和 ~ 有什么区别？生产依赖你会怎么选？
 
 ---
 
-## 115. 什么情况下需要为前端项目自定义 Webpack 配置？
+## 114. 什么情况下需要为前端项目自定义 Webpack 配置？
 
 > 原题 ID：`q2818`
 
@@ -3111,7 +3058,7 @@ Node 适合 I/O 密集、高并发、需要快速迭代和统一技术栈的场�
 
 **回答框架**：
 
-以默认配置无法满足的真实需求决定扩展位置和验证方法。
+说明默认构建遇到了什么限制，给出一处最小配置改动，再验证开发与生产构建的行为和成本。
 
 **参考回答**：
 
@@ -3123,7 +3070,7 @@ Node 适合 I/O 密集、高并发、需要快速迭代和统一技术栈的场�
 
 ---
 
-## 116. webpack 是怎么处理 commonjs/esm？
+## 115. webpack 是怎么处理 commonjs/esm？
 
 > 原题 ID：`q2819`
 
@@ -3148,7 +3095,7 @@ webpack 的核心思想是：不管源码是 CommonJS 还是 ESM，最终都会�
 
 ---
 
-## 117. 前端构建中应如何分别处理 CSS、JavaScript、图片等资源？
+## 116. 前端构建中应如何分别处理 CSS、JavaScript、图片等资源？
 
 > 原题 ID：`q2821`
 
@@ -3158,7 +3105,7 @@ webpack 的核心思想是：不管源码是 CommonJS 还是 ESM，最终都会�
 
 **回答框架**：
 
-按资源类型组织构建转换、输出指纹和加载策略。
+按资源类型说明转换、拆分和输出过程，接着解释引用路径、缓存失效与体积验证。
 
 **参考回答**：
 
@@ -3172,7 +3119,7 @@ JS 和 TS 先解析依赖，按目标环境转换语法，类型检查可独立�
 
 ---
 
-## 118. 单说解释 HTML，是怎么解析成 DOM 树的呢？
+## 117. 单说解释 HTML，是怎么解析成 DOM 树的呢？
 
 > 原题 ID：`q2822`
 
@@ -3189,7 +3136,7 @@ JS 和 TS 先解析依赖，按目标环境转换语法，类型检查可独立�
 可以把 HTML 解析类比成读一篇文章并画出一棵家谱树，整体分几步。
 
 - 第一，字节流到字符流：浏览器通常先检查 BOM，再结合 HTTP 响应头的字符集、文档里的 meta charset 等 确定编码（比如 UTF-8），把原始字节解码成字符。
-- 第二，字符流到 Token：HTML 解析器是状态机式的词法分析器，逐个字符扫描，识别出开始标签、属性、文本、注释、结束标签和 DOCTYPE 等 Token，比如一个带 class 的 div 会产出开始标签 Token、文本 Token、结束标签 Token。
+- 第二，字符流到 Token：HTML 解析器是状态机式的词法分析器，逐个字符扫描，产生开始标签、结束标签、字符、注释、DOCTYPE 和文件结束等 Token。例如 `<div class="note">x</div>` 依次产生携带 class 属性的开始标签、字符 x 和结束标签。
 - 第三，Token 到节点并建树：语法分析阶段维护一个打开元素栈，普通开始标签通常创建元素节点，挂到栈顶当前打开元素下再压栈。img、br 等空元素插入后立即出栈，不会成为后续内容的父节点。遇到结束标签则按规则弹出对应元素，这样自然形成嵌套结构；属性在创建节点时设置，文本节点直接追加。
 - 第四，容错处理：HTML 是宽容的语言，解析器内置了一套错误恢复规则，比如缺少结束标签会自动补全、某些标签会隐式闭合前一个标签（比如 p 遇到新的 p 会自动闭合）、表格里缺失的 tbody 会自动创建、标签嵌套错误会做重新关联，所以即使 HTML 写得不规范也能构建出一棵确定的 DOM 树。
 - 第五，脚本与解析交互：遇到解析器插入且没有 async 或 defer 的经典 script 会暂停解析，先下载并执行脚本（如果脚本里用 document.write 还会向文档流插入内容并影响后续解析），执行完再继续，这也是脚本位置影响首屏的原因。等待脚本时，预加载扫描器（Preload Scanner）还可提前发现并请求后面的图片和样式等资源，不负责正式建树。最终产出是以 document 为根节点、包含元素、文本、注释等节点的 DOM 树，CSSOM 构建和渲染树生成在另外的流程里完成。
@@ -3198,7 +3145,7 @@ JS 和 TS 先解析依赖，按目标环境转换语法，类型检查可独立�
 
 ---
 
-## 119. DOM 解析？CSS 解析？JS 也需要解析，你觉得这几个是什么样的流程？
+## 118. 浏览器如何解析 HTML、CSS 和 JavaScript？它们之间有哪些阻塞关系？
 
 > 原题 ID：`q2824`
 
@@ -3208,7 +3155,7 @@ JS 和 TS 先解析依赖，按目标环境转换语法，类型检查可独立�
 
 **回答框架**：
 
-按依赖关系解释 HTML 解析、样式计算、脚本执行和绘制的交错。
+从浏览器读到 HTML 开始，画出样式和脚本的发现、解析与执行顺序，标明哪些条件会阻塞后续工作。
 
 **参考回答**：
 
@@ -3222,35 +3169,33 @@ HTML 解析器逐步生成 token 并构建 DOM，预加载扫描可提前发现�
 
 ---
 
-## 120. webpack 如何利用 ES 模块做 tree shaking？sideEffects 声明为什么会影响结果？
+## 119. Webpack 生产构建启用 tree shaking 后组件样式丢失，怎样排查 usedExports 与 sideEffects？
 
 > 原题 ID：`q2828`
 
 **高频程度**：★★★★
 
-**考察点**：考察 tree-shaking 依赖静态结构的原理与生效条件。
+**考察点**：区分未用导出分析、模块级副作用声明和压缩器优化。
 
 **回答框架**：
 
-1) 静态依赖图与使用分析；2) usedExports 和压缩器；3) sideEffects 与纯调用注解；4) CommonJS 可分析范围。
+复现生产构建，检查组件与样式导入链，修正副作用声明，验证未用代码和必要样式。
 
 **参考回答**：
 
-tree shaking 本质是死代码消除，前提是模块依赖关系必须在编译期静态可分析。ES Module 的 import 和 export 是静态声明：不能放在 if 里、不能动态拼接、导入导出名在语法解析阶段就确定了，所以打包器可以构建完整的依赖图并判断某个导出是否被引用，未被引用且移除后不改变可观察行为的部分才有机会删除。
+假设应用从组件库引入 Button，Button 模块顶层又 `import './button.css'`。先用真实发布包和生产配置复现。检查应用实际解析到的 ESM 入口、构建统计中的依赖路径和输出 CSS。如果 CSS 已输出但未生效，再查页面引用、网络和层叠顺序。
 
-CommonJS 的 require 和 module.exports 是运行时行为，导出对象可以动态增删、require 可以条件调用和拼接路径，webpack 5 能分析部分静态写法，例如 exports.foo 赋值，但动态属性和依赖路径会限制优化。webpack 的实现分两步：先给每个模块的导出打上 used 和 unused 标记（由 optimization.usedExports 开启），再由压缩器（Terser 或 SWC）在压缩阶段把未使用的声明删掉，生产模式默认启用 minimize，关闭它可能导致部分已标记的代码保留。
+Webpack 能从静态 import/export 建立模块图，usedExports 分析导出是否使用，压缩器据此删除可安全消除的代码。sideEffects 则描述哪些模块即使没有导出被读取，也需要执行。包声明 `"sideEffects": false` 时，纯样式导入可能被跳过，组件逻辑却仍然正常。
 
-还有几个优化要点：
+若其余模块都可安全跳过，可在包内声明 `"sideEffects": ["**/*.css"]`。还有全局注册或 polyfill 时也要按实际发布路径列入。不要把必要初始化调用标成纯函数，或仅靠关闭压缩掩盖问题。
 
-- 一是包的 package.json 可声明 sideEffects，告诉 webpack 哪些文件有副作用，声明为 false 表示模块没有执行时副作用，未使用其导出时可跳过整个模块，但如果有全局样式注入、polyfill 或注册逻辑却误标为 false，就会出现功能丢失，这是非常常见的坑；
-- 二是对确实无副作用的调用，可写 `const x = /*#__PURE__*/ makeValue()`。x 未使用时，压缩器可以删除该调用，但仍需保留参数求值中的副作用；
-- 三是依赖最好提供 ESM 产物（配 module 或 exports 字段），便于稳定追踪导出使用情况。另外 scope hoisting 把多个模块合并到一个作用域，也能配合删除无用代码。
+用只引入一种组件的最小应用再构建，确认其样式与必要注册保留，未引用组件可以被移除，并把这项检查纳入发布回归。
 
-**常见追问**：那为什么有的库明明配了 sideEffects 为 false，功能还是丢了？
+**常见追问**：如果被裁掉的是引入 CSS 的初始化模块，只把 CSS 本身列入 sideEffects 是否足够？
 
 ---
 
-## 121. XSS如何防御，交给前端做还是交给后端做，如何做？
+## 120. XSS如何防御，交给前端做还是交给后端做，如何做？
 
 > 原题 ID：`q2831`
 
@@ -3260,11 +3205,11 @@ CommonJS 的 require 和 module.exports 是运行时行为，导出对象可以�
 
 **回答框架**：
 
-1) 结论：必须前后端协同，后端是根本防线；2) 后端：输入校验、输出编码、HttpOnly Cookie、CSP；3) 前端：避免危险 API、安全渲染、富文本白名单净化；4) 区分存储型、反射型、DOM 型三类场景。
+从数据来源和危险写入点定位风险，再分配上下文编码、富文本净化和纵深防御职责。
 
 **参考回答**：
 
-XSS 本质是攻击者把恶意脚本注入页面，让它在其他用户浏览器里以该站点身份执行，分存储型（恶意内容存进数据库）、反射型（请求参数直接回显）和 DOM 型（前端 JS 把不可信数据写进 DOM）三类。防御必须前后端协同。只交给前端不行：前端代码可被绕过（直接构造请求、用 curl、禁用 JS），而且后端模板渲染、日志回显、第三方接口数据前端覆盖不到。
+XSS 本质是攻击者把恶意脚本注入页面，让它在其他用户浏览器里以该站点身份执行，按数据是否持久化可讨论存储型与反射型。DOM 型强调浏览器脚本把不可信数据送入危险写入点，可能与前两者交叉。防御必须前后端协同。只交给前端不行：前端代码可被绕过（直接构造请求、用 curl、禁用 JS），而且后端模板渲染、日志回显、第三方接口数据前端覆盖不到。
 
 只交给后端也不行：后端无法控制前端如何拼接 DOM，返回安全 JSON 但前端用 innerHTML 写入照样中招。后端该做的：
 
@@ -3288,7 +3233,7 @@ XSS 本质是攻击者把恶意脚本注入页面，让它在其他用户浏览�
 
 ---
 
-## 122. Vue、VuePress 与 VitePress 是什么关系？为什么它们的文档站风格相似？
+## 121. Vue、VuePress 与 VitePress 是什么关系？为什么它们的文档站风格相似？
 
 > 原题 ID：`q3148`
 
@@ -3310,7 +3255,7 @@ Vue 是构建用户界面的框架，VuePress 和 VitePress 是基于 Vue 的静
 
 ---
 
-## 123. tailwind 原子类名负责单一属性，假设我想 font-weight、font-size 结合用一个类名怎么做？
+## 122. tailwind 原子类名负责单一属性，假设我想 font-weight、font-size 结合用一个类名怎么做？
 
 > 原题 ID：`q3237`
 
@@ -3351,7 +3296,7 @@ Tailwind 4 可在 CSS 中声明：
 
 ---
 
-## 124. esbuild 和 webpack 区别？
+## 123. esbuild 和 webpack 区别？
 
 > 原题 ID：`q3240`
 
@@ -3361,25 +3306,23 @@ Tailwind 4 可在 CSS 中声明：
 
 **回答框架**：
 
-1) esbuild 用 Go 写、编译成原生码并多核并行，速度极快；2) webpack 生态庞大、loader/plugin 可编程，适合复杂场景；3) 架构差异：esbuild 直出产物 vs webpack 的依赖图加钩子；4) 选型与组合使用。
+先区分转译和打包，再比较扩展点、分包约束、类型检查及迁移验证。
 
 **参考回答**：
 
-两者定位不同：esbuild 是工具链中的高速引擎，webpack 是可编程的构建平台。
+两者都能从入口解析依赖图并打包。esbuild 核心用 Go 编写，原生支持 JS、TS 和 JSX 的转换、压缩及打包。仅使用 transform 接口时可以只转换一份源文件。处理 TS 时仍需用 tsc 等工具做类型检查。
 
-- 第一，实现语言与性能：esbuild 用 Go 编写并编译成原生机器码，大量使用并行化和内存共享，解析、转译、压缩都极快，具体收益取决于插件、缓存与项目规模；webpack 用 JS 编写，运行在 Node 单线程上，虽然有 thread-loader 和持久化缓存等优化，但整体受 JS 执行和插件链路拖累。
-- 第二，架构与扩展：webpack 核心是 loader 链和插件钩子，允许在编译各阶段干预，能做非常复杂的定制；esbuild 的插件 API 相对有限且不支持完整的 AST 变换生态，很多 webpack 才能做的事它做不了。
-- 第三，能力覆盖：esbuild 原生支持 TS、JSX、压缩、Source Map、代码分割和按需加载，但 CSS 处理、HTML 处理、复杂 polyfill 和浏览器兼容降级的能力弱一些；webpack 通过 loader 和 plugin 能覆盖几乎所有前端资源与场景。
-- 第四，产物与优化：webpack 有成熟的 tree-shaking、splitChunks 分包、scope hoisting，esbuild 的 tree-shaking 也不错但在 CJS 互操作和复杂副作用判断上略逊。
-- 第五，选型：新项目或对速度要求高的场景（比如用 tsup 打包组件库，或 Vite 8 之前许多版本的开发态依赖预构建、TS 转译及默认 JS 压缩）优先用 esbuild 或基于它的工具；需要复杂构建定制、微前端、老项目兼容时还是 webpack 更稳。
+webpack 在 Node.js 中运行，通过 loader 转换模块，插件可介入编译、分块和输出等阶段。缓存、并行压缩和其他工具会影响速度，不能仅由实现语言断定某个项目的实际耗时。esbuild 插件可以介入路径解析和内容加载等环节，但与 webpack 的钩子不直接兼容。
 
-同一个项目也可以在 webpack 构建链中引入 esbuild 处理部分转译工作。讨论具体框架时应核对版本，Vite 8 已统一采用 Rolldown 作为打包器。另外 SWC 和 Rspack 也是同一思路的替代方案，Rspack 用 Rust 重写并尽量兼容 webpack 配置。
+webpack 支持动态导入和 SplitChunks 等分包策略。esbuild 的代码拆分要启用打包和 splitting，采用 ESM 输出并指定输出目录。若消费者要求其他模块格式或依赖专用插件，应先核对产物和兼容性。
+
+迁移前在同一项目上比较冷构建、热重建、生产体积、Source Map 与浏览器回归结果。需要保留现有插件时，也可先只在 webpack 中引入 esbuild 转译部分模块。
 
 **常见追问**：那如果团队想从 webpack 迁到基于 esbuild 的方案，你会怎么评估风险？
 
 ---
 
-## 125. 场景问题：比如支付宝开福，从前端角度如何优化来提高用户体验，提示点：开福不考虑先来后到？
+## 124. 场景问题：比如支付宝开福，从前端角度如何优化来提高用户体验，提示点：开福不考虑先来后到？
 
 > 原题 ID：`q3242`
 
@@ -3403,7 +3346,7 @@ Tailwind 4 可在 CSS 中声明：
   - 把多个小接口合并成一个聚合接口，减少请求数和连接开销。
 
 - 第三层，削峰与降级：如果预期瞬时 QPS 极高，可以在前端做随机延迟或分批放行，把请求打散，但要注意不能让用户感知到明显延迟；
-  - 同时准备降级方案，比如后端限流时直接返回排队中，前端展示排队动画并用轮询或长连接拿结果，而不是让用户疯狂重试；
+  - 同时准备降级方案，只有后端确认已受理并返回任务 ID 时才展示排队状态，用轮询或长连接拿结果。若限流且未受理，展示稍后重试提示并按服务端建议退避，而不是让用户疯狂重试；
   - 非核心内容（抽奖规则、榜单、广告）懒加载或直接降级去掉。
 
 - 第四层，等待反馈与异步确认：点击后立刻展示抽奖动画和期待态，同时发请求，用轮询或 SSE 拿最终结果，拿到后再切换成中奖或未中奖；失败或超时要有明确提示和重试入口，并且用幂等请求 id 保证重复请求不会重复扣次数。超时代表结果尚未确认，应先按原请求 ID 查询，不能把等待动画当作已经中奖。
@@ -3412,7 +3355,7 @@ Tailwind 4 可在 CSS 中声明：
 
 ---
 
-## 126. 前端生成海报的时候，用了什么库，原理是什么？
+## 125. 前端生成海报的时候，用了什么库，原理是什么？
 
 > 原题 ID：`q3245`
 
@@ -3438,7 +3381,7 @@ Tailwind 4 可在 CSS 中声明：
 
 ---
 
-## 127. tailwind 预设的样式很多会不会包很大？
+## 126. tailwind 预设的样式很多会不会包很大？
 
 > 原题 ID：`q3248`
 
@@ -3465,13 +3408,13 @@ Tailwind 4 可在 CSS 中声明：
 - 四是如果引入第三方库的 HTML 模板，v3 把它加入 content。v4 默认自动检测源码，未覆盖的第三方目录可用 @source 显式指定；
 - 五是 Tailwind 的 preflight 会重置默认样式，接入老项目时要注意副作用。
 
-总结就是：Tailwind 的包体积由你实际使用的类决定，设计上就是为生产环境优化的，不会因为预设多而变大。
+扫描器按纯文本识别候选类名，不执行程序。未运行的分支、注释中的合法类名或过宽的保留列表都可能增加体积，最终产物还包括基础样式、插件和自定义 CSS，应以生产构建结果为准。
 
 **常见追问**：那如果类名是后端返回的动态颜色，你怎么处理才不会被 JIT 漏掉？
 
 ---
 
-## 128. 前端性能优化？
+## 127. 前端性能优化？
 
 > 原题 ID：`q3249`
 
@@ -3488,8 +3431,8 @@ Tailwind 4 可在 CSS 中声明：
 前端性能优化不能只背手段，要先建立度量、定位、优化、回归的闭环。
 
 - 第一，度量：用 Lighthouse、WebPageTest、Chrome Performance 做实验室分析，用 web-vitals 库做 RUM 采集真实用户指标，Core Web Vitals 按移动端和桌面端分别统计真实页面访问的第 75 百分位（P75），良好标准为LCP 最大内容绘制 ≤ 2.5 秒、INP 交互到下次绘制 ≤ 200 毫秒、CLS 布局偏移 ≤ 0.1；实验室数据用于定位，RUM 用于验证真实收益。
-- 第二，加载阶段优化：缩短关键渲染路径，内联关键 CSS、把非关键 CSS 异步加载、脚本加 defer 或 async；资源层面做压缩（Brotli 或 Gzip）、图片用 WebP 或 AVIF 加响应式尺寸和懒加载、字体子集化并配 font-display；网络层面用 CDN、HTTP2 或 HTTP3、开启缓存策略（强缓存加 contenthash）、preload 关键资源、dns-prefetch 和 preconnect 提前建连；体积层面做代码分割、按路由懒加载、tree-shaking、第三方库按需引入并用体积门禁防劣化。
-- 第三，渲染阶段优化：减少重排重绘，避免布局抖动（批量读写、不用会触发强制同步布局的属性）；动画只用 transform 和 opacity，必要时提升为合成层；长列表用虚拟滚动，长任务拆分（分片后在支持时使用 scheduler.yield() 让出主线程，否则用 setTimeout 等调度后续分片，低优先级工作可用 requestIdleCallback）；用 content-visibility 和 contain 做渲染隔离。
+- 第二，加载阶段优化：缩短关键渲染路径，内联关键 CSS、把非关键 CSS 异步加载、脚本加 defer 或 async；资源层面做压缩（Brotli 或 Gzip）、图片用 WebP 或 AVIF 并提供响应式尺寸，屏外图按需懒加载，首屏 LCP 图要尽早发现并避免懒加载、字体子集化并配 font-display；网络层面用 CDN、HTTP2 或 HTTP3、开启缓存策略（强缓存加 contenthash）、preload 关键资源、dns-prefetch 预解析域名，preconnect 提前建立关键连接；体积层面做代码分割、按路由懒加载、tree-shaking、第三方库按需引入并用体积门禁防劣化。
+- 第三，渲染阶段优化：减少重排重绘，避免布局抖动（批量读写、不用会触发强制同步布局的属性）；动画优先考虑 transform 和 opacity，必要时提升为合成层；长列表用虚拟滚动，长任务拆分（分片后在支持时使用 scheduler.yield() 让出主线程，否则用 setTimeout 等调度后续分片，低优先级工作可用 requestIdleCallback）；用 content-visibility 和 contain 做渲染隔离。
 - 第四，运行时优化：接口合并与缓存、请求去重与并发控制、防抖节流控制高频事件、Web Worker 处理计算密集任务；内存方面避免泄漏，及时清理定时器、监听器和缓存。
 - 第五，闭环：把指标接入监控和告警，每次优化都用数据验证收益，并把预算写进 CI 防止回退。
 
@@ -3497,7 +3440,7 @@ Tailwind 4 可在 CSS 中声明：
 
 ---
 
-## 129. 前端的性能指标知道多少？
+## 128. 前端的性能指标知道多少？
 
 > 原题 ID：`q3255`
 
@@ -3513,10 +3456,10 @@ Tailwind 4 可在 CSS 中声明：
 
 前端性能指标可以按用户旅程分成三类。
 
-- 第一类，加载阶段：TTFB 是首字节时间，反映网络加服务端响应，包含 DNS、TCP、TLS、请求排队和后端处理，是后端和网络问题的第一指标；
+- 第一类，加载阶段：TTFB 是首字节时间，反映网络加服务端响应，可能包含域名解析、建立连接、请求排队和后端处理，复用连接时部分开销可省略，是后端和网络问题的第一指标；
 - FP 是首次绘制，浏览器开始渲染任何像素；
 - FCP 是首次内容绘制，出现文本或图片等实际内容，通常目标小于 1.8 秒；
-- LCP 是最大内容绘制，指视口内最大元素渲染完成的时间，是首屏体验的核心指标，良好阈值为 ≤ 2.5 秒。
+- LCP 是最大内容绘制，记录视口内符合条件的最大内容候选的呈现时间，候选包括图片、文本块等，单纯面积很大的空容器并不算，是首屏体验的核心指标，良好阈值为 ≤ 2.5 秒。
 
 - 第二类，交互阶段：TTI 是可交互时间，历史实验室指标，以 FCP 后出现至少 5 秒无长任务且在途 GET 请求不超过两个的安静窗口为依据，回溯到此前最后一个长任务结束时间，没有则取 FCP；
 - TBT 是总阻塞时间，统计 FCP 到 TTI 之间各长任务超过 50 毫秒部分的时长之和，是实验室里衡量交互性的重要指标；
@@ -3537,11 +3480,13 @@ Core Web Vitals 按移动端、桌面端分组，跨真实页面访问分别取 
 
 实际做优化时我会用实验室数据定位瓶颈，再用 RUM 指标分位数（P75、P95）确认收益。
 
+单页应用应区分页面访问事件和性能测量。每次已确认的路由进入生成一次 page_view_id，组件重复渲染不再计新访问。按事件 ID 去重，上报版本、路由模板、设备分组和采样率，避免携带敏感查询参数。页面切到后台时可尝试用 sendBeacon 提交小批量事件，但排队成功不代表后端已收到。统计时区分 PV、会话数和性能分位数，并用服务端请求量检查采样与丢报偏差。
+
 **常见追问**：那 INP 为什么比 FID 更能反映真实交互体验？
 
 ---
 
-## 130. 子组件是一个 Portal，发生点击事件能冒泡到父组件吗？
+## 129. 子组件是一个 Portal，发生点击事件能冒泡到父组件吗？
 
 > 原题 ID：`q3258`
 
@@ -3551,7 +3496,7 @@ Core Web Vitals 按移动端、桌面端分组，跨真实页面访问分别取 
 
 **回答框架**：
 
-分清 React 组件树的事件传播和浏览器真实 DOM 路径。
+分别画出 React 组件树和实际 DOM 树，沿两条路径追踪点击事件，再讨论如何阻止传播。
 
 **参考回答**：
 
@@ -3565,40 +3510,40 @@ Vue Teleport 保留逻辑父子关系，但原生点击依旧按 DOM 传播。�
 
 ---
 
-## 131. 什么是js闭包？
+## 130. JavaScript 闭包为什么能在外层函数返回后读到最新值？多个闭包会共享状态吗？
 
 > 原题 ID：`q3273`
 
 **高频程度**：★★★★★
 
-**考察点**：考察闭包的定义、成因、典型用途与副作用，是 JS 基本功必考题。
+**考察点**：考察词法作用域、绑定的可达性和不同函数调用之间的状态隔离。
 
 **回答框架**：
 
-1) 定义：函数与其定义时词法作用域的组合；2) 成因：词法作用域加变量不被回收；3) 用途：私有变量、函数工厂、防抖节流、模块化、缓存；4) 副作用：内存泄漏与循环变量陷阱。
+从定义位置解析变量，比较同一次工厂调用返回的两个方法和另一次调用的结果。
 
 **参考回答**：
 
-闭包是指一个函数可以记住并访问它被创建时所处的词法作用域，即使这个函数在该作用域之外执行。原理上，JS 采用词法作用域（静态作用域），函数在定义时就已经确定了它能访问哪些变量，而不是在调用时决定。当内部函数引用了外部函数的变量，并且这个内部函数被返回或传递到外部作用域时，外部函数的执行上下文虽然已经出栈，只要内部函数仍可达，通过其词法环境引用的外层绑定就仍可访问。闭包在函数创建时就已形成，不要求一定返回该函数。
+闭包是函数与其创建时所处词法环境的组合。调用函数时，外层变量按定义位置查找。即使外层调用已经返回，只要闭包仍可达，被引用的绑定就仍可使用。闭包在函数创建时形成，并不要求把函数返回。
 
-通俗类比：闭包就像你搬出老家时带走了一个背包，背包里装着老家的东西，你在新地方也能用。典型用途有几种：
+```js
+function makeCounter() {
+  let n = 0
+  return { inc: () => ++n, read: () => n }
+}
+const a = makeCounter()
+const b = makeCounter()
+a.inc()
+console.log(a.read(), b.read()) // 1 0
+```
 
-- 一是封装私有变量，用立即执行函数或工厂函数把状态藏在闭包里，只暴露读写方法，实现类似私有成员的效果；
-- 二是函数工厂，比如 makeCounter 每次调用返回一个独立的计数器；
-- 三是函数式编程里的柯里化和偏函数应用；
-- 四是日常工程里的防抖、节流、缓存和记忆化，它们都依赖闭包保存定时器 id 或缓存表；
-- 五是模块化，早期用立即执行函数加闭包实现模块作用域。
+a 的两个方法引用同一个 n。inc 改变它后，read 看到当前值，而非创建时复制的 0。第二次调用工厂建立新的 n，因此 b 不受影响。若把 n 移到模块顶层，则两个计数器也会共享它。可用这种方式封装私有状态，同时注意长期保存的回调会延长其引用数据的寿命。
 
-闭包的副作用主要有两类：
-
-- 一是内存泄漏，闭包长期存活会一直持有外部大对象，如果挂在事件监听、定时器或全局注册表上就可能无法回收，解决办法是不再需要时解除引用、清理定时器。有些引擎实现中，同一作用域的多个闭包可能共享 Context，长期存活的一个闭包会间接延长其他被捕获对象的寿命，可用堆快照检查保留路径；
-- 二是经典的循环变量陷阱，用 var 声明循环变量时所有闭包共享同一个变量，输出都是最终值，改用 let（每次迭代创建独立绑定）或用立即执行函数传参即可解决。
-
-**常见追问**：那 onMounted 里注册的定时器用了闭包引用大对象，你会怎么排查和修复？
+**常见追问**：如果把 read 改成创建时就算好的数值属性，执行 inc 后读到的结果会怎样？
 
 ---
 
-## 132. vue的父子组件之间如何通信？
+## 131. vue的父子组件之间如何通信？
 
 > 原题 ID：`q3275`
 
@@ -3608,7 +3553,7 @@ Vue Teleport 保留逻辑父子关系，但原生点击依旧按 DOM 传播。�
 
 **回答框架**：
 
-按数据方向、作用范围和组件版本选择通信方式。
+用一次父组件传值、子组件请求修改的例子，说明 props、事件和双向绑定约定各自传递什么。
 
 **参考回答**：
 
@@ -3622,94 +3567,98 @@ Vue 3 组件 v-model 默认使用 modelValue 与 update:modelValue，3.4 起可�
 
 ---
 
-## 133. js函数中如何绑定this到新对象上？
+## 132. 把对象方法交给事件监听器，怎样改用新对象作为 this？对象后来被替换会怎样？
 
 > 原题 ID：`q3278`
 
 **高频程度**：★★★★
 
-**考察点**：考察 this 绑定规则与 call/apply/bind、new 以及箭头函数的差异。
+**考察点**：固定接收者和调用时读取当前对象的差异，以及注册、替换和移除回调时的函数身份。
 
 **回答框架**：
 
-1) 五种绑定规则：默认、隐式、显式、new、箭头函数；2) call/apply 立即调用、bind 返回新函数并可预置参数；3) 手写 bind 的思路；4) 用箭头函数或闭包规避绑定。
+比较 bind 创建时的接收者和闭包执行时的接收者，用一次对象替换预测输出，再说明清理条件。
 
 **参考回答**：
 
-JS 中 this 是函数调用时确定的执行上下文，不是定义时确定的，只有箭头函数例外。要把 this 绑定到新对象上，常见方式有几种。
+前提是目标为使用动态 `this` 的普通方法。若希望监听器始终操作注册时选中的对象，可以绑定它。若希望切换对象后立即生效，可以保存一个稳定的包装函数，每次执行时再取当前对象。
 
-- 第一，call 和 apply：立即调用并指定 this，区别只是传参形式，call 逐个传参，apply 接收类数组对象；它们的第一个参数就是 this 的绑定对象，传 null 或 undefined 在非严格模式下会指向全局对象，严格模式下保留原值。
-- 第二，bind：返回一个 this 被永久绑定的新函数，不立即执行，而且支持预置参数（偏函数），普通调用时再用 call、apply 或二次 bind 都不能覆盖第一次绑定的 this，但二次 bind 可以继续追加预置参数；这对绑定过 this 的函数非常重要，实际手写 bind 的思路是返回一个函数，内部用 apply 调用原函数并传入绑定的 this 和合并后的参数，还要处理用 new 调用返回的新函数的情况（此时 this 应该指向新实例而不是绑定的对象）。教学版若针对普通构造函数手动连接原型链，可用 `bound.prototype = Object.create(fn.prototype)`，避免直接共用原型对象。原生绑定函数本身没有自有的 prototype 属性，更接近其构造行为的做法是使用 Reflect.construct。
-- 第三，new 运算符：用 new 调用构造函数时 this 指向新创建的实例对象，这一规则的优先级高于显式绑定。
-- 第四，箭头函数：没有自己的 this，它捕获定义时外层作用域的 this，且不能用 call、apply、bind 改变，适合在回调里保持 this，比如定时器、事件回调、数组方法回调。
-- 第五，闭包保存 this：老写法是 const self = this，现在一般都改用箭头函数。另外要记住优先级：new 高于显式绑定（bind），显式绑定高于隐式绑定（obj.fn()），隐式绑定高于默认绑定；实际工程里最常见的问题是回调函数丢失 this，用箭头函数或提前 bind 就能解决。
+```js
+const source = {
+  report() { console.log(this.name) }
+}
+let current = { name: 'A' }
+const fixed = source.report.bind(current)
+const live = () => source.report.call(current)
+const target = new EventTarget()
+target.addEventListener('change', fixed)
+target.addEventListener('change', live)
 
-**常见追问**：那 bind 绑定过的函数再用 new 调用，this 指向谁？为什么？
+current = { name: 'B' }
+target.dispatchEvent(new Event('change')) // 依次打印 A、B
+target.removeEventListener('change', fixed)
+target.removeEventListener('change', live)
+```
+
+`fixed` 保留原对象的引用，重新给变量赋值不会改变它的接收者。若修改的是同一对象的属性，绑定函数也会看到新值。`live` 在执行时读取变量，还会重新读取 `source.report`。若需要固定原方法，可以先把方法存到常量中。
+
+移除监听器要匹配事件类型、回调引用和捕获标志。再次调用 `bind` 会创建另一个函数。
+
+**常见追问**：若 current 没有被重新赋值，只是将 current.name 改成 B，两次打印会怎样变化？
 
 ---
 
-## 134. 什么是VueX？
+## 133. Vuex 解决什么状态管理问题？什么情况下只用组件局部状态就够了？
 
 > 原题 ID：`q3283`
 
 **高频程度**：★★★★
 
-**考察点**：考察 Vuex 的定位、五大核心概念与适用边界。
+**考察点**：考察共享状态的所有权、生命周期与集中管理的成本。
 
 **回答框架**：
 
-1) 定位：集中式状态管理，解决跨组件共享；2) 五大概念 state/getter/mutation/action/module；3) 单向数据流与 mutation 必须同步的原因；4) 与 Pinia 的关系和使用建议。
+比较局部交互和跨页面业务状态，说明 Vuex 数据流的价值与持久化边界，再给出新旧项目选型。
 
 **参考回答**：
 
-Vuex 是专为 Vue 设计的集中式状态管理架构，它把多个组件共享的状态抽取到一个全局 store 里，任何组件都能通过 this.$store 访问，从而解决兄弟组件和深层嵌套组件之间传参繁琐的问题。核心概念有五个：
+Vuex 是 Vue 生态中的集中式状态管理库。多个视图读写同一份业务数据时，可以让 store 持有共享状态，统一变更入口，避免每个组件都维护自己的副本。
 
-- 一是 state，单一状态树，存储数据源，类似组件里的 data；
-- 二是 getter，对 state 的派生数据，类似计算属性且带缓存；
-- 三是 mutation，唯一修改 state 的方法，必须是同步函数，通过 commit 调用，这样设计是为了让每次变更都可追踪，DevTools 能记录日志并支持时间旅行调试；
-- 四是 action，处理异步逻辑，通过 dispatch 触发，内部异步完成后 commit mutation；
-- 五是 module，把 store 拆成模块以解决单一 store 膨胀问题，配合 namespaced 避免命名冲突。使用时组件里用 mapState、mapGetters、mapMutations、mapActions 减少样板代码，读数据放 computed，改数据走 commit，异步走 dispatch。
+以购物车为例，导航栏显示件数，商品详情页负责添加，结算页负责调整数量。state 保存商品项，getter 派生件数，action 可以协调请求，成功后提交同步 mutation，按业务域用 module 组织这些逻辑。这样可以追踪一次操作从何处发起、改变了什么数据。集中存储并不自动保证刷新后恢复，持久化和服务端同步需要另行设计。
 
-Vuex 3 把 state 放进内部 new Vue 实例的 data 中，Vuex 4 则用 reactive() 包装状态，借助 Vue 的响应式系统让依赖 state 的组件自动更新，这也是为什么 mutation 里改 state 能触发视图刷新。
+只由单个组件使用的输入焦点或临时弹层留在组件内更简单。若只是直接父子共享，通常提升到父级并使用 props 和事件即可。已有 Vuex 项目可以继续维护，新应用需要集中状态管理时，Vue 官方推荐 Pinia。
 
-适用场景是多个组件需要读写同一份状态、且状态需要集中调试或持久化；如果只是父子通信则不该上 Vuex，否则会把简单问题复杂化。Vuex 4 在 setup 中可用 `const store = useStore()` 获取已安装的 store，并用 computed 读取派生值。Vuex 3/4 处于维护阶段，Vue 官方默认推荐新项目使用 Pinia：它没有 mutation、API 更简洁、TypeScript 支持更好、支持组合式写法且不需要嵌套 modules。
-
-**常见追问**：那 mutation 为什么必须同步？如果在里面写异步会怎样？
+**常见追问**：如果只有两个兄弟组件需要同步筛选条件，如何判断提升到共同父组件是否已经足够？
 
 ---
 
-## 135. 详述Vue的双向数据绑定原理？
+## 134. Vue 的 v-model 怎样在原生文本框、复选框和选择框之间同步不同类型的值？
 
 > 原题 ID：`q3284`
 
 **高频程度**：★★★★★
 
-**考察点**：考察 v-model 语法糖本质与双向绑定的两条链路。
+**考察点**：考察不同控件对应的属性、事件和模型值形态，以及合成输入的同步时机。
 
 **回答框架**：
 
-先讲原生文本框、复选框和选择框的不同绑定，再比较 Vue 2 和 3 自定义组件的默认 prop 与事件。
+先把模型更新和用户输入分开，再按控件解释读写目标，最后说明中文输入与 lazy 的差异。
 
 **参考回答**：
 
-双向绑定指数据变化自动更新视图，视图输入自动更新数据。Vue 中常用 v-model 实现，但它只是语法糖：在原生表单元素上，文本输入通常绑定 value 并监听 input，复选和单选按钮使用 checked 与 change，select 通过选中值与 change 同步。
+Vue 用响应式状态驱动控件显示，监听控件事件将用户输入写回状态。初始显示以模型数据为准，不能只依赖 HTML 上静态的 value、checked 或 selected。
 
-在自定义组件上，Vue 2 默认使用 value 和 input，Vue 3 默认使用 modelValue 和 update:modelValue。原理分两条链路。第一条，模型到视图：Vue2 用 Object.defineProperty 递归把 data 属性转成 getter/setter，getter 里收集依赖（Watcher），setter 里通知更新，组件重新渲染生成新的虚拟 DOM 并 patch；Vue3 改用 Proxy 代理整个对象，在 get 里 track 收集、在 set 里 trigger 通知，是惰性递归且能监听属性增删和数组索引。
+- 普通文本框和文本域绑定 value，通常在 input 时更新。中文输入法正在组合文字时，默认 v-model 不同步中间结果。如要获取组合中的文本，可显式绑定 value 并监听 input。使用 .lazy 则改在 change 时同步。
+- 单个复选框通常绑定布尔值，在 change 时读取 checked。多个复选框绑定数组时，选中会加入对应 value，取消则移除。单选按钮依据模型值决定选中项，选中后写回该项的值。
+- select 监听 change，单选取所选项的值，多选可用数组保存全部选中项。需要数字或对象值时可用 :value 绑定，避免把所有选项都当作静态字符串。
 
-第二条，视图到模型：表单元素的输入事件被监听，事件回调根据控件读取输入值或选中状态，写回数据，进而触发响应式更新，形成闭环。
+写回模型后，其他依赖同一状态的组件会随调度刷新。自定义组件则由自己的 prop 和更新事件约定决定如何同步。
 
-所以双向绑定的本质是数据劫持加发布订阅的响应式系统，再加上 DOM 事件监听，两者配合才叫双向。
-
-- 要理解几个细节：为什么在输入框里能实时改数据，是因为 input 事件；
-- Vue 2 为已有属性定义访问器，不能自动拦截直接新增或删除属性，可用 Vue.set 或 Vue.delete。数组出于性能权衡未逐项拦截下标，框架包装了 push、pop、shift、unshift、splice、sort、reverse，可用 splice 或 Vue.set 替换元素；
-- Vue3 用 Proxy 后这个问题消失；
-- 另外自定义组件的 v-model 需要子组件正确声明 prop 并 emit 对应事件才能生效。Vue 3.4+ 在 <script setup> 中可用 `const model = defineModel()` 简化声明，更新 model.value 会发出相应事件。
-
-**常见追问**：那 Vue2 里为什么改数组下标视图不更新？怎么解决？
+**常见追问**：同一组复选框绑定布尔值和绑定数组时，勾选第二项会产生什么差别？
 
 ---
 
-## 136. virtual dom如何进行diff操作？
+## 135. virtual dom如何进行diff操作？
 
 > 原题 ID：`q3297`
 
@@ -3743,36 +3692,31 @@ key 的作用是告诉框架节点的稳定身份，所以在列表增删和排�
 
 ---
 
-## 137. vue中data为什么是函数不是对象？
+## 136. Vue 组件已经把 data 写成函数，为什么多个实例仍会共享表单状态？
 
 > 原题 ID：`q3298`
 
 **高频程度**：★★★★
 
-**考察点**：考察组件复用时的数据隔离，是 Vue 面试高频基础题。
+**考察点**：考察工厂返回值中的嵌套引用、浅拷贝与实例隔离。
 
 **回答框架**：
 
-1) 对象是引用类型，直接写对象会被所有实例共享；2) 写成函数后每次创建实例调用返回全新对象；3) Vue 2 根实例可传对象，Vue 3 要求函数；4) 箭头函数的词法 this 与首参 vm。
+用两个实例复现，比较外层和内层引用，改为逐实例创建可变分支并验证。
 
 **参考回答**：
 
-在 Vue 中组件是可复用的，如果 data 直接写成对象，比如写成带有 count 字段的对象字面量，那么所有使用该组件的实例都会引用同一个对象。当某个实例修改 count 时，其他实例的 count 也会跟着变，因为它们是同一个内存地址，这显然不是组件化想要的效果。写成函数后，Vue 在创建每个组件实例时会调用这个函数，函数应每次返回一个全新的对象，这样每个实例拿到的是独立的数据副本。
+data 每次被调用，不保证它返回的整张对象图都是新的。例如在模块顶层定义 `const defaults = { tags: [] }`，组件写 `data() { return { ...defaults } }`。外层对象不同，tags 却仍引用同一个数组。第一个实例执行 `this.tags.push('A')`，第二个实例也会看到新增项。
 
-通俗类比：对象像一份公共的草稿纸，所有人都在上面写会互相干扰；函数像一台复印机，每个实例来的时候复印一份新的，各写各的。
+把可变分支放进工厂中创建，例如 `data() { return { tags: [] } }`。若需沿用默认数据，可按数据结构复制会被修改的层级。仅复制数组仍不会复制其中的对象，复杂表单适合用显式的初始状态工厂。
 
-举例来说，一个计数器组件被渲染三次，如果 data 是对象，点其中一个数字加一，三个会同时变；写成函数返回对象后各点各的互不影响。那为什么Vue 2 根实例 new Vue 的 data 可以写成对象？因为根实例在整个应用里只会创建一个，不存在多实例共享的问题，Vue 内部会做兼容处理；但从 Vue3 的 createApp 开始统一要求 data 是函数，语义更一致。
+验证时同时挂载两个实例，分别执行添加、修改和重置，再卸载重建，确认默认值与另一实例没有变化。若共享是业务要求，应把状态交给共同父组件或显式的 store。
 
-还有两个补充点：
-
-- 一是 需要组件 this 时应使用普通方法，箭头函数捕获外层 this。若使用箭头函数，Vue 会把组件实例作为首参传入，如 `data: vm => ({ count: vm.initialCount })`；
-- 二是如果确实需要多实例共享同一份数据，应该用 Vuex 或 Pinia 这类集中式状态管理，而不是共享 data，否则状态来源难以追踪。
-
-**常见追问**：那如果两个组件确实需要共享同一份可变数据，你会怎么做？
+**常见追问**：默认值是包含对象的数组，复制数组后仍修改到另一个实例的行数据，哪个引用没有隔离？
 
 ---
 
-## 138. 纯js如何获取scrolltop值？
+## 137. 用原生 JavaScript 如何读取页面和容器的垂直滚动距离？
 
 > 原题 ID：`q3311`
 
@@ -3782,20 +3726,21 @@ key 的作用是告诉框架节点的稳定身份，所以在列表增删和排�
 
 **回答框架**：
 
-1) scrollTop 表示内容滚出可视区上方的像素；2) 页面用 documentElement.scrollTop，旧浏览器用 body.scrollTop；3) 元素用 element.scrollTop；4) 更现代的做法用 window.scrollY 和 getBoundingClientRect。
+选择滚动目标和 API，区分视口坐标与滚动偏移，解释负值、小数和布局成本。
 
 **参考回答**：
 
-scrollTop 表示一个元素的内容在垂直方向被卷上去、也就是滚出可视区域上方的像素值，通俗说就是滚动条往下拉了多少。它只对可滚动元素有意义：当元素内容高度超过自身高度且 overflow 允许滚动时，scrollTop 才会大于零。获取方式分两种。
+页面垂直滚动偏移通常读 `window.scrollY`，也可以通过 `document.scrollingElement?.scrollTop` 获取文档滚动元素的值。标准模式下滚动元素通常是 documentElement，怪异模式可能是 body 或没有对应元素，不应把两个偏移直接相加。
 
-- 第一，获取整个页面的滚动距离：标准模式（文档有 DOCTYPE）下用 document.documentElement.scrollTop，怪异模式或旧版 WebKit 下用 document.body.scrollTop，所以兼容写法是两个相加或取其中非零的那个，比如写成 documentElement.scrollTop 或 body.scrollTop 的或运算取非零值；也可读取 document.scrollingElement?.scrollTop，或直接用 window.scrollY（等价于 window.pageYOffset），语义更清晰且没有兼容问题，水平方向对应 scrollLeft 和 window.scrollX。
-- 第二，获取元素内部滚动距离：直接用 element.scrollTop，前提是元素本身可滚动（overflow 为 auto 或 scroll 且内容超出）；如果是滚动容器内部还有多个元素，要注意取的是真正滚动的那个祖先节点。另外几个相关点：scrollTop 是可写属性，赋值就能滚动到指定位置；还可以配合 scrollTo、scrollBy、scrollIntoView 使用，scrollTo 支持行为参数实现平滑滚动；前面若有 DOM 或样式写入使布局失效，再读取 scrollTop 可能触发强制同步布局，所以在滚动事件里频繁读取要先合并读写顺序，最好用 requestAnimationFrame 节流。如果只是要判断某个元素是否进入视口，用 getBoundingClientRect 或 IntersectionObserver 比算 scrollTop 更准确也更省性能。
+独立滚动容器应读取实际滚动节点的 `element.scrollTop`，写入这个属性也能调整滚动位置。数值以 CSS 像素计，可以有小数。常规布局中滚到顶部是 0，列反向排列等场景可能得到负数，部分浏览器的边缘回弹还可能越过正常范围。
+
+`getBoundingClientRect().top` 是元素相对视口的位置，不能直接当作容器滚动距离。只关心可见性时可考虑 IntersectionObserver。滚动处理中尽量合并读取和写入，避免布局失效后反复同步测量。
 
 **常见追问**：那为什么在滚动事件里频繁读 scrollTop 会卡？你怎么优化？
 
 ---
 
-## 139. hybrid js如何调用native接口？
+## 138. hybrid js如何调用native接口？
 
 > 原题 ID：`q3316`
 
@@ -3812,7 +3757,7 @@ scrollTop 表示一个元素的内容在垂直方向被卷上去、也就是滚�
 在 Hybrid 架构里，WebView 是 JS 和 Native 的中间人，JS 不能直接调用 Native 方法，必须借助 WebView 暴露的通信通道。常见实现有三类。
 
 - 第一，URL Scheme 拦截：JS 发起一个特殊协议的请求，比如把 location.href 设成一个自定义协议，Native 的 WebView 在 Android 的 shouldOverrideUrlLoading 或 iOS 的 decidePolicyForNavigationAction 里拦截并解析参数，执行对应功能；优点是兼容性最好，几乎所有 WebView 都支持；缺点是参数长度有限、频繁跳转会有性能问题、且 location 跳转可能打断当前页面状态，所以也有用隐藏 iframe 发请求的变体。
-- 第二，注入全局对象：Android 用 addJavascriptInterface 把 Java 对象挂到 window 上，JS 可直接调用并同步取得返回值。在 Android API 17+ 且应用目标版本至少为 17 时，只暴露标记 @JavascriptInterface 的公共方法，子类重写时需重新标注。支持时可选 AndroidX WebKit 的 WebViewCompat.addWebMessageListener 并限制允许的来源；iOS 用 WKWebView 的 userContentController 加 addScriptMessageHandler，JS 通过 window.webkit.messageHandlers 发消息。优点是调用直观、能直接传参；缺点是要注意安全，Android 在 4.2 之前有通过反射调用任意系统方法的漏洞，所以只能暴露必要方法并加权限校验。
+- 第二，注入全局对象：Android 用 addJavascriptInterface 把 Java 对象挂到 window 上，JS 可直接调用并同步取得返回值。在 Android API 17+ 且应用目标版本至少为 17 时，只暴露标记 @JavascriptInterface 的公共方法，子类重写时需重新标注。该对象会暴露给 WebView 的所有框架，传统注入接口无法可靠识别调用框架来源，只应在全部内容受信时启用，加载不受信内容前移除。支持时可选 AndroidX WebKit 的 WebViewCompat.addWebMessageListener 并限制允许的来源；iOS 用 WKWebView 的 userContentController 加 addScriptMessageHandler，JS 通过 window.webkit.messageHandlers 发消息。优点是调用直观、能直接传参；缺点是要注意安全，Android 在 4.2 之前有通过反射调用任意系统方法的漏洞，所以只能暴露必要方法并加权限校验。
 - 第三，JSCore 直连或更现代的方案：旧 UIWebView 已弃用，过去访问 JSContext 的方式不适用于网页内容跨进程运行的 WKWebView，应使用其消息桥，Flutter 的 JS 通道、微信小程序的 JSBridge 都是类似封装。URL Scheme 和 WKScriptMessageHandler 默认采用异步消息，需要回调关联机制：每次调用生成唯一 callbackId，JS 把回调存在 map 里，Native 执行完成后通过统一的回调入口（比如触发一个约定的事件或调用全局的 invokeCallback）把结果按 callbackId 回传，同时要处理超时、失败和多次回调。
 
 工程上还要注意：统一封装成 JSBridge 模块而不是业务里散落调用、区分 iOS 和 Android 的实现、处理 WebView 未注入时的降级、以及安全上校验来源和参数、避免任意页面调用敏感接口。
@@ -3821,7 +3766,7 @@ scrollTop 表示一个元素的内容在垂直方向被卷上去、也就是滚�
 
 ---
 
-## 140. js里的多重继承怎么实现（call，es6 extend)？
+## 139. JavaScript 能否多重继承？借用构造函数、混入与 extends 有何差异？
 
 > 原题 ID：`q3327`
 
@@ -3831,96 +3776,94 @@ scrollTop 表示一个元素的内容在垂直方向被卷上去、也就是滚�
 
 **回答框架**：
 
-1) JS 原型链决定只能单继承；2) call/apply 借用构造函数只复制实例属性，无法继承原型方法；3) 用 mixin 把多个对象的方法混入原型；4) class 只能 extends 一个，需配合 mixin 函数实现。
+1) JS 原型链决定只能单继承；2) call/apply 借用构造函数可初始化实例属性，无法继承原型方法；3) 用 mixin 把多个对象的方法混入原型；4) class 只能 extends 一个，需配合 mixin 函数实现。
 
 **参考回答**：
 
 先讲为什么 JS 没有多重继承：JS 的对象模型是原型链，每个对象只有一个内部原型，所以一个构造函数或类只能有一条原型链，天然是单继承。要模拟多重继承，有几种方案。
 
-- 第一，用 call 或 apply 借用构造函数，也叫伪多重继承：在子类构造函数里依次调用多个父类构造函数，把父类的实例属性复制到子类实例上；它的局限是只能继承实例属性，父类原型上的方法不会被继承，而且如果父类构造函数有重复属性会互相覆盖，还需注意 this 的传递，ES class 构造器不能直接用 call 调用。
+- 第一，用 call 或 apply 借用构造函数，也叫伪多重继承：在子类构造函数里依次调用多个父类构造函数，以当前实例作为 this 执行各自的初始化逻辑；它的局限是只能继承实例属性，父类原型上的方法不会被继承，而且如果父类构造函数有重复属性会互相覆盖，还需注意 this 的传递，ES class 构造器不能直接用 call 调用。
 - 第二，原型混入（mixin）：把多个对象的属性和方法拷贝到子类的 prototype 上，用循环或 Object.assign 实现，这样能同时继承多个来源的方法；缺点是同名方法会互相覆盖、属性来源不清晰、无法用 instanceof 准确判断来源，而且只做浅拷贝。Object.assign 只复制可枚举自有属性，不能直接复制 class 原型上默认不可枚举的方法。涉及 super 时，拷贝后的方法仍基于原定义对象解析 super，不会自动改绑到目标原型。
-- 第三，组合方案：既有借用构造函数复制实例属性，又有原型混入继承方法，这就是早期最接近多重继承的写法。
+- 第三，组合方案：既有借用构造函数初始化实例属性，又有原型混入继承方法，这就是早期最接近多重继承的写法。
 - 第四，ES6 class 的写法：class 只能 extends 一个父类，但可以用 mixin 函数（接收父类返回子类的函数）串联，比如用 SubClass = MixinA(MixinB(Base)) 的形式层层包装，这样既能链式保留原型，又能组合多个能力来源。早期 React createReactClass 和 Vue 2 的 Options API 都有混入机制，现代 React 与 Vue 3 更常通过 Hooks 和 Composables 复用逻辑。工程实践上要注意：多重继承虽然听起来强大，但会让继承关系难以理解和维护，出现菱形继承这类冲突问题，所以更推荐用组合而非继承，也就是把能力拆成独立的函数或对象，通过组合调用实现复用，这也是现代前端更推崇自定义 Hook 和组合式函数的原因。
 
 **常见追问**：那 mixin 模式和组合模式相比，你更推荐哪个？为什么？
 
 ---
 
-## 141. Vue如何监听数据的变化？
+## 140. Vue 2 如何监听实际读取的数据？条件分支切换后，旧依赖为什么不再触发渲染？
 
 > 原题 ID：`q3328`
 
 **高频程度**：★★★★
 
-**考察点**：考察 Vue2 的依赖收集与派发更新机制，即发布订阅加数据劫持。
+**考察点**：考察 Watcher 的动态依赖收集、去重与清理。
 
 **回答框架**：
 
-1) 数据劫持：defineProperty 递归改写 get/set；2) 依赖收集：getter 里把当前 Watcher 加入 Dep；3) 派发更新：setter 里 dep.notify 通知 Watcher 更新；4) 数组靠重写七个方法，Vue3 换成 Proxy。
+用条件表达式推演首次依赖、重新求值和清理旧订阅，再区分失效与真正执行更新。
 
 **参考回答**：
 
-Vue2 监听数据变化的核心分三步。
+以模板读取 `showA ? a : b` 为例，假定其他位置没有读取这些字段。Vue 2 通过 Object.defineProperty 给已有数据属性安装访问器。首次渲染时渲染 Watcher 成为当前收集目标，若 showA 为真，就只会读取 showA 和 a，对应的 Dep 收集它。
 
-- 第一，数据劫持：用 Object.defineProperty 递归遍历 data 对象，对每个属性定义 get 和 set，把属性变成响应式的，读取时触发 getter，修改时触发 setter；对象会递归处理，出于性能与收益权衡，Vue 2 没有对数组的每个索引使用 defineProperty，已有访问器也无法覆盖未来新增的索引，数组 length 又不可重定义。更新指定索引可用 Vue.set 或 splice。Vue 包装了 push、pop、shift、unshift、splice、sort、reverse 七个方法并在其中手动触发更新，同时对数组元素为对象的情况也做递归劫持。
-- 第二，依赖收集：每个属性对应一个 Dep（依赖管理器），getter 里把当前正在求值的 Watcher 通过 dep.depend() 收集进自己的订阅者列表；Watcher 有三类，渲染 Watcher、计算属性 Watcher 和用户 Watcher（watch），渲染时执行 render 函数访问到的所有响应式数据都会把渲染 Watcher 收集为自己依赖，所以渲染 Watcher 就知道自己依赖了哪些数据。
-- 第三，派发更新：setter 里比较新旧值，如果变了就调用 dep.notify()，遍历订阅者列表，让每个 Watcher 执行更新；渲染 Watcher 重新执行 render 生成新的 VNode，再与旧 VNode 做 diff 并 patch 到真实 DOM；同时更新会被推入调度队列做异步批量处理，同一轮里的多次修改只渲染一次。整个过程本质是数据劫持加发布订阅模式的组合。Vue3 换成了 Proxy 加 effect 依赖系统，在 get 里 track 收集、在 set 里 trigger 通知，能直接监听属性增删和数组索引，惰性递归也提升了初始化性能。
+切换 showA 时，setter 通知依赖，渲染 Watcher 通常进入异步调度队列。重新求值时读取的是 showA 和 b。Watcher 对本轮遇到的依赖去重，并在求值结束后通过 cleanupDeps 移除本轮未再访问的旧订阅。因此刷新完成后，只修改 a 不再触发该渲染 Watcher，修改 b 则会。
 
-**常见追问**：那 computed 和 watch 的 Watcher 有什么不同？计算结果为什么能缓存？
+并非所有 Watcher 都立即重新渲染。惰性计算属性通常先标为需要重新计算，下次读取时再求值。用户 watch 回调与组件渲染也有各自的执行路径。
+
+**常见追问**：如果 showA 刚切换还未刷新就修改 a，为什么可能仍能通知原来的 Watcher？
 
 ---
 
-## 142. 看过Vue的源码吗（目前主要在理解原理阶段）？
+## 141. 面试中怎样用一条具体的 Vue 源码调用链说明自己的理解范围？
 
 > 原题 ID：`q3329`
 
 **高频程度**：★★★
 
-**考察点**：考察 Vue 原理掌握的真实深度与学习路径，能否讲清主干而不是空谈。
+**考察点**：考察源码阅读证据和把实现细节关联到可观察行为的能力。
 
 **回答框架**：
 
-1) 诚实说明读的范围和方式；2) 讲清主干：响应式、依赖收集与派发更新、虚拟 DOM 与 diff、模板编译、调度器；3) 举一个具体细节证明真读过；4) 说明原理对日常工作的帮助。
+说明亲自阅读的版本和模块，列出断点与复现条件，预测结果并说明哪些路径未验证。
 
 **参考回答**：
 
-我会诚实说明我主要是在理解原理阶段，读过核心模块的关键实现，没有逐行通读全部源码。Vue2 和 Vue3 的响应式实现不同：Vue2 用 Object.defineProperty 递归把 data 的每个属性转成 getter 和 setter，getter 里收集当前正在求值的 Watcher（依赖收集），setter 里通知这些 Watcher 更新（派发更新），每个组件对应一个渲染 Watcher，数据变化时触发组件重新渲染；它监听不到属性新增删除和数组索引，所以有 Vue.set 的补丁。
+先如实说明范围，是读过官方说明、跟过某个版本的断点，还是仅写过简化实现。若只理解原理，就把下面的过程作为验证方案，不要把它说成已经完成的个人经历。
 
-Vue3 改用 Proxy 代理整个对象，解决了这些盲区，并且改成 effect 加 track 和 trigger 的依赖系统，用 WeakMap 做依赖表，惰性递归让初始化更快。除响应式外，主干还包括虚拟 DOM 与 diff（同层比较、Vue2 双端比较、Vue3 最长递增子序列）、模板编译（parse、transform 优化、generate 生成 render 函数，以及静态提升和 Patch Flag）、以及调度器（异步更新队列加 nextTick 的微任务实现）。
+例如选择 Vue 2.7.16，组件模板只展示一个响应式计数。点击时连续修改两次，在属性 setter、Watcher.update、调度队列和组件 patch 入口设置断点。记录触发次数、Watcher 标识、状态值与当前 DOM 文本。预期两次赋值都可能通知依赖，同一个渲染 Watcher 在常规异步刷新前通常只入队一次。等待 nextTick 后再核对文本是否等于最终计数。
 
-以 Vue 2.6/2.7 为例，nextTick 内部维护回调数组，清空时优先用 Promise.then，不支持才降级 MutationObserver、setImmediate 和 setTimeout，Vue 3 则直接使用 Promise 微任务。数据变化时，Vue 2 会先把渲染 Watcher 放入调度队列，安排异步刷新。此时同步读 DOM 仍是旧值，修改后调用 nextTick 的回调排在刷新之后，能读到更新后的 DOM。Vue 3 的 nextTick 等待本轮刷新对应的 Promise。
+再做对照，把计数从模板和其他渲染依赖中移除，观察该组件的渲染 Watcher 是否还会被通知。这样能把订阅关系、更新合并和 DOM 提交区分开。若没有验证同步监听器或其他版本，明确限定结论范围。
 
-原理的用处很直接：知道依赖是渲染时收集的，就能理解为什么模板里没读到的数据变化不会触发更新；知道更新是批量的，就能解释为什么频繁改数据不会渲染多次。我的学习方式是读关键源码加手写 mini 版响应式和 diff，再写笔记验证理解。
-
-**常见追问**：那你能简单说说 Vue3 的依赖表大概是怎么组织的吗？
+**常见追问**：如果断点显示两个不同的 Watcher 都收到了通知，怎样确定哪个负责当前组件渲染？
 
 ---
 
-## 143. webpack编译和构建原理（分析依赖，chunk）没有说loader？
+## 142. Webpack 怎样把模块依赖图转换为入口、异步和共享 chunk？
 
 > 原题 ID：`q3330`
 
 **高频程度**：★★★★
 
-**考察点**：考察 webpack 的依赖图构建与 chunk 组织，不涉及 loader 细节。
+**考察点**：考察模块依赖与加载分组的区别，以及动态导入和共享依赖对产物的影响。
 
 **回答框架**：
 
-1) 初始化：读配置、建 Compiler、注册 Plugin、确定 entry；2) 构建：从 entry 递归分析模块依赖形成 module graph；3) chunk 生成：按入口、异步边界和 splitChunks 规则把模块组装成 chunk；4) seal 与 emit：优化、生成代码、写出前触发 emit、写出后触发 afterEmit。
+给出一个含同步、异步与共享边的依赖图，推演分块与优化，再用构建统计验证。
 
 **参考回答**：
 
-webpack 本质是一个模块打包器，核心流程分三大阶段。
+假设入口 main 静态导入 shell，点击后才 `import('./report')`。shell 和 report 都导入 utils。构建时 webpack 解析入口和各模块在 loader 转换后的依赖，形成模块图，记录谁引用谁、是同步依赖还是异步边界。
 
-- 第一，初始化：读取配置文件并合并命令行参数得到最终 options，创建 Compiler 对象（Compiler 可跨多轮编译复用，每轮有独立的 Compilation），注册所有 plugin，plugin 在 apply 方法里通过 tapable 往 Compiler 的钩子上挂回调，然后确定入口。
-- 第二，编译与构建，核心是依赖分析：从 entry 开始调用 compilation.addEntry，创建入口模块，按规则执行匹配的 loader，再解析转换后的模块源码找出其中的 import、require、动态 import 等依赖声明，把依赖相对路径解析成绝对路径，递归创建并处理依赖模块，直到整个依赖图构建完成；这一步形成 module graph，也就是谁依赖了谁。这个过程还会处理循环依赖、动态导入（它会形成一个异步边界，把后续模块挂到独立的子图上）和模块标识的生成。
-- 第三，chunk 生成与输出：webpack 在 seal 阶段按规则把 module 组合成 chunk，chunk 的来源主要有三种——每个入口对应一个初始 chunk、动态 import 通常形成异步分包点、以及 splitChunks 优化把公共依赖提取成独立 chunk；chunk 之间存在父子与加载依赖关系，运行时靠这些关系按需加载。优化阶段中，tree-shaking 会标记导出使用情况，结合准确的 sideEffects 声明跳过可安全省略的模块，再由压缩器删除无用代码、scope hoisting 合并模块作用域、压缩、确定模块 id 和 chunk id（生产环境用确定性 id 便于缓存），再通过模板生成最终代码，emit 钩子在写出前触发，插件此时仍可检查资源。写入输出文件系统后再触发 afterEmit。理解这条主干的实用价值在于：能解释为什么动态导入会多出一个 js 文件、为什么公共依赖会被抽出来、为什么某些模块没被打进去。
+分块时，入口及首屏同步需要的模块进入初始加载组。report 通常形成异步加载组。若 utils 已由入口提供，后续加载 report 时不必再下载同一份 utils。若多个异步页面共用某个较大的库，SplitChunks 可按缓存组、大小、复用次数等规则将它抽到共享 chunk。动态导入数量不等于最终文件数。
 
-**常见追问**：那 chunk 和 bundle 是一一对应的吗？什么情况下不是？
+运行时按需请求相应资源。用构建统计核对每个模块所属的 chunk、入口资源和异步依赖，再对照网络面板确认首次访问和重复访问的实际下载。若 report 也被同步路径引入，就要检查它是否已经进入首屏。
+
+**常见追问**：一个只在报表页使用的库出现在首屏资源中，应从哪些依赖路径和分包设置查起？
 
 ---
 
-## 144. Vue 单页应用的构建、路由与部署架构如何设计？
+## 143. Vue 单页应用的构建、路由与部署架构如何设计？
 
 > 原题 ID：`q3343`
 
@@ -3939,7 +3882,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 整体链路有几块。
 
 - 第一，入口与构建：index.html 里只有一个挂载点和一个入口脚本，主入口创建 Vue 实例并挂载应用；Vue 3 新项目一般用 create-vue 初始化，默认用 Vite 配合 Vue 插件，负责把单文件组件和 TypeScript 转译、打包、做热更新和资源处理，生产构建时做压缩、分包、tree-shaking 和加 hash。Vue CLI 加 webpack 常见于存量 Vue 2 或早期 Vue 项目。
-- 第二，路由：用 Vue Router 注册路由表，每个路径映射到一个组件；模式上历史模式 URL 干净但需要服务端把未匹配路径回退到 index.html，hash 模式不需要服务端配置但 URL 带井号；路由组件用动态导入做懒加载，配合路由守卫做鉴权、标题设置和埋点，配合 meta 做权限和缓存控制。
+- 第二，路由：用 Vue Router 注册路由表，每个路径映射到一个组件；模式上历史模式 URL 干净但需要服务端把应用路由回退到入口 HTML，并保留静态资源、API 和真实错误的响应语义，hash 模式不需要服务端配置但 URL 带井号；路由组件用动态导入做懒加载，配合路由守卫做鉴权、标题设置和埋点，配合 meta 做页面访问提示和缓存控制。服务端对每个资源操作仍需独立鉴权。
 - 第三，状态与数据：跨组件共享状态用 Pinia 或 Vuex，接口层统一封装请求库加拦截器处理鉴权、错误和 loading，并按模块组织 api 目录。
 - 第四，工程配套：按领域划分目录（views、components、stores、api、router、utils），配置环境变量区分多环境，接入错误监控和埋点，配置 CI 做构建与部署，静态产物上 CDN 并对 index.html 做不缓存、对带 hash 的静态资源做长期缓存。这套组合就是典型的 Vue SPA 工程实践。
 
@@ -3947,7 +3890,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 ---
 
-## 145. 如何自动构建前端项目并自动部署？
+## 144. 如何自动构建前端项目并自动部署？
 
 > 原题 ID：`q3353`
 
@@ -3965,7 +3908,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 核心要点有四个。
 
-- 第一，构建环境一致性：固定 Node 和包管理器版本、用 lockfile 精确安装、避免依赖本地未提交文件；把环境变量和配置按环境区分，通过 CI 的 secrets 注入，不要把密钥写在仓库里。
+- 第一，构建环境一致性：固定 Node 和包管理器版本、用 lockfile 精确安装、避免依赖本地未提交文件；把环境变量和配置按环境区分，部署凭据通过 CI 的 secrets 注入，仅供受控步骤使用。编入浏览器产物的变量均应视为公开信息，不能把服务端密钥放进 VITE_* 等客户端环境变量。
 - 第二，产物版本化：每次构建产出带唯一版本号或 git commit 的产物目录，不覆盖历史版本，这样才能一键回滚；静态资源用 contenthash 并长期缓存，入口 HTML 不缓存或要求重新验证。先增量上传新哈希资源并验证可访问，再原子切换入口 HTML 并刷新边缘缓存。旧哈希资源保留一段时间，让已经打开的页面仍能加载旧版异步 chunk。
 - 第三，部署原子性与回滚：不要直接解压覆盖正在服务的目录，而是先上传到新目录，再通过切换软链接或更新 CDN 指针原子生效，避免用户拿到半新半旧的资源；配合健康检查和冒烟测试，失败自动回滚到上一个版本。
 - 第四，质量门禁与灰度：CI 里跑 lint、类型检查、单测和构建，必要时加体积门禁；上线按灰度比例或按用户群逐步放量，观察错误率和性能指标正常后再全量。常见工具上，托管平台用 GitHub Actions、GitLab CI，自建用 Jenkins 加流水线脚本，部署目标可以是 S3 加 CloudFront、Nginx 静态目录、K8s 的 Ingress 加对象存储，或者 Vercel、Netlify 这类平台。另外要注意 CDN 缓存刷新、多环境隔离以及发布记录与通知。
@@ -3974,7 +3917,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 ---
 
-## 146. Vue 项目何时需要 jQuery？如何避免与响应式 DOM 管理冲突？
+## 145. Vue 项目何时需要 jQuery？如何避免与响应式 DOM 管理冲突？
 
 > 原题 ID：`q3354`
 
@@ -4010,7 +3953,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 ---
 
-## 147. 如何在移动端处理兼容性 ？（css前缀）？
+## 146. 移动端页面怎样兼容不同浏览器？什么时候需要 CSS 前缀？
 
 > 原题 ID：`q3384`
 
@@ -4020,7 +3963,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 **回答框架**：
 
-以目标设备与浏览器能力决定前缀、安全区和渐进增强。
+按目标设备和浏览器版本确定支持范围，检查前缀与特性降级，再用真机复现布局或输入差异。
 
 **参考回答**：
 
@@ -4044,7 +3987,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 ---
 
-## 148. js当中如何实现某一个数的阶乘 ？（只答了for循环）？
+## 147. 如何在 JavaScript 中实现非负整数的阶乘？怎样处理精度和输入边界？
 
 > 原题 ID：`q3389`
 
@@ -4054,7 +3997,7 @@ webpack 本质是一个模块打包器，核心流程分三大阶段。
 
 **回答框架**：
 
-用循环实现非负整数阶乘，并区分安全整数上限与实际舍入。
+约定整数输入和零阶乘，给出循环累乘与边界测试，再说明大数精度和递归深度限制。
 
 **参考回答**：
 
@@ -4076,7 +4019,7 @@ console.log(factorial(5n)) // 120n
 
 ---
 
-## 149. 前端应用如何设计可靠的 undo/redo？状态快照与命令模式如何取舍？
+## 148. 前端应用如何设计可靠的 undo/redo？状态快照与命令模式如何取舍？
 
 > 原题 ID：`q3544`
 
@@ -4086,7 +4029,7 @@ console.log(factorial(5n)) // 120n
 
 **回答框架**：
 
-维护可逆的历史记录，在快照、命令和差量之间权衡。
+演示连续编辑、撤销和新分支产生时历史如何变化，对照快照与可逆命令的存储和恢复代价。
 
 **参考回答**：
 
@@ -4100,7 +4043,7 @@ console.log(factorial(5n)) // 120n
 
 ---
 
-## 150. forEach和map的区别，可以改变原数组吗？
+## 149. forEach和map的区别，可以改变原数组吗？
 
 > 原题 ID：`q2391`
 
@@ -4142,7 +4085,7 @@ console.log(shared[0].n, copied[0].n) // 2, 1
 
 ---
 
-## 151. 如何判断一个变量是不是数组？
+## 150. 如何判断一个变量是不是数组？
 
 > 原题 ID：`q2393`
 
@@ -4152,7 +4095,7 @@ console.log(shared[0].n, copied[0].n) // 2, 1
 
 **回答框架**：
 
-优先用 Array.isArray，区分数组内部类型、原型链和类数组。
+给出标准判定方法，再用跨窗口数组、类数组和原型伪装说明其他判断方式的局限。
 
 **参考回答**：
 
@@ -4172,7 +4115,7 @@ instanceof Array 通常按当前构造器的原型链判断，跨环境可能失
 
 ---
 
-## 152. ES6中哪个方法可以实现数组去重？
+## 151. ES6中哪个方法可以实现数组去重？
 
 > 原题 ID：`q2439`
 
@@ -4182,7 +4125,7 @@ instanceof Array 通常按当前构造器的原型链判断，跨环境可能失
 
 **回答框架**：
 
-1) [...new Set(arr)] 或 Array.from(new Set(arr))，O(n) 时间 O(n) 空间；2) Set 用 SameValueZero 判等，NaN 视为相等；3) +0 与 -0 视为相等；4) 对象按引用比较，内容相同不会去重；5) 稀疏数组空槽会被当成 undefined。
+1) [...new Set(arr)] 或 Array.from(new Set(arr))，常见哈希实现平均 O(n) 时间 O(n) 空间；2) Set 用 SameValueZero 判等，NaN 视为相等；3) +0 与 -0 视为相等；4) 对象按引用比较，内容相同不会去重；5) 稀疏数组空槽会被当成 undefined。
 
 **参考回答**：
 
@@ -4196,7 +4139,7 @@ const unique = arr => [...new Set(arr)];
 // 或 Array.from(new Set(arr))
 ```
 
-复杂度：时间复杂度 O(n)，因为 Set 的 add/has 平均 O(1)；空间复杂度 O(n)。
+复杂度：在常见哈希实现、单次插入均摊常数时间的前提下，去重平均耗时 O(n)，空间最坏 O(n)。规范要求平均访问时间次线性，未指定必须用哈希表。
 
 边界 case：
 1. `NaN`：虽然 `NaN === NaN` 为 false，SameValueZero 会判定两个 NaN 相等，所以 `[...new Set([NaN, NaN])]` 得到 `[NaN]`，而 `indexOf` 无法找到 NaN。
@@ -4214,7 +4157,7 @@ console.log(unique([1, 2, 2, 3, NaN, NaN])); // [1, 2, 3, NaN]
 
 ---
 
-## 153. 遍历数组，for和forEach哪个快？
+## 152. 遍历数组，for和forEach哪个快？
 
 > 原题 ID：`q2443`
 
@@ -4251,7 +4194,7 @@ function sumEach(arr) {
 
 ---
 
-## 154. 监听数组时，一次修改为什么可能让回调执行两次？如何排查？
+## 153. 监听数组时，一次修改为什么可能让回调执行两次？如何排查？
 
 > 原题 ID：`q2547`
 
@@ -4290,7 +4233,7 @@ Vue 3 将带回调的 watch 任务标为允许递归调度（allowRecurse，部�
 
 ---
 
-## 155. 数组的reduce方法有用过吗？具体的用途？
+## 154. 数组的reduce方法有用过吗？具体的用途？
 
 > 原题 ID：`q2566`
 
@@ -4345,7 +4288,7 @@ console.log(reduceArray([], (a, b) => a + b, 0)) // 0
 
 ---
 
-## 156. 如果空数组调用reduce会发生什么？
+## 155. JavaScript 的空数组调用 reduce 时，不传初值和传 undefined 分别会怎样？
 
 > 原题 ID：`q2567`
 
@@ -4355,63 +4298,31 @@ console.log(reduceArray([], (a, b) => a + b, 0)) // 0
 
 **回答框架**：
 
-1) 空数组且不传初始值：规范要求抛 TypeError（没有可用起点）；2) 传了初始值：直接返回该初始值，回调一次都不执行；3) 一般规则：有初始值则从索引 0 遍历，无初始值则 取首个存在的元素并从其后遍历；4) Python 的 functools.reduce 行为一致。
+确认回调可调用，再检查是否提供第二个参数，最后比较空数组、全空槽和单元素。
 
 **参考回答**：
 
-空数组调用 reduce 且不传初始值会抛 TypeError；传了初始值则直接返回该初始值，回调不会执行。
+在回调可调用的前提下，reduce 需要一个起始累加值。提供第二个参数就用它，即使显式传入的是 undefined 或 null。省略第二个参数才会搜索第一个存在的索引，没有可用元素时抛 TypeError。
 
-reduce 的语义是：用二元函数把数组元素从左到右折叠成一个值。关键规则是——当数组为空且没有提供 initialValue 时，没有可用的“起点”，因此无法产生结果，规范要求抛出 TypeError（JS 中为 'Reduce of empty array with no initial value'）。
-
-若提供了 initialValue，则累加器从该值开始，空数组直接返回它，回调一次都不执行。
-
-以 JavaScript 为例：
 ```js
 const sum = (a, b) => a + b
+console.log([].reduce(sum, 0))         // 0
+console.log([].reduce(sum, undefined)) // undefined
+console.log([7].reduce(sum))           // 7
 try {
   [].reduce(sum)
-} catch (err) {
-  console.log(err instanceof TypeError) // true
+} catch (e) {
+  console.log(e instanceof TypeError)   // true
 }
-console.log([].reduce(sum, 0)) // 0
-console.log([].reduce(sum, 10)) // 10
 ```
 
-更一般地，reduce 的迭代过程是：若给了初始值，acc=initialValue，从索引 0 开始遍历；若没给，则取第一个存在的元素并从它之后开始，纯空槽数组同样没有起点。
-
-因此空数组在“没给初始值”时连 arr[0] 都取不到，只能报错。
-
-Python 的 functools.reduce 行为一致：reduce(f, []) 抛 TypeError（'reduce() of empty iterable with no initial value'），reduce(f, [], 0) 返回 0。
-
-核心代码（Python 模拟实现）：
-
-```python
-def my_reduce(func, iterable, *initial):
-    if len(initial) > 1:
-        raise TypeError("expected at most one initial value")
-    it = iter(iterable)
-    if initial:
-        acc = initial[0]
-    else:
-        try:
-            acc = next(it)
-        except StopIteration:
-            raise TypeError('reduce() of empty iterable with no initial value')
-    for x in it:
-        acc = func(acc, x)
-    return acc
-```
-
-- 边界 case：空数组 + 无初始值（抛错）；
-- 空数组 + 有初始值（返回初始值）；
-- 单元素数组 + 无初始值（返回该元素，回调不执行）；
-- 初始值为 undefined/null 时在 JS 中仍算“提供了初始值”，不会抛错。
+前三次调用都不会执行 sum。`new Array(3)` 虽然 length 为 3，但全是空槽。若原型链也没有对应索引，未提供初值仍会抛错。`[undefined]` 则有一个实际元素，不传初值会直接返回 undefined。求和通常传 0，求积通常传 1，不存在自然初值的聚合应显式约定空输入行为。
 
 **常见追问**：实际工程中怎么避免这个 TypeError？
 
 ---
 
-## 157. 数组初始长度为 2，在 forEach 中扩展到 10 会增加本次迭代次数吗？Vue 如何响应数组变化？
+## 156. 数组初始长度为 2，在 forEach 中扩展到 10 会增加本次迭代次数吗？Vue 如何响应数组变化？
 
 > 原题 ID：`q2575`
 
@@ -4464,7 +4375,7 @@ function visit(arr, callback) {
 
 ---
 
-## 158. 技术栈是vue，你们有用 TS吗？
+## 157. Vue 项目中怎样使用 TypeScript？如何约束组件和接口数据？
 
 > 原题 ID：`q2791`
 
@@ -4474,7 +4385,7 @@ function visit(arr, callback) {
 
 **回答框架**：
 
-围绕 Vue 项目里实际的 TypeScript 覆盖范围、边界校验和迁移成本作答。
+描述项目采用程度，选一个组件说明属性、事件和接口类型如何贯通，再解释运行时数据如何校验。
 
 **参考回答**：
 
@@ -4488,7 +4399,7 @@ Vue 3 单文件组件可用 script setup 配合 lang="ts"，通过 defineProps �
 
 ---
 
-## 159. React 类组件和函数组件有哪些区别？各适合什么场景？
+## 158. React 类组件和函数组件有哪些区别？各适合什么场景？
 
 > 原题 ID：`q2817`
 
@@ -4529,11 +4440,13 @@ export function FunctionCounter() {
 }
 ```
 
+与 Vue 对照时，可按 DOM 可用时间和清理时机来讲。Vue 的 onMounted、onUpdated、onUnmounted 大体对应挂载后、更新后和卸载后。React 函数组件每次渲染可能被重试或放弃，订阅应放在提交后运行的 Effect 中。依赖变化时先清理旧订阅，再建立新订阅，卸载时也要清理。需要在浏览器绘制前测量布局时可用 useLayoutEffect。不能机械地把所有 onUpdated 都换成一个空依赖数组的 useEffect。
+
 **常见追问**：函数组件里的闭包陷阱怎么解决？
 
 ---
 
-## 160. arguments如何转数组？
+## 159. arguments如何转数组？
 
 > 原题 ID：`q3312`
 
@@ -4543,7 +4456,7 @@ export function FunctionCounter() {
 
 **回答框架**：
 
-区分类数组 arguments、可迭代对象与剩余参数。
+区分类数组与数组，比较转换已有 arguments 和使用剩余参数的写法，说明适用的函数形式。
 
 **参考回答**：
 
@@ -4562,7 +4475,7 @@ console.log(tail('a', 'b'))    // ['b']
 
 ---
 
-## 161. JavaScript 如何每隔一秒依次输出数组元素？
+## 160. JavaScript 如何每隔一秒依次输出数组元素？
 
 > 原题 ID：`q3359`
 
@@ -4597,7 +4510,7 @@ async function printWithDelay(items) {
 
 ---
 
-## 162. 如何为对象数组添加按多个键排序的原型方法？
+## 161. 如何为对象数组添加按多个键排序的原型方法？
 
 > 原题 ID：`q3382`
 
@@ -4647,7 +4560,7 @@ if (!('sortBy' in Array.prototype)) {
 
 ---
 
-## 163. JavaScript 有哪些原始类型？应如何准确判断数据类型？
+## 162. JavaScript 有哪些原始类型？应如何准确判断数据类型？
 
 > 原题 ID：`q3387`
 
@@ -4672,7 +4585,7 @@ JS 数据类型分两大类：
 - null：表示“空值”，typeof null === 'object' 是历史遗留 bug
 - undefined：表示“未定义”，变量声明未赋值、函数无返回、访问不存在属性时得到
 - symbol：ES6 引入，唯一且不可变，常用作对象唯一键，避免属性名冲突
-- bigint：ES2020 引入，任意精度整数，字面量加 n，如 10n，不能与 number 混算
+- bigint：ES2020 引入，任意精度整数，字面量加 n，如 10n，不能直接与 number 混用做加减乘除等数值运算
 
 2) 引用类型：object（含 Array、Function、Date、RegExp、Map、Set 等，本质都是 object 的子类型）。
 
@@ -4702,13 +4615,15 @@ console.log(typeOf(new Date()));  // 'date'
 ```
 
 此工具仅用于常规调试，不能把返回的标签当作可信类型证明。
-边界 case：null、NaN、-0、BigInt 与 Number 混算抛 TypeError、Symbol 和 BigInt 都不可用 new 构造、跨 iframe 时 instanceof 失效（应改用 toString 或 Array.isArray）。
+边界 case：null、NaN、-0、BigInt 与 Number 可做关系比较（如 `1n < 2`），但 `1n + 2` 会抛 TypeError、Symbol 和 BigInt 都不可用 new 构造、跨 iframe 时 instanceof 可能失效（数组优先用 Array.isArray）。
+
+传参和赋值都按值复制。原始值没有可变的内部属性，对象值则可理解为对同一对象的引用。例如 b = a 后，若 a 是对象，修改 b.x 也能从 a.x 观察到。重新把 b 赋成另一个对象不会改变 a 指向的对象。
 
 **常见追问**：bigint 为什么不能和 number 直接混算？
 
 ---
 
-## 164. display:none和visibility:hidden的区别？
+## 163. display:none和visibility:hidden的区别？
 
 > 原题 ID：`q2376`
 
@@ -4732,7 +4647,7 @@ console.log(typeOf(new Date()));  // 'date'
 
 ---
 
-## 165. CSS 的 ::before 和 ::after 有什么区别？
+## 164. CSS 的 ::before 和 ::after 有什么区别？
 
 > 原题 ID：`q2380`
 
@@ -4774,37 +4689,33 @@ HTML 为 `<div class="box">内容</div>` 时，视觉上会显示“前内容后
 
 ---
 
-## 166. CSS 中百分比单位（%）与 vw/vh 有什么区别？
+## 165. 嵌套容器中，left: 50% 配合 translateX(-50%) 为什么能居中？换成 50vw 会怎样？
 
 > 原题 ID：`q2383`
 
 **高频程度**：★★★
 
-**考察点**：考察 CSS 百分比单位与视口单位的参照物及布局适用场景。
+**考察点**：考察定位偏移、变换和视口单位各自的计算基准。
 
 **回答框架**：
 
-1) 比较视口和各属性的百分比参照；2) 定位包含块与变换参考盒；3) 按场景选择单位；4) 移动视口高度适配。
+明确包含块和变换参考盒，代入具体尺寸计算，再改变视口和容器大小验证。
 
 **参考回答**：
 
-vw/vh 是视口单位，1vw=视口宽度的1%，1vh=视口高度的1%，而 % 是参照物由具体属性决定的比例，二者参照物完全不同。
+假设水平书写，视口宽 1200px，父容器建立绝对定位包含块，包含块宽 600px。子元素绝对定位，外边距为 0，变换参考盒宽 200px。
 
-核心区别在“参照物”。
+- `left: 50%` 按包含块宽度计算，把子元素左边缘放在距包含块左侧 300px 处。
+- `transform: translateX(-50%)` 按子元素自身变换参考盒宽度计算，向左移动 100px。最终左边缘距包含块左侧 200px，中心位于 300px。
+- 换成 `left: 50vw`，偏移量按视口宽度计算为 600px，仍从包含块左侧起算。平移后左边缘在 500px，元素中心在 600px，已经偏离容器中心。
 
-1) vw/vh：相对浏览器视口（viewport）。1vw = 视口宽度的 1%，1vh = 视口高度的 1%。例如视口 1200×800，则 1vw=12px，1vh=8px。窗口缩放时它们会跟着变，所以适合做全屏布局、随窗口自适应的字号/间距/大区块。
-2) %：普通流中的 width: 50% 相对包含块宽度计算，height: 50% 通常需要包含块高度确定，否则可能按 auto 处理。物理方向的 padding 和 margin 百分比（包括上下）相对包含块的 inline size，水平书写时即宽度。
-   - 绝对定位通常以最近建立对应包含块的祖先的内边距盒为参照。fixed 通常相对视口，但非 none 的 transform 等也可能使祖先成为固定定位包含块。
-   - font-size 的百分比相对父元素字号，translate(x%, y%) 则相对自身变换参考盒的宽和高。
-3) 适用场景： - 全屏首屏、背景图、随窗口缩放的标题字号 → vw/vh。 - 栅格列宽、卡片占父容器比例、响应式内边距 → %。
-4) 注意 vh 在移动端的坑：浏览器地址栏收起/展开会改变视口高度，100vh 常导致内容被遮挡或出现滚动条，可用 dvh/svh/lvh（动态/小/大视口单位）或 JS 修正。
-5) 还有 vmin/vmax：取视口宽高中较小/较大者，适合保证元素在横竖屏都不溢出。
+垂直方向的 top 和 translateY 也要分别看包含块高度和自身参考盒高度，vh 则取视口高度比例。排查偏移时先确认哪个祖先建立了包含块，再检查变换参考盒、边距及其他变换。
 
-**常见追问**：为什么 left: 50% 配合 translateX(-50%) 可以居中？如果父级设置了 transform，fixed 子元素的定位参照会怎样变化？
+**常见追问**：父容器宽度不变，子元素宽度从 200px 变为 300px，哪一段偏移量会变化？
 
 ---
 
-## 167. class和function的区别？
+## 166. class和function的区别？
 
 > 原题 ID：`q2387`
 
@@ -4836,7 +4747,7 @@ class 是创建对象的语法糖，本质仍是基于原型链的函数，但 c
 
 ---
 
-## 168. loader和plugin的区别？
+## 167. loader和plugin的区别？
 
 > 原题 ID：`q2412`
 
@@ -4850,11 +4761,11 @@ class 是创建对象的语法糖，本质仍是基于原型链的函数，但 c
 
 **参考回答**：
 
-loader 是文件转换器，负责把非 JS 资源转成模块；plugin 是构建流程扩展器，通过钩子介入 webpack 整个生命周期。
+loader 负责按规则转换单个模块的内容，可处理 JS 和其他资源；plugin 是构建流程扩展器，通过钩子介入 webpack 整个生命周期。
 
 在 webpack 中，loader 和 plugin 解决的是两个不同层面的问题。
 
-1. loader：模块级转换。例如通过 babel-loader 转换 JS 语法，或用 css-loader 解析 CSS 中的依赖。loader 本质是一个函数，接收源文件内容，返回转换后的内容（或 source map）。它按规则匹配：module.rules 里 test 匹配文件，use 指定 loader 链，执行顺序从右到左、从下到上。常见例子：babel-loader 把 ES6+ 转 ES5，css-loader 把 CSS 转成 JS 模块，style-loader 把 CSS 注入 DOM，webpack 5 已内置 Asset Modules，图片和字体通常无需旧版 file-loader。
+1. loader：模块级转换。例如通过 babel-loader 转换 JS 语法，或用 css-loader 解析 CSS 中的依赖。loader 本质是一个函数，接收源文件内容，输出转换后的内容，必要时通过回调附带 source map。它按规则匹配：module.rules 里 test 匹配文件，use 指定 loader 链，未被 pitch 短路时，normal 链从右向左执行。常见例子：babel-loader 把 ES6+ 转 ES5，css-loader 把 CSS 转成 JS 模块，style-loader 把 CSS 注入 DOM，webpack 5 已内置 Asset Modules，图片和字体通常无需旧版 file-loader。
 2. plugin：构建流程级扩展。plugin 是一个带有 apply(compiler) 方法的类/函数，通过 compiler 和 compilation 暴露的钩子（hooks）在特定时机执行逻辑。webpack 本身就是一个基于 Tapable 的发布订阅系统，plugin 可以监听如 Compiler 的 emit、done 和 Compilation 的 processAssets 等钩子，做打包优化、资源管理、环境变量注入等。常见例子：HtmlWebpackPlugin 生成 HTML 并自动注入 bundle，MiniCssExtractPlugin 抽离 CSS 文件，DefinePlugin 注入全局常量，webpack 5 内置 output.clean: true 可清理输出目录。
 
 通俗类比：把 webpack 构建比作一条工厂流水线。loader 是流水线上的加工机器，对每个零件（文件）做打磨、翻译、压缩；plugin 是工厂里的工程师，可以改变流水线布局、增加质检环节、在成品出厂前贴标签。loader 只关心“这个文件怎么变成模块”，plugin 关心“整个构建过程怎么跑”。
@@ -4865,7 +4776,7 @@ loader 是文件转换器，负责把非 JS 资源转成模块；plugin 是构�
 
 ---
 
-## 169. rem 与 vw、vh 分别以什么为基准，应该怎样选择？
+## 168. rem 与 vw、vh 分别以什么为基准，应该怎样选择？
 
 > 原题 ID：`q2437`
 
@@ -4897,7 +4808,7 @@ loader 是文件转换器，负责把非 JS 资源转成模块；plugin 是构�
 
 ---
 
-## 170. 前端组件间的 EventBus 如何分发事件？怎样避免重复订阅和内存泄漏？
+## 169. 前端组件间的 EventBus 如何分发事件？怎样避免重复订阅和内存泄漏？
 
 > 原题 ID：`q2454`
 
@@ -4923,9 +4834,9 @@ EventBus 的核心原理可以类比成“公司内部广播系统”：发布�
 4. 发布 publish/emit：根据事件类型从订阅表取出处理器列表，依次调用。
 5. 取消订阅 unsubscribe/off：从对应列表中移除处理器，避免内存泄漏。
 
-浏览器中常见的 mitt 等事件总线在同一 JS 执行环境内维护内存订阅表，emit 通常同步调用监听器。Vue 组件卸载或 React effect 清理时，应使用相同的函数引用执行 off。
+浏览器中常见的 mitt 等事件总线在同一 JS 执行环境内维护内存订阅表，emit 通常同步调用监听器。Vue 组件卸载或 React effect 清理时，应使用相同的函数引用执行 off。挂载时只注册一次，避免每次渲染创建新的匿名监听器。自建总线若规定同一个处理器只订阅一次，可按事件类型用 Set 保存函数引用。
 
- 以 JavaScript EventEmitter 为例：on(event, listener) 把 listener 存入 events[event] 数组；emit(event, ...args) 遍历数组调用；once 包装成只执行一次后自动 off；removeListener 删除。
+ 以 JavaScript EventEmitter 为例：on(event, listener) 把 listener 存入 events[event] 数组；emit(event, ...args) 遍历数组调用；once 包装器在调用业务回调前先解除订阅，避免回调中再次 emit 造成重入；removeListener 删除。
 
 适用场景：模块/组件间解耦、同一 SPA 内的跨组件通信、插件系统、消息通知、状态变更广播。
 
@@ -4935,31 +4846,31 @@ EventBus 的核心原理可以类比成“公司内部广播系统”：发布�
 
 ---
 
-## 171. updateChildren方法: 新旧虚拟节点的子节点对比？
+## 170. Vue 2 的 updateChildren 在没有 key 且四种首尾比较都失败时怎样处理？
 
 > 原题 ID：`q2461`
 
 **高频程度**：★★★
 
-**考察点**：按 Vue 2 双端扫描说明命中、移位、查表、空位和收尾。
+**考察点**：考察无 key 的查找回退、旧位置标记和最坏复杂度。
 
 **回答框架**：
 
-按 Vue 2 双端扫描说明命中、移位、查表、空位和收尾。
+给出首尾都失配的例子，追踪中间命中和空位处理，再比较同类型列表的就地复用。
 
 **参考回答**：
 
-updateChildren 维护旧头、旧尾、新头、新尾。跳过旧数组已经移走的空位，依次检查头头、尾尾、旧头新尾、旧尾新头是否满足 sameVnode。命中后 patch 对应节点并移动指针，交叉命中时若允许移动，还需把实际节点放到对应位置。
+Vue 2 更新子节点时，新旧列表先尝试头头、尾尾和两种交叉比较。没有 key 也会执行这些检查。四种都失败且新头没有 key 时，无法按业务标识查表，改用 findIdxInOld 在剩余旧区间中按 sameVnode 线性查找。
 
-四种都未命中时，拿新头的 key 在剩余旧节点映射中寻找。无 key 时仍会先尝试上述头尾比较，失配才可能线性查找。命中索引后再次确认 sameVnode，即使 key 相同，标签或相关类型不同也可能需要新建。复用并移动后把 oldCh[idxInOld] 设为 undefined，后续扫描跳过。
+例如旧标签顺序为 `[div, span, p, em]`，新顺序为 `[span, div, em, p]`，均不设 key，其他条件兼容。旧两端 div、em 与新两端 span、p 都不匹配。扫描找到中间的 span 后，先 patch，允许移动时把它放到旧头前面，将旧位置标为 undefined 并推进新头。后续指针遇到该空位会跳过。找不到兼容项时才新建。
 
-旧节点先用完就按锚点插入剩余新节点，新节点先用完则移除旧节点。唯一稳定 key 下通常线性，反复线性查找可能二次退化。
+反复扫描可能退化到平方时间，但没有 key 不等于每轮都扫描。若列表全是同类型组件，头头可能一路命中，原实例会按位置保留，排序后草稿等局部状态可能跟错数据。稳定唯一的业务 key 能明确身份，并在首尾失配时支持映射查找。
 
-**常见追问**：为什么查表得到相同的 key 后仍需执行 sameVnode？
+**常见追问**：为什么全是同类型输入组件的列表，即使没有触发线性回退，也可能在重排后显示错误草稿？
 
 ---
 
-## 172. 何时使用 Vue 的 KeepAlive？它与 HTTP keep-alive 有什么区别？
+## 171. 何时使用 Vue 的 KeepAlive？它与 HTTP keep-alive 有什么区别？
 
 > 原题 ID：`q2485`
 
@@ -4983,7 +4894,7 @@ HTTP keep-alive 讨论的是多次请求复用网络连接。HTTP/1.1 默认允�
 
 ---
 
-## 173. 有了解composition api底层怎么实现的吗？
+## 172. 有了解composition api底层怎么实现的吗？
 
 > 原题 ID：`q2543`
 
@@ -4993,7 +4904,7 @@ HTTP keep-alive 讨论的是多次请求复用网络连接。HTTP/1.1 默认允�
 
 **回答框架**：
 
-区分 Composition API 的逻辑组织与 Vue 3 的响应式追踪、订阅和调度。
+从 setup 中创建一个状态开始，追踪读取时的依赖收集、写入后的调度与组件卸载时的清理。
 
 **参考回答**：
 
@@ -5008,7 +4919,7 @@ Composition API 允许在 setup 或组合函数中按功能组织状态、派生
 
 ---
 
-## 174. Vuex 和 localStorage 的区别？
+## 173. Vuex 和 localStorage 的区别？
 
 > 原题 ID：`q2611`
 
@@ -5033,7 +4944,7 @@ Vuex 是内存中的响应式状态管理容器，localStorage 是浏览器持�
 
 ---
 
-## 175. defer 与 async 脚本的加载和执行时机有什么区别？
+## 174. defer 与 async 脚本的加载和执行时机有什么区别？
 
 > 原题 ID：`q2385`
 
@@ -5049,9 +4960,9 @@ Vuex 是内存中的响应式状态管理容器，localStorage 是浏览器持�
 
 以 HTML 中直接声明的外部经典脚本为例，两者的共同点是都会让外部 JS 的下载与 HTML 解析并行进行，因此下载阶段不会阻塞解析器。区别在执行时机和执行顺序。defer 的脚本下载不阻塞解析，但要等整个文档解析完成之后、DOMContentLoaded 事件触发之前，才按脚本在文档中出现的顺序依次执行，所以它适合依赖 DOM、或者彼此之间有依赖关系的脚本，比如多个模块按顺序初始化。
 
-async 的脚本下载同样不阻塞解析，但一旦下载完成就立即执行，而 JS 执行和 HTML 解析在主线程上是互斥的，所以若此时仍在解析就会打断解析；多个 async 脚本的执行顺序完全取决于网络下载完成的先后，无法保证，因此它适合完全独立、无依赖的脚本，比如统计代码、广告、埋点。普通 script 则更差，下载和执行都会阻塞解析。
+async 的脚本下载同样不阻塞解析，资源就绪后会尽快在主线程执行，而 JS 执行和 HTML 解析在主线程上是互斥的，所以若此时仍在解析就会打断解析；多个 async 脚本之间没有文档顺序保证，DOMContentLoaded 不专门等待它们，因此它适合完全独立、无依赖的脚本，比如统计代码、广告、埋点。未设置这两个属性的外部经典脚本通常会暂停解析，等待脚本获取和执行。
 
-例如，两个带 defer 的 script 会保证前一个先于后一个执行，且都在 DOMContentLoaded 之前；两个带 async 的 script 则是谁先下载完谁先跑，顺序不确定。
+例如，两个带 defer 的 script 会保证前一个先于后一个执行，且都在 DOMContentLoaded 之前；两个带 async 的 script 谁先执行没有可靠保证，也可能在 DOMContentLoaded 后才运行。
 
 - 注意：defer 只对外部脚本有效，内联脚本上的 defer 会被忽略；
 - async 对内联经典脚本同样无效，模块脚本的规则另计；
@@ -5061,38 +4972,31 @@ async 的脚本下载同样不阻塞解析，但一旦下载完成就立即执�
 
 ---
 
-## 176. 单页应用（SPA）与多页应用（MPA）有什么区别？如何选型？
+## 175. 一个站点既有公开内容页又有登录后的工作台，如何选择 SPA、MPA 或混合架构？
 
 > 原题 ID：`q2471`
 
 **高频程度**：★★★
 
-**考察点**：考察 SPA 与 MPA 在路由、渲染、SEO 与状态管理上的取舍。
+**考察点**：考察以页面访问、交互状态和交付要求选择导航与渲染方式。
 
 **回答框架**：
 
-①MPA：服务端路由、模板直出完整 HTML、整页刷新；SPA：前端路由、JS bundle 渲染、API 取数局部更新。②取舍：首屏性能、交互体验、SEO、状态共享、工程部署、安全。③选型：复杂交互与多端复用选 SPA，内容型与 SEO 敏感选 MPA。④演进：SSR/SSG 加 hydration 的混合方案，以及岛屿架构。
+先区分导航与首屏生成方式，再按两类页面的目标选型，最后验证跨边界体验。
 
 **参考回答**：
 
-MPA 多页应用以服务端路由和整页刷新为核心：浏览器请求 URL，服务端路由并渲染完整 HTML，页面间跳转触发整页加载，典型是 JSP、PHP、Django、Rails 和传统电商后台。SPA 单页应用以客户端路由和前端渲染为核心：首次加载 HTML 壳加 JS bundle，前端路由接管 URL，组件渲染后通过 fetch 调 API 取数据做局部更新，典型是 React、Vue、Angular 后台和 SaaS。
+先拆开两个决定。SPA 站内导航通常复用当前文档，MPA 在页面间切换文档。首屏 HTML 则可以静态生成、服务端渲染或由客户端补齐。SPA 也能先收到服务器生成的 HTML，MPA 也能部署为多份静态文件。
 
-取舍有六点：
+公开文章、商品详情等页面需要稳定 URL、可抓取正文和较低的首次访问成本。可按更新频率使用静态生成或 SSR，只为交互区域加载脚本。工作台内经常切换筛选器、编辑草稿和多步流程，使用客户端路由更容易保留内存状态，但要控制入口脚本并处理刷新恢复。
 
-- 首屏与性能上，MPA 服务端直出通常更快，SPA 首屏需下载解析大 bundle，可用 SSR、SSG、代码分割优化；
-- 交互体验上，SPA 局部更新无白屏、支持前进后退和状态保持，MPA 每次跳转整页刷新体验割裂；
-- SEO 上 MPA 对爬虫友好，SPA 需 SSR 或预渲染；
-- 状态共享上 SPA 内存中共享全局状态方便，MPA 依赖 URL、Cookie 或服务端 session；
-- 工程与部署上 MPA 多入口、后端模板耦合，SPA 前后端分离、CDN 静态部署但需处理路由 fallback（如 Nginx try_files，否则刷新 404）；
-- 安全上 SPA 要防 XSS、注意 token 存储与 CSRF，MPA 依赖服务端 session 和 CSRF token。
+两部分可以独立部署，通过普通链接跨区，也可在支持混合渲染的框架内按路由配置。需统一身份校验和错误处理，防止公开缓存混入个性化数据。实际验收看首屏可见时间、连续导航延迟、返回时状态恢复及爬虫获得的内容。
 
-选型上，复杂交互、频繁局部更新、多端复用选 SPA；内容型、SEO 敏感、页面独立、团队按页分工选 MPA。现代实践常用 Next.js、Nuxt 的 SSR/SSG 加客户端 hydration 兼顾首屏与交互。
-
-**常见追问**：SPA 首屏优化的主要手段有哪些？为什么 history 路由必须在服务端配置 fallback？
+**常见追问**：工作台切回公开页面再返回时，哪些状态需要存进 URL 或草稿存储？
 
 ---
 
-## 177. 组件的设计规范：比如说你设计一个button，怎么样能够设计出一个好的 button？
+## 176. 如何设计支持原生表单、键盘操作和加载状态的 Button 组件？
 
 > 原题 ID：`q2682`
 
@@ -5102,25 +5006,25 @@ MPA 多页应用以服务端路由和整页刷新为核心：浏览器请求 URL
 
 **回答框架**：
 
-①职责单一与语义正确：渲染原生 button 或补 role 与键盘事件。②对外契约：props 枚举化、事件语义清晰、rest 透传保留原生能力、插槽支持组合。③状态完备：hover/active/focus-visible/disabled/loading，loading 防重复提交且不抖动。④受控与非受控、主题化 design token、无障碍与可测试。
+选择原生语义和默认类型，设计属性透传与状态约束，再验证键盘、焦点、主题和表单行为。
 
 **参考回答**：
 
-好的组件设计等于稳定清晰的对外契约加单一职责与可组合性加无障碍与可访问性加可主题化与可扩展加受控非受控双模式加完备的边界处理。以 Button 为例：
+以 Button 为例，先让调用方保留原生按钮的语义和行为，再扩展视觉与业务状态。
 
 - 第一，职责单一与语义正确，Button 只负责触发一个动作，不塞业务逻辑，底层应渲染原生 button 元素保证键盘 Enter/Space 可触发、可聚焦、被读屏识别，如果用 div 模拟必须补 role、tabindex 和键盘事件，否则是反模式。
 - 第二，对外契约，props 用 type（primary/secondary/danger/text）、size、disabled、loading、block、icon、htmlType 等枚举化命名并给默认值。htmlType 映射到原生 type，通常默认设为 button，避免放入 <form> 后误触发提交，需要提交时再显式设为 submit。事件 onClick 语义清晰且 loading 与 disabled 时阻止点击，还要把剩余属性 rest 透传给原生元素，让用户能用 aria、data、form 等原生能力，避免封装过度导致能力丢失，插槽支持图标加文字、纯图标（需 aria-label）。
 - 第三，状态完备，覆盖 default、hover、active、focus-visible、disabled、loading 以及危险态和成功态，loading 时加 aria-busy、禁用重复提交并保留宽度避免布局抖动。
-- 第四，受控与非受控，Button 通常无内部状态，但更通用的组件如 Input、Modal 要同时支持 value/defaultValue、open/defaultOpen 两种模式，这是组件库成熟度的标志。
+- 第四，受控与非受控，普通动作按钮通常不需要两套值管理模式。需要外部聚焦时应透传 ref 到原生按钮，React 18 的函数组件常用 forwardRef，React 19 可将 ref 作为 prop 接收。
 - 第五，可主题化，用 design token（CSS 变量）控制颜色、圆角、间距而不是硬编码，支持 className 和 style 覆盖，必要时提供多态渲染能力。
 - 第六，无障碍，对比度达标、focus 可见、图标按钮有可读名称，注意 disabled 会让元素不可聚焦，某些需要提示原因的场景用 aria-disabled 加阻止点击更友好。
 - 第七，可测试与文档，单测覆盖点击、禁用、loading 不触发，并提供 Storybook 示例。
 
-**常见追问**：forwardRef 和 rest props 透传为什么是组件库兼容原生能力的关键？什么场景该用 aria-disabled 而不是原生 disabled？
+**常见追问**：什么场景适合用 aria-disabled 保留可聚焦性？还需要怎样阻止按钮激活和表单重复提交？
 
 ---
 
-## 178. CommonJS和ES6模块化有什么区别，设计一个方法，让CommonJS导出的模块也能改变其内部变量？
+## 177. 如何让 CommonJS 的使用方读取和更新模块内部计数？与 ESM 的实时绑定有何差异？
 
 > 原题 ID：`q2827`
 
@@ -5136,7 +5040,7 @@ MPA 多页应用以服务端路由和整页刷新为核心：浏览器请求 URL
 
 CommonJS 和 ES6 模块的主要区别：
 
-- 第一，加载时机不同，CommonJS 是运行时加载，require 同步执行，ES6 模块在编译时静态分析，import 会被提升到顶部。
+- 第一，加载时机不同，CommonJS 是运行时加载，require 同步执行，ESM 的静态导入在链接阶段建立绑定，模块求值与依赖加载是不同步骤。
 - 第二，导出值不同，CommonJS 导出的基本类型是值拷贝、对象是引用拷贝，模块内部变量变化不会影响已导出的基本类型值；ES6 模块提供的是实时绑定（live binding），内部变量变化会实时反映到导入方。导入绑定只读，导入方不能给它重新赋值，但仍可修改可变对象的属性。
 - 第三，动态性不同，CommonJS 可以动态条件 require，ES6 的 import 必须静态声明，但可用 import() 动态导入。
 - 第四，循环依赖处理不同，CommonJS 可能拿到未完成的 exports 对象，ESM 提供 live binding，但过早读取尚未初始化的绑定可能触发 TDZ。
@@ -5152,7 +5056,9 @@ CommonJS 中需区分允许外部修改和只让外部读取最新值：
 let count = 0
 exports.getCount = () => count
 exports.setCount = value => { count = value }
+```
 
+```js
 // main.cjs
 const counter = require('./counter.cjs')
 counter.setCount(3)
@@ -5161,41 +5067,37 @@ console.log(counter.getCount()) // 3
 
 工程上还要注意不要直接给 exports 赋值，那会断开它与 module.exports 的引用导致导出失效。
 
-**常见追问**：ESM 的 live binding 在编译期是怎么实现的？Node 里 ESM 导入 CommonJS 模块会发生什么？
+**常见追问**：把导出对象中的数值属性解构到局部变量，为什么后续赋值不会同步到它？
 
 ---
 
-## 179. 小程序和 h5 架构上有什么不同？
+## 178. 微信小程序传统 WebView 架构与 H5 在渲染、数据更新和宿主能力上有何区别？
 
 > 原题 ID：`q3247`
 
 **高频程度**：★★★
 
-**考察点**：考察双线程沙箱架构与浏览器单线程 DOM 架构的本质差异。
+**考察点**：考察逻辑层和视图层的通信、Web DOM 访问及宿主平台约束。
 
 **回答框架**：
 
-①线程模型：小程序逻辑层与渲染层双线程通过 Native 桥通信；H5 单线程直接操作 DOM。②视图方式：WXML/WXSS 编译期模板只能数据绑定，H5 可动态操作 DOM。③能力与权限：小程序通过 wx API 调原生能力但受审核限制，H5 受同源与浏览器能力限制。④数据流与性能：setData 是跨线程通信有开销，H5 数据流自由；小程序有包体积与分包限制。
+先界定运行环境，再追踪一次数据更新，最后比较宿主 API、性能与发布约束。
 
 **参考回答**：
 
-小程序和 H5 的根本差异在运行环境与线程模型。H5 运行在浏览器内核里，JS 引擎与渲染引擎共享主线程，通过 DOM 和 CSSOM 直接操作页面，遵循 W3C 标准，任何浏览器都能跑。
+H5 运行在浏览器或 WebView 中，页面脚本可通过 DOM 和 CSSOM 操作文档。脚本和部分渲染工作共享主线程，长任务可能拖慢交互，但浏览器也有其他线程，不能把整套浏览器说成单线程。
 
-- 以微信小程序的传统 WebView 模式为例，宿主 App 提供容器，逻辑层和渲染层分离：逻辑层是独立 JS 引擎（iOS 用 JavaScriptCore，Android 用 V8），跑业务 JS，没有 DOM 和 BOM；
-- 渲染层用 WebView 或自研渲染引擎负责 WXML/WXSS 渲染，多个页面可能是多个 WebView；
-- 两层通过 Native 层（微信是 WeixinJSBridge）做消息转发，setData 本质就是一次跨线程通信，数据要序列化后传递，所以大数据量或高频调用会卡顿。
+微信小程序传统 WebView 架构将逻辑层和渲染层分开。逻辑层通过宿主提供的接口处理业务，不能像网页脚本那样直接操作视图中的 DOM。视图通过 WXML、WXSS 和组件描述，用户事件再回传逻辑层。
 
-视图描述上，H5 用 HTML/CSS/JS 可动态创建任意 DOM，小程序用 WXML/WXSS 是编译期模板，可用内置组件和自定义组件，不能直接操作 DOM，动态性靠数据绑定加 setData 驱动。能力与权限上，H5 受同源策略、CORS、Cookie 限制，系统能力依赖浏览器 API 或 JSBridge，能力弱且碎片化；小程序通过 wx 系列 API 直接调用宿主封装的原生能力（登录、支付、扫码、蓝牙、文件），权限由宿主统一管控，但受平台审核与类目限制。
+例如选择商品时，调用 setData 会同步更新对应的 this.data，并把更新异步传给视图层。一次提交大量数据或高频跨层通信会增加成本，应只传变化的路径，合并频繁更新，避免把纯逻辑数据全部送去渲染。
 
-数据流上，H5 可以直接改 DOM 或用响应式框架，小程序数据流是单向异步的「逻辑层 state 到 setData 到渲染层」，微信小程序单次 setData 传输的数据不能超过 1024 KB，宜只提交变更字段。性能上，H5 首屏受网络和解析影响白屏明显可做 SSR，微信普通小程序主包和单个分包各不超过 2 MB，总包上限为 20 MB。开通虚拟支付的小游戏等有单独规则，可达 30 MB，具体以目标平台审核规则为准。大型项目需规划分包加载，同时关注冷启动和热启动的差异。
-
-取舍上，H5 跨端、生态开放、迭代免审核，小程序体验接近原生、能力丰富、有平台流量入口但封闭且平台绑定，工程上常用 Taro、uni-app 一套代码多端编译来平衡复用与体验。
+H5 侧要核对浏览器兼容性、网络策略和可用的桥接能力。小程序可使用宿主的登录、支付等接口，但受授权、审核、基础库版本和分包规则约束。具体渲染引擎和包体限制应按目标平台与版本核对。
 
 **常见追问**：setData 的性能优化有哪些实践？为什么小程序不设计成单线程？
 
 ---
 
-## 180. 原生 H5 的优势与局限是什么？何时应引入框架或工具库？
+## 179. 原生 H5 的优势与局限是什么？何时应引入框架或工具库？
 
 > 原题 ID：`q2746`
 
@@ -5246,7 +5148,7 @@ console.log(counter.getCount()) // 3
 
 ---
 
-## 181. Promise、async/await 的关系是什么？如果 async 函数里 throw error，外层怎么捕获？
+## 180. Promise、async/await 的关系是什么？如果 async 函数里 throw error，外层怎么捕获？
 
 > 原题 ID：`q1894`
 
@@ -5304,7 +5206,7 @@ Promise 像一张“未来会兑现的提货券”，async/await 像把提货券
 
 ---
 
-## 182. EventSource 与 fetch + ReadableStream 有什么区别？如何选型？
+## 181. EventSource 与 fetch + ReadableStream 有什么区别？如何选型？
 
 > 原题 ID：`q3139`
 
@@ -5320,11 +5222,11 @@ Promise 像一张“未来会兑现的提货券”，async/await 像把提货券
 
 EventSource 是浏览器内置的 SSE 客户端，只支持 GET 且不能自定义请求头；fetch + ReadableStream 是更底层的通用流式方案，可发 POST、加允许的自定义请求头、手动解析 SSE 帧，但需要自己处理重连、事件解析和取消。
 
-两者本质都是基于 HTTP 长连接做服务端推送，区别在于抽象层级。
+二者都可以消费 HTTP 响应流。fetch 也能读取有限长度的文件或其他流式响应，不要求长连接或 SSE 格式。
 
 1) EventSource（SSE 标准客户端）
 
-- 浏览器原生 API：new EventSource(url)，自动解析 text/event-stream 格式（data:、event:、id:、retry: 字段），自动按 retry 重连，若已有非空事件 ID，重连时可携带 Last-Event-ID，能否补发还取决于服务端。
+- 浏览器原生 API：new EventSource(url)，自动解析 text/event-stream 格式（data:、event:、id:、retry: 字段），发生可恢复中断时自动重连，retry 可调整等待时间，HTTP 204 则通知客户端停止重连，若已有非空事件 ID，重连时可携带 Last-Event-ID，能否补发还取决于服务端。
 - 限制：只能 GET；不能自定义请求头（无法加 Authorization、X-Token 等）；不能带请求体；跨域受 CORS 限制且 withCredentials 需服务端配合；没有内置超时选项，可用 close() 主动取消。
 - 适用：公开的、无需鉴权头（或鉴权走 Cookie）的单向推送，如行情、通知、日志流。
 
@@ -5341,7 +5243,7 @@ EventSource 是浏览器内置的 SSE 客户端，只支持 GET 且不能自定�
 
 ---
 
-## 183. Composition API 相比 Options API 的工程收益与适用边界是什么？
+## 182. Composition API 相比 Options API 的工程收益与适用边界是什么？
 
 > 原题 ID：`q1896`
 
@@ -5365,7 +5267,7 @@ Composition API 对 TypeScript 的推断、泛型封装和依赖显式表达通�
 
 ---
 
-## 184. Vue created 中发起异步请求后，回调里何时能访问组件状态和 DOM？
+## 183. Vue created 中发起异步请求后，回调里何时能访问组件状态和 DOM？
 
 > 原题 ID：`q2595`
 
@@ -5379,7 +5281,7 @@ Composition API 对 TypeScript 的推断、泛型封装和依赖显式表达通�
 
 **参考回答**：
 
-在 Vue 的 `created`（Vue 2）或 setup 逻辑中，组件的响应式状态已经可以读写，因此异步请求回调通常可以更新 data/ref/computed 依赖。但 `created` 并不保证组件 DOM 已挂载；请求何时返回也不构成 DOM 已存在的保证。
+Vue 2 和 Vue 3 的选项式 API 都提供 `created`，此时 data、方法等已经初始化。Vue 3 的 setup 在选项式初始化前执行，通常读写其中已创建的 ref 或 reactive 状态，不能通过 this 访问尚未初始化的 data。请求回调可更新可写状态，由计算属性派生显示值。但 `created` 并不保证组件 DOM 已挂载；请求何时返回也不构成 DOM 已存在的保证。
 
 需要读取或操作真实 DOM 时，应在 `mounted`/`onMounted` 之后进行；状态更新导致的 DOM 刷新还需要等待 `nextTick`。如果请求在组件卸载后返回，应取消请求或忽略过期结果，避免更新无效组件或覆盖更晚的响应。
 
@@ -5389,7 +5291,7 @@ Composition API 对 TypeScript 的推断、泛型封装和依赖显式表达通�
 
 ---
 
-## 185. 异步获取内容高度未知时，前端如何稳定布局并避免 CLS？
+## 184. 异步获取内容高度未知时，前端如何稳定布局并避免 CLS？
 
 > 原题 ID：`q2665`
 
@@ -5399,21 +5301,23 @@ Composition API 对 TypeScript 的推断、泛型封装和依赖显式表达通�
 
 **回答框架**：
 
-1) 优先从图片/媒体元数据预留 aspect-ratio；2) 对文本/卡片使用骨架、min-height 或 contain-intrinsic-size；3) 避免在顶部插入未预留内容；4) 在必要时使用虚拟列表/测量缓存；5) 用真实设备的 CLS 和交互体验验证。
+1) 优先从图片/媒体元数据预留 aspect-ratio；2) 对文本/卡片使用骨架、min-height 或在尺寸包含时使用 contain-intrinsic-size；3) 避免在顶部插入未预留内容；4) 在必要时使用虚拟列表/测量缓存；5) 用真实设备的 CLS 和交互体验验证。
 
 **参考回答**：
 
-异步内容高度未知时，目标不是保证页面永不变化，而是避免内容加载后把用户正在阅读或点击的区域突然推开。图片、视频和广告位应尽早提供宽高或 `aspect-ratio`；卡片/文本可使用与真实内容接近的 skeleton、`min-height` 或 `contain-intrinsic-size` 预留空间。
+异步内容高度未知时，目标不是保证页面永不变化，而是避免内容加载后把用户正在阅读或点击的区域突然推开。图片、视频和广告位应尽早提供宽高或 `aspect-ratio`；卡片/文本可使用接近真实高度的骨架和 `min-height` 预留空间。若用 `content-visibility: auto` 跳过离屏内容，在尺寸包含生效期间可用 `contain-intrinsic-size` 提供估算尺寸。单独设置它不等于给普通内容指定最小高度。
 
 对于瀑布流或长列表，可在离屏时测量、缓存已知高度，或用虚拟列表减少同时布局的节点。新内容尽量追加在稳定区域，避免在视口顶部无预留插入；字体加载、图片解码和错误状态也应纳入设计。
 
 最后用真实网络、设备和内容长度监测 CLS、滚动跳动和交互中断。过度固定高度会产生空白或裁剪，需要在稳定性与信息密度间取舍。
 
+瀑布流可让每张卡片进入当前预估总高度最低的一列，按原图宽高比和预估文字高度累计，避免仅按卡片数均分。图片解码或字体变化后用尺寸观察结果修正累计值，合并同一帧的读写。视口上方的卡片尽量保持所属列和滚动锚点，只调整后续布局。是否允许 10 像素误差要看列宽、设备和视觉影响，用布局偏移、列高差及滚动帧耗时验证，不能照搬固定阈值。
+
 **常见追问**：为什么仅在开发环境用固定短文案测试，容易漏掉生产中的 CLS 问题？
 
 ---
 
-## 186. React Hooks 如何在状态更新后触发重新渲染？
+## 185. React Hooks 如何在状态更新后触发重新渲染？
 
 > 原题 ID：`q2670`
 
@@ -5433,41 +5337,39 @@ Composition API 对 TypeScript 的推断、泛型封装和依赖显式表达通�
 
 是否重渲染/跳过还受 state identity、memo、父组件和并发调度影响。理解时应区分“组件函数重新执行”“DOM 实际变更”和“effect 执行”三个阶段。
 
+Vue computed 对响应式读取建立依赖。React 函数组件的派生值通常直接由本次 props 和 state 计算；只有计算确实昂贵且依赖稳定时才考虑 useMemo，并列全依赖。不要为了同步一份本可计算的状态而额外设置 effect 和第二次更新。
+
 **常见追问**：为什么在一次点击回调中连续调用两次 `setCount(count + 1)` 可能只加一？
 
 ---
 
-## 187. Promise 的状态机、链式调用与错误传播机制是什么？
+## 186. Promise 链中漏写 return 为什么会提前继续，后面的 catch 还能捕获错误吗？
 
 > 原题 ID：`q2689`
 
 **高频程度**：★★★
 
-**考察点**：考察 Promise 的状态、then 链返回规则、thenable 吸收与异常传播。
+**考察点**：考察 then 返回的新 Promise 采用何种结果，以及未接入链的异步任务如何影响错误传播。
 
 **回答框架**：
 
-1) 说明 pending 到 fulfilled/rejected 的一次性转移；2) `then` 总返回新 Promise；3) 返回值、Promise/thenable 和 throw 的不同结果；4) 用 `catch` 处理前链异常；5) 处理未捕获 rejection 和并发组合。
+比较返回 undefined 和返回异步结果，区分当前回调同步抛错与独立任务拒绝，再解释恢复和继续传播。
 
 **参考回答**：
 
-Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected，状态不会再改变。
+then 返回新的 Promise。回调正常执行但没有 return，等同返回 undefined。即使回调启动了另一个请求，新 Promise 也可以在请求结束之前兑现。
 
-`then` 不会修改原 Promise，而是返回一个新的 Promise：
+例如 `load().then(data => { save(data) }).then(refresh).catch(report)`，若 save 返回一个稍后拒绝的 Promise，refresh 可能先运行，末尾 catch 也接不到这次独立拒绝。但若 save 是普通函数且在调用时同步抛错，该异常仍会使当前 then 返回的 Promise 拒绝。
 
-- 回调返回普通值时新 Promise fulfilled；
-- 返回另一个 Promise/thenable 时会等待其结果；
-- 回调抛出异常时新 Promise rejected。
+改成 `load().then(data => save(data)).then(refresh).catch(report)`，新 Promise 就会采用 save 返回的 Promise 或 thenable 的结果。保存成功才刷新，失败则跳过 refresh，沿链传到 catch。使用 async 回调时也要 return 或 await 该异步工作。
 
-`catch(fn)` 可理解为 `then(undefined, fn)`，能够处理其前面链路中传播来的 rejection；处理函数若返回正常值，后续链可以恢复为 fulfilled。异步回调中的异常若没有接入 Promise 链，仍可能不会被同一个 catch 捕获。
+若 report 正常返回，后续链可以恢复成功。若调用方仍需识别失败，应重新抛错或返回拒绝的 Promise。
 
-使用 `Promise.all`、`allSettled`、`race` 等组合时要明确失败语义、取消/超时策略和未处理 rejection 监控。
-
-**常见追问**：为什么在 `then` 回调里忘记 `return` 一个异步操作，可能让后续链过早继续？
+**常见追问**：把回调改成 async 却仍不 await 或 return 保存请求，能保证 refresh 等待保存吗？
 
 ---
 
-## 188. v-if 与 v-show 有什么区别？应如何按渲染与切换成本选型？
+## 187. v-if 与 v-show 有什么区别？应如何按渲染与切换成本选型？
 
 > 原题 ID：`q1537`
 
@@ -5491,7 +5393,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 ---
 
-## 189. AI 数据可视化：通过 Recharts 将 AI 分析后的简历评分、多维对比以直观的雷达图形式呈现，让数据“会说话”？
+## 188. AI 数据可视化：通过 Recharts 将 AI 分析后的简历评分、多维对比以直观的雷达图形式呈现，让数据“会说话”？
 
 > 原题 ID：`q1982`
 
@@ -5501,7 +5403,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 **回答框架**：
 
-将评分语义、证据和不确定性映射为可比较且可访问的图表。
+定义评分维度与量程，校验返回数据后映射到图表，补上缺失值、文本替代和解释依据。
 
 **参考回答**：
 
@@ -5515,7 +5417,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 ---
 
-## 190. margin(top,left,right,bottom)设置负值有何效果？
+## 189. CSS 中四个方向的负 margin 分别会怎样影响布局？
 
 > 原题 ID：`q2428`
 
@@ -5525,7 +5427,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 **回答框架**：
 
-根据正常流、宽度约束及相邻外边距折叠推断负 margin 的实际效果。
+区分水平和垂直方向，用相邻盒子说明负外边距对自身与后续内容的影响，再检查折叠和溢出。
 
 **参考回答**：
 
@@ -5541,7 +5443,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 ---
 
-## 191. 你脚手架那块的话，我理解是说，可以通过指令生成一些项目的模板，是这样子的吗？
+## 190. 你脚手架那块的话，我理解是说，可以通过指令生成一些项目的模板，是这样子的吗？
 
 > 原题 ID：`q2707`
 
@@ -5574,7 +5476,7 @@ Promise 初始为 pending，之后只能一次性变为 fulfilled 或 rejected�
 
 ---
 
-## 192. 项目中如何使用 TypeScript 保障接口与状态的类型安全？
+## 191. 项目中如何使用 TypeScript 保障接口与状态的类型安全？
 
 > 原题 ID：`q2719`
 
@@ -5629,7 +5531,7 @@ function consume(raw: unknown) {
 
 ---
 
-## 193. 浏览器的重排（layout/reflow）与重绘分别是什么？如何减少它们的代价？
+## 192. 浏览器的重排（layout/reflow）与重绘分别是什么？如何减少它们的代价？
 
 > 原题 ID：`q1415`
 
@@ -5639,7 +5541,7 @@ function consume(raw: unknown) {
 
 **回答框架**：
 
-按布局、绘制和合成定位性能瓶颈，避免强制同步布局。
+分别举尺寸变化和颜色变化的例子，追踪布局、绘制与合成阶段，再演示如何减少强制同步布局。
 
 **参考回答**：
 
@@ -5653,7 +5555,7 @@ function consume(raw: unknown) {
 
 ---
 
-## 194. LCP 从 3.7s 降到 1.8s，你具体做了哪些优化？怎么测量？
+## 193. LCP 从 3.7s 降到 1.8s，你具体做了哪些优化？怎么测量？
 
 > 原题 ID：`q1903`
 
@@ -5663,7 +5565,7 @@ function consume(raw: unknown) {
 
 **回答框架**：
 
-用相同口径测量 LCP，按四个阶段归因并区分实验与现场数据。
+统一前后测试条件并定位 LCP 元素，将耗时拆成可测阶段，逐项解释优化证据与归因限制。
 
 **参考回答**：
 
@@ -5686,7 +5588,7 @@ function consume(raw: unknown) {
 
 ---
 
-## 195. 如何优化SPA首屏加载速度慢的问题？
+## 194. 如何优化SPA首屏加载速度慢的问题？
 
 > 原题 ID：`q2477`
 
@@ -5696,7 +5598,7 @@ function consume(raw: unknown) {
 
 **回答框架**：
 
-按首屏关键路径分析 SPA 网络、脚本执行和内容渲染。
+分解首屏的网络、脚本执行与渲染耗时，按瓶颈选择拆包、预加载或预渲染，并核对交互代价。
 
 **参考回答**：
 
@@ -5710,7 +5612,7 @@ function consume(raw: unknown) {
 
 ---
 
-## 196. Vue 2 编译器的 optimize 怎样标记静态节点和静态根？运行时何时可以跳过更新？
+## 195. Vue 2 编译器的 optimize 怎样标记静态节点和静态根？运行时何时可以跳过更新？
 
 > 原题 ID：`q2610`
 
@@ -5720,7 +5622,7 @@ function consume(raw: unknown) {
 
 **回答框架**：
 
-区分 Vue 2 编译期静态节点、静态根、渲染缓存及运行时跳过条件。
+沿 Vue 2 模板的语法树解释静态判定和静态根筛选，再说明生成的渲染代码怎样复用结果。
 
 **参考回答**：
 
@@ -5736,7 +5638,7 @@ Vue 3 还有静态提升、patch flag 和动态子节点收集等机制，应按
 
 ---
 
-## 197. three.js 场景的射线检测和加速结构应如何选择？
+## 196. three.js 场景的射线检测和加速结构应如何选择？
 
 > 原题 ID：`q3251`
 
@@ -5746,7 +5648,7 @@ Vue 3 还有静态提升、patch flag 和动态子节点收集等机制，应按
 
 **回答框架**：
 
-区分 Three.js 射线分发、网格求交、场景级筛选与几何加速。
+先限定射线的候选对象，再比较包围体过滤与层次加速结构，用场景变化频率和实测开销选型。
 
 **参考回答**：
 
@@ -5765,7 +5667,7 @@ Mesh.raycast 通常先检测世界空间包围球，将射线转换到局部空�
 
 ---
 
-## 198. 如何实现SEO优化？
+## 197. 如何实现SEO优化？
 
 > 原题 ID：`q3285`
 
@@ -5775,7 +5677,7 @@ Mesh.raycast 通常先检测世界空间包围球，将射线转换到局部空�
 
 **回答框架**：
 
-从可抓取、可索引、内容质量和真实体验评估搜索优化。
+检查页面可抓取性和索引状态，处理内容、链接和元数据，再用抓取与搜索表现验证效果。
 
 **参考回答**：
 
@@ -5789,7 +5691,7 @@ Mesh.raycast 通常先检测世界空间包围球，将射线转换到局部空�
 
 ---
 
-## 199. 在什么情况下判断预加载（点击时利用150ms延迟进行预加载）？
+## 198. 如何根据用户点击意图决定是否预加载资源？怎样验证提前加载的收益？
 
 > 原题 ID：`q3369`
 
@@ -5799,7 +5701,7 @@ Mesh.raycast 通常先检测世界空间包围球，将射线转换到局部空�
 
 **回答框架**：
 
-按导航意图、资源成本和取消条件选择预取时机。
+说明怎样识别用户意图，估算提前量、命中率和带宽代价，再决定触发、取消和缓存策略。
 
 **参考回答**：
 
@@ -5832,7 +5734,7 @@ function onDown(event, preload) {
 
 ---
 
-## 200. JavaScript 条件运算符由哪些部分组成？如何补全 `? HEALTH_THRESHOLDS.heavy : HEALTH_THRESHOLDS.light` 来选择阈值？
+## 199. JavaScript 条件运算符由哪些部分组成？如何补全 `? HEALTH_THRESHOLDS.heavy : HEALTH_THRESHOLDS.light` 来选择阈值？
 
 > 原题 ID：`q1639`
 
@@ -5865,7 +5767,7 @@ JavaScript 会先计算 `isHeavyLoad`；结果为 truthy 时只求值并返回�
 
 ---
 
-## 201. EventSource.close() 有什么作用？应在何时调用？
+## 200. EventSource.close() 有什么作用？应在何时调用？
 
 > 原题 ID：`q2058`
 
@@ -5900,7 +5802,7 @@ const unsubscribe = subscribe(console.log)
 
 ---
 
-## 202. 可选调用 onOpen?.() 在什么情况下短路，什么情况下仍会报错？
+## 201. 可选调用 onOpen?.() 在什么情况下短路，什么情况下仍会报错？
 
 > 原题 ID：`q2061`
 
@@ -5943,7 +5845,7 @@ onOpen = 42;
 
 ---
 
-## 203. TypeScript 里的 type 和 interface 有什么区别？
+## 202. TypeScript 里的 type 和 interface 有什么区别？
 
 > 原题 ID：`q1869`
 
@@ -5960,7 +5862,7 @@ onOpen = 42;
 通俗类比一下：interface 像是给一个对象形状立了一份可以续签的合同，同一个名字能多次追加条款；type 像是给某个类型起了个外号，起完就固定了，不能再追加定义。具体区别有几点。
 
 - 第一是能描述的类型范围：interface 只能描述对象类型，包括带函数、数组、类实例的形状，但不能直接写联合、元组、条件类型、映射类型、模板字面量类型；type 几乎可以给任何类型起别名，包括 type Status = 'on' | 'off' 这种联合类型。
-- 第二是声明合并：同名的 interface 会自动合并成员，这是它独有的能力，常用来扩展第三方库的类型，比如给 Window 或者 Express 的 Request 加字段；而同名的 type 会直接报重复标识符错误。
+- 第二是声明合并：同一作用域中同名的 interface 可以合并成员，重复声明的非函数属性类型必须一致，同名方法可以形成重载。不同模块的同名接口不会仅因名字相同就合并。声明合并常用来扩展第三方库的类型，比如给 Window 或者 Express 的 Request 加字段；而同名的 type 会直接报重复标识符错误。
 - 第三是扩展方式：interface 用 extends，而且可以同时继承多个；type 用交叉类型 &。这一点有个实践差别——extends 在成员冲突时会报错，提示更清晰；例如 `{ x: string } & { x: number }` 的同名属性 x 推导为 never，通常在使用时才暴露问题。若冲突的是判别字段，整个交叉类型也可能被化简为 never。
 - 第四是实现关系：class 可以 implements 一个 interface，也可以 implements 一个具有静态已知成员的对象类型别名或此类对象的交叉类型，不能直接 implements 联合类型。接口间可用 extends，类实现接口则用 implements。
 - 第五是性能和语义：interface extends 可以构成扁平对象类型，接口之间的类型关系可缓存。相比多层 & 交叉，复杂项目中可能减少重复比较，不能据此推断所有 type 都更慢。语义上，interface 更偏向「定义一个契约、一个可被别人实现的形状」，type 更偏向「给已有类型起个别名或者做类型运算」。
@@ -5971,7 +5873,7 @@ onOpen = 42;
 
 ---
 
-## 204. 前端框架如何实现数据与视图的双向绑定？
+## 203. 前端框架如何实现数据与视图的双向绑定？
 
 > 原题 ID：`q2452`
 
@@ -5981,7 +5883,7 @@ onOpen = 42;
 
 **回答框架**：
 
-拆开状态驱动界面与用户事件写回状态两条路径。
+沿状态更新到控件显示、用户输入到状态写回两条路径，解释依赖跟踪、监听和循环更新控制。
 
 **参考回答**：
 
@@ -5995,7 +5897,7 @@ React 受控组件显式传入 value 或 checked，在 onChange 中更新状态�
 
 ---
 
-## 205. 可视化平台如何通过中间表示和适配层与不同渲染引擎通信？
+## 204. 可视化平台如何通过中间表示和适配层与不同渲染引擎通信？
 
 > 原题 ID：`q2662`
 
@@ -6034,7 +5936,7 @@ React 受控组件显式传入 value 或 checked，在 onChange 中更新状态�
 
 ---
 
-## 206. SameSite=Strict、Lax、None 分别在什么跨站请求场景下携带 Cookie？
+## 205. SameSite=Strict、Lax、None 分别在什么跨站请求场景下携带 Cookie？
 
 > 原题 ID：`q2765`
 
@@ -6064,50 +5966,37 @@ SameSite 控制浏览器在跨站请求中是否携带 Cookie，核心是区分�
 
 不设 Secure 会被浏览器拒绝。第三方 Cookie 限制仍可能阻止发送，跨源 fetch 也需指定 credentials: "include"。
 
-通俗类比：Cookie 像一张门禁卡。
-
-- Strict 是“只认本楼内部通道”，从外面进来一律不认；
-- Lax 是“你从正门走进来可以刷卡，但从窗户/后门递东西不行”；
-- None 是“任何入口都认，但卡必须加密防伪（Secure）”。
+Secure 约束 Cookie 的发送通道，不能给 Cookie 内容本身加密或防伪。SameSite 也不能替代服务端授权和必要的跨站请求防护。
 
 **常见追问**：跨站导航与嵌入式请求对 Cookie 的发送条件有什么不同？
 
 ---
 
-## 207. 如何解释 Vue 的 v-show，以及它与 v-if 的选型边界？
+## 206. Vue 的 v-show 如何恢复 display？为什么切换后元素仍不显示或后台任务仍在运行？
 
 > 原题 ID：`q3170`
 
 **高频程度**：★★★
 
-**考察点**：区分条件挂载和 CSS 显隐的初始成本、切换成本及副作用。
+**考察点**：考察内联 display 记录、CSS 层叠、组件根节点与副作用生命周期。
 
 **回答框架**：
 
-高频切换且需保留状态时用 v-show。初始不需要挂载或隐藏时需要卸载组件可用 v-if。
+检查指令绑定目标和内联值，再看最终计算样式、过渡与祖先隐藏，最后处理仍在运行的任务。
 
 **参考回答**：
 
-v-show 是 Vue 的条件渲染指令，通过切换元素 CSS 的 display 属性来控制显隐，元素始终保留在 DOM 中，适合频繁切换的场景。
+Vue 的 v-show 保留已挂载的元素，通过修改内联 display 控制可见性。以 Vue 3 常规客户端挂载为例，指令记录原有内联 display，隐藏时写入 none，显示时恢复记录值。若原内联值就是 none，恢复时通常清空这一声明，让样式表决定最终值。
 
-v-show 与 v-if 都是 Vue 中用于条件渲染的指令，但底层机制完全不同。 原理：v-show 在编译阶段会被处理成一条指令，运行时通过修改元素 style.display 的值（隐藏设为 none，显示时恢复记录的内联值，初始为 none 时会清空该内联声明）来隐藏/显示元素。元素本身始终存在于 DOM 树中，只是不可见。
+如果条件已为真却不显示，先在开发者工具核对实际根元素和计算样式。类规则仍可能设置 display: none，祖先也可能隐藏整棵子树。反过来，样式表中的 `display: flex !important` 可能覆盖指令写入的普通内联 none。还应核对离场过渡是否结束，以及指令是否绑定到单一元素根。
 
-而 v-if 是真正的条件渲染，会根据条件动态创建或销毁元素及其子组件，切换时触发组件的生命周期钩子（创建和挂载包括 created、mounted，卸载后 Vue 2 用 destroyed，Vue 3 用 unmounted），并且是惰性的——初始为假时什么都不做。
+即使初始条件为假，子组件也可能执行 mounted 中的请求、订阅和定时器。隐藏不会自动触发卸载。需要暂停工作时可监听显隐状态并显式清理，或在希望销毁普通子树时改用 v-if 并在卸载时释放资源。
 
-通俗类比：v-show 像给房间拉上窗帘，房间还在，只是看不见；v-if 像直接把房间拆掉，需要时再重新盖。
-
-适用场景：
-
-- v-show：需要频繁切换显示状态（如 tab 切换、下拉菜单、鼠标悬停提示），因为切换开销小，只改样式。
-- v-if：条件很少改变（如权限控制、首屏懒加载），因为初始渲染开销小，且能真正销毁组件释放资源。
-
-注意：v-show 不支持 <template> 元素，也不能和 v-else 搭配使用；v-if 则支持。即使初始为假，v-show 仍会挂载子组件并执行其请求或订阅。隐藏后这些副作用也不会自动停止。样式表里的 display: flex !important 等声明可能覆盖指令写入的内联 display，造成隐藏失效。
-
-**常见追问**：v-show 初始为假时子组件是否会发起 mounted 中的请求？为什么切换显隐时订阅仍在运行？
+**常见追问**：显示时恢复了空的内联 display，为什么最终计算样式可能是 flex、block 或 none？
 
 ---
 
-## 208. 前端应用为何需要本地持久化？它如何减轻网络重传与服务端压力？
+## 207. 前端应用为何需要本地持久化？它如何减轻网络重传与服务端压力？
 
 > 原题 ID：`q3333`
 
@@ -6135,7 +6024,7 @@ v-show 与 v-if 都是 Vue 中用于条件渲染的指令，但底层机制完�
 
 ---
 
-## 209. 前端本地持久化有哪些实现方式？localStorage 的边界是什么？
+## 208. 前端本地持久化有哪些实现方式？localStorage 的边界是什么？
 
 > 原题 ID：`q3334`
 
@@ -6145,7 +6034,7 @@ v-show 与 v-if 都是 Vue 中用于条件渲染的指令，但底层机制完�
 
 **回答框架**：
 
-按容量、生命周期、同步开销和敏感性选择浏览器存储。
+按容量、数据结构、异步访问和保留期限比较方案，再处理配额失败、过期与敏感字段。
 
 **参考回答**：
 
@@ -6159,7 +6048,7 @@ localStorage 不自带过期和事务，跨标签页读改写可能相互覆盖�
 
 ---
 
-## 210. 如何选择或集成 WYSIWYG 编辑器，并处理安全、扩展和内容存储？
+## 209. 如何选择或集成 WYSIWYG 编辑器，并处理安全、扩展和内容存储？
 
 > 原题 ID：`q3349`
 
@@ -6169,7 +6058,7 @@ localStorage 不自带过期和事务，跨标签页读改写可能相互覆盖�
 
 **回答框架**：
 
-从内容模型、插件能力、兼容性及安全边界选择富文本编辑器。
+按文档模型和扩展要求筛选编辑器，演示粘贴、存储与回显链路，再验证清洗和格式兼容性。
 
 **参考回答**：
 
@@ -6183,7 +6072,7 @@ localStorage 不自带过期和事务，跨标签页读改写可能相互覆盖�
 
 ---
 
-## 211. meta viewport 与 http-equiv 分别有什么作用和使用边界？
+## 210. meta viewport 与 http-equiv 分别有什么作用和使用边界？
 
 > 原题 ID：`q3321`
 
@@ -6209,7 +6098,7 @@ localStorage 不自带过期和事务，跨标签页读改写可能相互覆盖�
 
 ---
 
-## 212. Vue 3 的 ref 和 reactive 在替换、模板解包与 watch 监听上有何区别？
+## 211. Vue 3 的 ref 和 reactive 在替换、模板解包与 watch 监听上有何区别？
 
 > 原题 ID：`q1872`
 
@@ -6234,7 +6123,7 @@ ref 可包装基本类型和对象，在 JS 里通过 .value 访问。reactive �
 
 ---
 
-## 213. TanStack Virtual 解决了什么问题？
+## 212. TanStack Virtual 解决了什么问题？
 
 > 原题 ID：`q1877`
 
@@ -6266,7 +6155,7 @@ TanStack Virtual 解决的是长列表/大表格等场景下一次性渲染海�
 
 ---
 
-## 214. 上线后用户反馈审批页面偶发白屏，你会怎么定位？
+## 213. 上线后用户反馈审批页面偶发白屏，你会怎么定位？
 
 > 原题 ID：`q1881`
 
@@ -6296,7 +6185,7 @@ TanStack Virtual 解决的是长列表/大表格等场景下一次性渲染海�
 
 ---
 
-## 215. 对话状态用 Pinia 还是用 Composition API？
+## 214. 对话状态用 Pinia 还是用 Composition API？
 
 > 原题 ID：`q2056`
 
@@ -6321,17 +6210,19 @@ import { defineStore } from 'pinia'
 type Message = { id: string; text: string }
 export const useChatStore = defineStore('chat', {
   state: () => ({
-    sessions: [] as { id: string }[],
-    currentId: '',
-    messages: [] as Message[],
-    streaming: false
+    sessions: [] as { id: string; messages: Message[] }[],
+    currentId: ''
   }),
   getters: {
     current: s => s.sessions.find(x => x.id === s.currentId)
   },
   actions: {
-    append(message: Message) {
-      this.messages.push(message)
+    upsertMessage(sessionId: string, message: Message) {
+      const session = this.sessions.find(s => s.id === sessionId)
+      if (!session) return
+      const i = session.messages.findIndex(m => m.id === message.id)
+      if (i < 0) session.messages.push(message)
+      else session.messages[i] = message
     }
   }
 })
@@ -6349,13 +6240,13 @@ export function useAutoScroll(elRef: Ref<HTMLElement | null>) {
 }
 ```
 
-流式响应可按会话和消息 ID 暂存增量，用 requestAnimationFrame 合并更新预览，复杂预览对象用 shallowRef 整体替换。结束时刷新剩余缓冲并把完整消息写入对应会话，再按需持久化，避免每个 token 都重绘整段历史和写盘。
+会话创建时初始化空消息数组。请求启动时记录目标会话、消息和请求 ID，写入前核对请求仍有效，即使用户已切换页面也不能把旧回复写入当前会话。流式响应可按会话和消息 ID 暂存增量，用 requestAnimationFrame 合并更新预览，复杂预览对象用 shallowRef 整体替换。结束时刷新剩余缓冲并把完整消息写入对应会话，再按需持久化，避免每个 token 都重绘整段历史和写盘。
 
 **常见追问**：模块级 ref 在客户端如何实现共享？SSR 中有哪些跨请求污染风险？怎样减少逐 token 写入消息列表带来的渲染开销？
 
 ---
 
-## 216. 如何理解reactive、ref 、toRef 和 toRefs？
+## 215. 如何理解reactive、ref 、toRef 和 toRefs？
 
 > 原题 ID：`q2350`
 
@@ -6365,7 +6256,7 @@ export function useAutoScroll(elRef: Ref<HTMLElement | null>) {
 
 **回答框架**：
 
-按代理对象、独立容器和属性引用区分四个响应式 API。
+对照对象代理与独立引用，用解构一个属性的例子说明何时会丢失响应性及如何保留关联。
 
 **参考回答**：
 
@@ -6379,7 +6270,7 @@ toRefs(state) 为调用时可枚举的现有属性建立引用，适合组合函
 
 ---
 
-## 217. 谈谈pinia？
+## 216. Pinia 的 Store 如何定义和按业务拆分？解构与 SSR 要注意什么？
 
 > 原题 ID：`q2355`
 
@@ -6389,26 +6280,22 @@ toRefs(state) 为调用时可枚举的现有属性建立引用，适合组合函
 
 **回答框架**：
 
-基本概念：一个 store 由 state、getters、actions 组成。state 是响应式数据，getters 类似计算属性，actions 是同步或异步方法。定义方式有两种：Options API 风格（state/getters/actions 对象）和 Setup 风格（用 ref/computed/function 定义，返回对象）。为什么出现：Vuex 有 Mutation 和 Action 两层，写起来繁琐；Vuex 对 TypeScript 支持差，需要大量类型体操；Vuex 是单一 store 树，模块嵌套复杂。Pinia 去掉 Mutation，actions 直接改 state；每个 store 是独立模块，天然支持代码分割；基于 Vue 3 响应式，类型自动推导。核心原理：Pinia 通过 Vue 的 ref/reactive 管理状态，用 computed 创建 getters，用 effectScope 管理副作用。每个 store 是一个独立的作用域，通过 inject/provide 或全局 activePinia 实例管理。同一个 Pinia 实例按 store ID 缓存 useStore() 的结果。SSR 要按请求创建 Pinia，避免用户状态串用。解构 state 和 getters 用 storeToRefs(store)，绑定好的 action 可直接解构。使用场景：中大型 Vue 3 应用需要跨组件共享状态时；需要 SSR 时（Pinia 支持服务端状态序列化）；需要 TypeScript 强类型时；需要模块化、按需加载 store 时。小型应用或简单父子通信不需要 Pinia。通俗类比：Vuex 像一个大仓库，所有货物必须通过管理员（Mutation）登记才能改；Pinia 像多个独立小仓库，每个仓库有自己的管理员（Action），可以直接改货，更灵活。与 Vuex 对比：Pinia 没有 Mutation，actions 可同步可异步；没有 modules 嵌套，每个 store 独立；支持组合式 API；TypeScript 支持更好；核心较轻，实际增量取决于构建和压缩配置。Pinia v2 兼容 Vue 2，v3 仅支持 Vue 3。
+说明状态、派生值和动作的关系，比较选项式与组合式定义，最后讨论业务拆分、解构和 SSR 隔离。
 
 **参考回答**：
 
-Pinia 是 Vue 官方推荐的下一代状态管理库，基于 Vue 3 的响应式系统（reactive/ref），用组合式 API 风格定义 store，去掉了 Vuex 的 Mutation，类型推导更好、更轻量、支持模块化与 SSR。
+Pinia 是 Vue 官方推荐的状态管理库。一个应用安装 Pinia 后，组件通过对应的 useStore 函数取得 Store。同一个 Pinia 实例中，相同 Store ID 对应同一份状态。Pinia 3 仅支持 Vue 3，遗留 Vue 2 应用需要核对 Pinia 2 的兼容条件。
 
-Pinia 可以理解为 Vuex 的继任者，核心目标是让状态管理更简单、类型更友好。
-
-1. 基本概念：一个 store 由 state、getters、actions 组成。state 是响应式数据，getters 类似计算属性，actions 是同步或异步方法。定义方式有两种：Options API 风格（state/getters/actions 对象）和 Setup 风格（用 ref/computed/function 定义，返回对象）。
-2. 为什么出现：Vuex 有 Mutation 和 Action 两层，写起来繁琐；Vuex 对 TypeScript 支持差，需要大量类型体操；Vuex 是单一 store 树，模块嵌套复杂。Pinia 去掉 Mutation，actions 直接改 state；每个 store 是独立模块，天然支持代码分割；基于 Vue 3 响应式，类型自动推导。
-3. 核心原理：Pinia 通过 Vue 的 ref/reactive 管理状态，用 computed 创建 getters，用 effectScope 管理副作用。每个 store 是一个独立的作用域，通过 inject/provide 或全局 activePinia 实例管理。同一个 Pinia 实例按 store ID 缓存 useStore() 的结果。SSR 要按请求创建 Pinia，避免用户状态串用。解构 state 和 getters 用 storeToRefs(store)，绑定好的 action 可直接解构。
-4. 使用场景：中大型 Vue 3 应用需要跨组件共享状态时；需要 SSR 时（Pinia 支持服务端状态序列化）；需要 TypeScript 强类型时；需要模块化、按需加载 store 时。小型应用或简单父子通信不需要 Pinia。
-5. 通俗类比：Vuex 像一个大仓库，所有货物必须通过管理员（Mutation）登记才能改；Pinia 像多个独立小仓库，每个仓库有自己的管理员（Action），可以直接改货，更灵活。
-6. 与 Vuex 对比：Pinia 没有 Mutation，actions 可同步可异步；没有 modules 嵌套，每个 store 独立；支持组合式 API；TypeScript 支持更好；核心较轻，实际增量取决于构建和压缩配置。Pinia v2 兼容 Vue 2，v3 仅支持 Vue 3。
+- 选项式 Store 用 state 工厂、getters 和 actions 组织状态、派生值与操作。组合式 Store 在 defineStore 的 setup 函数中定义并返回 ref、computed 和函数。两种写法都允许 action 处理同步或异步业务，不要求经过 Vuex 式 mutation。
+- 按用户、购物车等业务域拆分 Store，每个 Store 使用唯一 ID。真正的按需下载还取决于模块导入和分包边界。只在单个组件使用的临时状态通常保留在组件内。
+- 直接解构 Store 的数字、字符串等属性会得到当时的值。需要保持响应式时，用 storeToRefs 提取状态与 getter，已绑定的 action 可以直接解构。
+- SSR 为每个请求创建独立应用和 Pinia 实例，避免在模块顶层缓存请求私有 Store。只向客户端传递允许公开且经过安全序列化的初始数据。
 
 **常见追问**：Vue 2 项目应如何选择 Pinia 主版本？SSR 中为什么必须按请求创建实例？哪些 store 成员需要用 storeToRefs 解构？
 
 ---
 
-## 218. src和href的区别？
+## 217. src和href的区别？
 
 > 原题 ID：`q2358`
 
@@ -6435,7 +6322,7 @@ Pinia 可以理解为 Vuex 的继任者，核心目标是让状态管理更简�
 
 ---
 
-## 219. flex-wrap属性定义，如果一条轴线排不下，如何换行？
+## 218. flex-wrap 如何决定换行？wrap-reverse 与项目收缩分别发生在哪个阶段？
 
 > 原题 ID：`q2364`
 
@@ -6445,37 +6332,25 @@ Pinia 可以理解为 Vuex 的继任者，核心目标是让状态管理更简�
 
 **回答框架**：
 
-nowrap 保持单行，wrap 沿交叉轴从起点向终点排布各行，wrap-reverse 交换交叉轴起终点。
+先确定主轴及可用空间，再划分行并分配行内空间，最后看交叉轴方向和对齐。
 
 **参考回答**：
 
-flex-wrap 定义 flex 容器内项目在主轴方向排不下时是否换行以及换行方向，默认 nowrap 不换行，wrap 从交叉轴起点开始排列各行，wrap-reverse 反向换行。
+flex-wrap 设置在 Flex 容器上。默认 nowrap 强制所有项目在同一行，空间不足时可能收缩或溢出。wrap 允许分成多行。wrap-reverse 同样允许分行，但交换交叉轴起点和终点，不会倒转每行内部的主轴顺序。
 
-flex-wrap 是 CSS Flexbox 中作用于 flex 容器的属性，用来控制“单行还是多行”的布局。它的取值有：
+浏览器先根据项目的外部假定主尺寸和间隙等因素决定分行，再在每行内部独立处理 flex-grow、flex-shrink。假设横向容器宽 500px，三个项目外部假定宽度各 200px、无间隙。wrap 时通常第一行两个、第二行一个。nowrap 时若允许充分收缩，三个项目才可能挤在同一行。
 
-1. nowrap（默认）：所有 flex item 被强制放在同一条主轴线上。即使空间不够，也不会换行，而是通过 flex-shrink 压缩项目，或者溢出容器。
-2. wrap：当一条主轴线上排不下时，允许换行。新行沿垂直于主轴的交叉轴从 cross-start 排向 cross-end。默认水平书写、从左到右时，如果主轴是 row，则新行在下方；如果主轴是 column，则新列在右侧。
-3. wrap-reverse：同样允许换行，但交叉轴起点和终点互换。
+水平书写、从左到右时，row 配合 wrap 向下增加行，column 配合 wrap 向右增加列。列方向要有受限的可用高度才容易看到折列。未按预期折行时先检查容器主轴约束、flex-basis、最小尺寸和实际间隙。
 
-在上述书写条件下，wrap-reverse 配合 row 时第一行会出现在下方，新行向上堆叠；column 下第一列出现在右侧，新列向左堆叠。改变 writing-mode 或方向（如 RTL）后，需重新按逻辑轴判断位置。
+align-items 控制行内项目在交叉轴上的默认对齐，align-self 可单独覆盖。align-content 用于多行容器的行分布，对 nowrap 单行容器不生效。
 
-通俗类比：把 flex 容器想成一排停车位，主轴是横向。
+若另用 order 调整视觉次序，值相同的项目按源顺序排列。视觉重排不会自动同步文档阅读顺序和键盘焦点顺序，交互列表应检查实际导航路径。
 
-- nowrap 就是“只能停一排，车太多就挤一挤或停到线外”；
-- wrap 是“一排停满后，在下面再开一排”；
-- wrap-reverse 是“一排停满后，在上面再开一排”。
-
-换行后的关键点： - 换行产生的每一行/列称为一条 flex line。 - 多行时，align-content 控制这些行在交叉轴上的整体分布；nowrap 单行容器中 align-content 不生效，由 align-items 控制项目在交叉轴上的对齐。 - 换行后，每一条 flex line 内部仍然独立进行主轴空间分配，flex-grow / flex-shrink 只在同一行内计算。
-
-- 是否换行取决于主轴剩余空间和项目的 flex-basis / 宽度；如果项目设置了 min-width 或内容不可压缩，nowrap 下更容易溢出。
-
-适用场景：响应式卡片列表、标签云、导航菜单、图片墙等需要“排满自动折行”的布局。如果希望固定单行并压缩，用 nowrap；如果希望换行且控制行间对齐，配合 align-content 使用。
-
-**常见追问**：设置 flex-wrap 后仍看不到换行，如何判断是项目收缩还是容器尺寸造成的？
+**常见追问**：设置 flex: 1 后即使允许换行，为什么所有项目仍可能排在一行？
 
 ---
 
-## 220. Sass 和 Less 有哪些区别？如何选择 CSS 预处理器？
+## 219. Sass 和 Less 有哪些区别？如何选择 CSS 预处理器？
 
 > 原题 ID：`q2370`
 
@@ -6485,30 +6360,22 @@ flex-wrap 是 CSS Flexbox 中作用于 flex 容器的属性，用来控制“单
 
 **回答框架**：
 
-实现语言与运行环境：Sass 早期依赖 Ruby，现在用 Dart 编译，可在 Node、CLI、构建工具中使用；Less 基于 JS，可直接在浏览器端用 less.js 编译，也能在 Node 中编译。语法：Sass 有两种语法，.sass 缩进式（无分号大括号）和 .scss 的 CSS 超集；Less 语法几乎就是 CSS 加扩展，学习成本最低。变量：Sass 用 $var，Less 用 @var。Sass 变量有作用域和 !default/!global，Less 变量是惰性求值（lazy evaluation），同一作用域内后声明可覆盖先使用。控制指令与函数：Sass 内置 @if/@else、@for、@each、@while、@function、@mixin/@include、@extend，函数库非常丰富（颜色、数学、列表、Map）；Less 也有 mixin（可带参、可 guard）、when 条件、循环靠递归 mixin 实现，函数和逻辑能力相对弱。模块化：Sass 用 @use 引入命名空间、@forward 转发成员。Dart Sass 1.80.0 起弃用 Sass @import，计划在 3.0.0 移除，原生 CSS @import 不受此影响；Less 用 @import，支持 reference、inline 等选项。生态与工具：Sass 被 Bootstrap 4/5、Foundation 等采用，dart-sass 是官方推荐；Less 曾因 Bootstrap 3 流行，Ant Design 早期也用 Less，现在社区活跃度 Sass 更高。
+比较变量按顺序求值与延迟求值的差异，再看混入、迭代和模块接口。结合现有依赖、构建成本与运行时换肤需求选型。
 
 **参考回答**：
 
-Sass 和 Less 都是 CSS 预处理器，核心区别在于 Sass 由 Ruby 起家、现用 Dart 实现且功能更强大（支持 @if/@for 等控制指令、真正的变量作用域），Less 基于 JavaScript 运行、语法更接近原生 CSS、上手更简单。
+两者都能在构建阶段生成普通 CSS，选型要看已有代码、求值规则和模块组织。
 
-CSS 预处理器本质是给 CSS 加上编程能力（变量、嵌套、混入、运算、继承），再用编译器把它翻译成浏览器能识别的普通 CSS。可以类比：原生 CSS 像手写 HTML，预处理器像用模板引擎生成 HTML。 Sass（2006，最初 Ruby，现主流 dart-sass）与 Less（2009，JavaScript）的主要区别：
+- Sass 支持 SCSS 和缩进语法。`$x` 按执行位置取值，重新赋值不改写先前生成的样式。Dart Sass 的 `@use` 提供模块命名空间，`@forward` 用来统一导出。可用 `@mixin`、`@function` 和 `@each` 等生成成组规则。
+- Less 使用 `@x`，同样有作用域，但变量采用延迟求值。例如同一作用域先写 `@x: red;`，中间引用它，最后写 `@x: blue;`，这次引用通常会得到蓝色。可用带守卫的混入、`each()` 和 `@import (reference)` 等复用代码。
 
-1. 实现语言与运行环境：Sass 早期依赖 Ruby，现在用 Dart 编译，可在 Node、CLI、构建工具中使用；Less 基于 JS，可直接在浏览器端用 less.js 编译，也能在 Node 中编译。
-2. 语法：Sass 有两种语法，.sass 缩进式（无分号大括号）和 .scss 的 CSS 超集；Less 语法几乎就是 CSS 加扩展，学习成本最低。
-3. 变量：Sass 用 $var，Less 用 @var。Sass 变量有作用域和 !default/!global，Less 变量是惰性求值（lazy evaluation），同一作用域内后声明可覆盖先使用。
-4. 控制指令与函数：Sass 内置 @if/@else、@for、@each、@while、@function、@mixin/@include、@extend，函数库非常丰富（颜色、数学、列表、Map）；Less 也有 mixin（可带参、可 guard）、when 条件、循环靠递归 mixin 实现，函数和逻辑能力相对弱。
-5. 模块化：Sass 用 @use 引入命名空间、@forward 转发成员。Dart Sass 1.80.0 起弃用 Sass @import，计划在 3.0.0 移除，原生 CSS @import 不受此影响；Less 用 @import，支持 reference、inline 等选项。
-6. 生态与工具：Sass 被 Bootstrap 4/5、Foundation 等采用，dart-sass 是官方推荐；Less 曾因 Bootstrap 3 流行，Ant Design 早期也用 Less，现在社区活跃度 Sass 更高。
-
-适用场景：团队已有大量 Less 代码或需要浏览器端实时编译时用 Less；新项目、需要复杂逻辑/函数/模块化时优先 Sass（SCSS）。
-
-二者均能集成到 webpack 或 Vite。若只需运行时主题变量和简单嵌套，目标浏览器支持 CSS 自定义属性和 CSS Nesting 时可直接用原生 CSS。
+现有 Less 组件库若依赖变量覆盖和混入，迁移时应先比较编译结果、选择器顺序及主题差异。多包项目若重视模块接口和命名空间，可评估 Dart Sass。若只需运行时换肤，原生 CSS 自定义属性通常更直接。
 
 **常见追问**：迁移大型样式项目时，怎样评估预处理器的模块系统、工具链和维护成本？
 
 ---
 
-## 221. Canvas 和 SVG 有什么本质区别？各自适用什么场景？
+## 220. Canvas 和 SVG 有什么本质区别？各自适用什么场景？
 
 > 原题 ID：`q2372`
 
@@ -6518,7 +6385,7 @@ CSS 预处理器本质是给 CSS 加上编程能力（变量、嵌套、混入�
 
 **回答框架**：
 
-一、本质区别；1) 渲染模型：Canvas 提供一块位图（bitmap）画布，通过 JS 调用 2D/WebGL 上下文 API 逐条执行绘制命令，绘制结果直接写入像素缓冲区，绘制完成后浏览器不再保留图形的语义信息（俗称“画完即忘”，immediate mode）；SVG 是 XML 描述的矢量图形，每个图形（rect、circle、path…）都是 DOM 节点，浏览器维护一棵可查询、可修改、可绑定事件的场景图（retained mode）；2) 分辨率与缩放：Canvas 依赖像素，放大后锯齿/模糊，需按 devicePixelRatio 重设尺寸重绘；SVG 由几何描述，任意缩放不失真，天然适配 Retina 与打印；3) 交互与事件：页面内联的 <svg> 中每个图形元素可像 HTML 一样绑定 click/hover、用 CSS 设置样式、用 JS 改属性，命中检测由浏览器完成
+从像素缓冲与矢量节点出发，比较缩放、命中检测、更新成本和可访问性，说明何时混用。
 
 **参考回答**：
 
@@ -6527,28 +6394,18 @@ Canvas 是像素级、命令式的位图绘制（画完即忘），SVG 是矢量
 **一、本质区别**
 
 1) 渲染模型：Canvas 提供一块位图（bitmap）画布，通过 JS 调用 2D/WebGL 上下文 API 逐条执行绘制命令，绘制结果直接写入像素缓冲区，绘制完成后浏览器不再保留图形的语义信息（俗称“画完即忘”，immediate mode）。SVG 是 XML 描述的矢量图形，每个图形（rect、circle、path…）都是 DOM 节点，浏览器维护一棵可查询、可修改、可绑定事件的场景图（retained mode）。
-2) 分辨率与缩放：Canvas 依赖像素，放大后锯齿/模糊，需按 devicePixelRatio 重设尺寸重绘；SVG 由几何描述，任意缩放不失真，天然适配 Retina 与打印。
-3) 交互与事件：页面内联的 <svg> 中每个图形元素可像 HTML 一样绑定 click/hover、用 CSS 设置样式、用 JS 改属性，命中检测由浏览器完成。用 <img> 或 CSS 背景加载时，宿主页面不能直接给图内路径绑定事件或设置 CSS。Canvas 只有整块画布一个元素，命中检测需自己写（如颜色拾取、几何求交、离屏 canvas 逐像素判断）。
-4) 性能特征：Canvas 绘制 N 个图形是 O(N) 的绘制调用，可分层缓存静态背景或仅重绘脏矩形覆盖的内容，适合高频动画、粒子、游戏、图表大数据量；SVG 节点多时 DOM 树庞大，布局/重绘/合成开销大，实际瓶颈需按节点复杂度和更新频率测量，但少量节点时性能稳定且省电。
-5) 可访问性与 SEO：SVG 文本可被搜索引擎和屏幕阅读器读取，可加 title/aria；Canvas 内容对它们不可见，需额外提供替代文本。
+2) 分辨率与缩放：Canvas 依赖像素，放大后锯齿/模糊，需按 devicePixelRatio 重设尺寸重绘；SVG 中的矢量路径按几何描述缩放，嵌入的位图仍有分辨率限制，天然适配 Retina 与打印。
+3) 交互与事件：页面内联的 `<svg>` 中每个图形元素可像 HTML 一样绑定 click/hover、用 CSS 设置样式、用 JS 改属性，命中检测由浏览器完成。用 `<img>` 或 CSS 背景加载时，宿主页面不能直接给图内路径绑定事件或设置 CSS。Canvas 只有整块画布一个元素，命中检测需自己写（如颜色拾取、几何求交、离屏 canvas 逐像素判断）。
+4) 性能特征：Canvas 逐个绘制 N 个图形通常需要 O(N) 次调用，可分层缓存静态背景或仅重绘脏矩形覆盖的内容，适合高频动画、粒子、游戏、图表大数据量；SVG 节点多时 DOM 树庞大，布局/重绘/合成开销大，实际瓶颈需按节点复杂度和更新频率测量。
+5) 可访问性：内联 SVG 可以提供文字、可访问名称和描述。Canvas 的像素本身无法表达图形语义。两种实现都要为交互提供键盘操作、焦点提示和必要的文本等价内容。
 
-**二、通俗类比**
-
-Canvas 像在白板上用笔一笔一笔画，画完就只剩颜色，想改只能擦掉重画；SVG 像用乐高积木拼图，每块积木都是独立对象，可以单独移动、上色、贴标签。
-
-**三、适用场景**
-
-Canvas：游戏、视频/图像处理、粒子特效、地图瓦片、大数据量可视化（ECharts 的 canvas 模式）、WebGL/3D。 SVG：图标、Logo、流程图、地图路径、可交互图表（少量数据）、需要 CSS 动画/滤镜、需要无障碍与缩放的场景。
-
-**四、选型口诀**
-
-图形数量大且频繁重绘 → Canvas；图形少但要交互/缩放/可访问 → SVG。二者也可混用（如地图底图用 Canvas、标注用 SVG 覆盖层）。
+图标、流程图和需要逐个操作的矢量路径适合优先考虑 SVG。频繁变化的大量粒子、像素处理可考虑 Canvas。也可用 Canvas 绘制背景，叠加 SVG 标注。
 
 **常见追问**：一万个图元需要频繁更新并支持点击选中时，你会怎样比较绘制和交互成本？
 
 ---
 
-## 222. 如何让超出宽度的文字显示为省略号？
+## 221. 如何让超出宽度的文字显示为省略号？
 
 > 原题 ID：`q2381`
 
@@ -6605,7 +6462,7 @@ CSS Overflow Module Level 4 定义了无前缀的 line-clamp，其支持仍需�
 
 ---
 
-## 223. event loop是异步回调的实现原理？
+## 222. 事件循环怎样调度异步回调？定时器与网络操作由谁推进？
 
 > 原题 ID：`q2402`
 
@@ -6615,7 +6472,7 @@ CSS Overflow Module Level 4 定义了无前缀的 line-clamp，其支持仍需�
 
 **回答框架**：
 
-将异步工作的完成与回调调度分开，比较浏览器和 Node.js 的队列。
+用同步语句、Promise 回调和定时器推演执行顺序，说明异步完成通知如何进入队列。
 
 **参考回答**：
 
@@ -6629,7 +6486,7 @@ Node.js 通过 libuv 的不同阶段处理定时器、I/O 和 setImmediate 等�
 
 ---
 
-## 224. Promise的三种状态，如何变化？
+## 223. Promise的三种状态，如何变化？
 
 > 原题 ID：`q2404`
 
@@ -6639,7 +6496,7 @@ Node.js 通过 libuv 的不同阶段处理定时器、I/O 和 setImmediate 等�
 
 **回答框架**：
 
-区分 Promise 的三种状态与一次性锁定最终结果的过程。
+列出三种状态和允许的单向变化，再以重复决议和采用另一个 Promise 的结果说明边界。
 
 **参考回答**：
 
@@ -6653,7 +6510,7 @@ Promise 的状态是 pending、fulfilled 和 rejected。后两者统称 settled�
 
 ---
 
-## 225. Ajax Fetch Axios的区别？
+## 224. Ajax Fetch Axios的区别？
 
 > 原题 ID：`q2407`
 
@@ -6663,7 +6520,7 @@ Promise 的状态是 pending、fulfilled 和 rejected。后两者统称 settled�
 
 **回答框架**：
 
-区分异步交互范式、浏览器 Fetch API 和第三方 HTTP 客户端。
+分清交互方式、浏览器接口和请求库，比较一次请求的错误处理、取消、转换和拦截能力。
 
 **参考回答**：
 
@@ -6677,7 +6534,7 @@ Axios 提供实例配置、拦截器、参数与数据转换和状态码处理�
 
 ---
 
-## 226. 描述cookie，localStorage，sessionStorage的区别？
+## 225. 描述cookie，localStorage，sessionStorage的区别？
 
 > 原题 ID：`q2408`
 
@@ -6708,7 +6565,7 @@ window.open 创建保留 opener 的同源窗口时，sessionStorage 初始可复
 
 ---
 
-## 227. load和 DOMContentLoaded 的区别？
+## 226. load和 DOMContentLoaded 的区别？
 
 > 原题 ID：`q2413`
 
@@ -6745,7 +6602,7 @@ readyState 为 interactive 时可能仍有延迟脚本待执行。若依赖另�
 
 ---
 
-## 228. HTML 的 meta 标签有哪些？分别代表什么意思？
+## 227. HTML 的 meta 标签有哪些？分别代表什么意思？
 
 > 原题 ID：`q2421`
 
@@ -6755,28 +6612,28 @@ readyState 为 interactive 时可能仍有延迟脚本待执行。若依赖另�
 
 **回答框架**：
 
-<meta charset="UTF-8">：声明文档字符编码，避免中文乱码。应尽早放入 head，完整声明须位于文档前 1024 字节内。<meta name="viewport" content="width=device-width, initial-scale=1.0">：移动端视口设置，让页面按设备宽度渲染，是响应式布局的基础。避免限制用户缩放，以方便低视力用户阅读。<meta name="description" content="...">：页面描述，搜索引擎常用来生成搜索结果摘要，影响点击率。<meta name="keywords" content="...">：页面关键词，早期 SEO 重要，现在主流搜索引擎基本忽略。<meta name="author" content="...">：页面作者。<meta name="robots" content="index,follow">：告诉爬虫是否索引、是否跟踪链接，如 noindex,nofollow。
+按字符编码、视口、搜索与分享、刷新跳转、来源与内容安全策略分组，说明 meta 的声明时机和相较 HTTP 头的限制。
 
 **参考回答**：
 
 meta 标签是 HTML 中用于描述网页元信息的标签，常见有 charset、name=viewport/description/keywords/author/robots 等，以及 http-equiv 和 property（Open Graph）等，它们不直接显示在页面上，但影响编码、SEO、移动端适配和社交分享。
 
-meta 标签位于 <head> 中，用来向浏览器和搜索引擎提供关于页面的元数据。可以把它理解成网页的“身份证/说明书”：页面正文是给人看的，meta 是给机器看的。 常见 meta 标签及含义：
+meta 标签位于 `<head>` 中，用来向浏览器和搜索引擎提供关于页面的元数据。可以把它理解成网页的“身份证/说明书”：页面正文是给人看的，meta 是给机器看的。 常见 meta 标签及含义：
 
-1. <meta charset="UTF-8">：声明文档字符编码，避免中文乱码。应尽早放入 head，完整声明须位于文档前 1024 字节内。
-2. <meta name="viewport" content="width=device-width, initial-scale=1.0">：移动端视口设置，让页面按设备宽度渲染，是响应式布局的基础。避免限制用户缩放，以方便低视力用户阅读。
-3. <meta name="description" content="...">：页面描述，搜索引擎常用来生成搜索结果摘要，影响点击率。
-4. <meta name="keywords" content="...">：页面关键词，早期 SEO 重要，现在主流搜索引擎基本忽略。
-5. <meta name="author" content="...">：页面作者。
-6. <meta name="robots" content="index,follow">：告诉爬虫是否索引、是否跟踪链接，如 noindex,nofollow。
-7. <meta http-equiv="refresh" content="5;url=...">：定时刷新或跳转，现代开发不推荐，应使用 HTTP 重定向或前端路由。
-8. <meta http-equiv="X-UA-Compatible" content="IE=edge">：让旧 IE 使用最新渲染模式，现代项目基本不需要。
-9. <meta property="og:title" content="...">、og:description、og:image：Open Graph 协议，用于微信、Facebook 等社交平台分享卡片。
-10. <meta name="theme-color" content="#fff">：移动端浏览器地址栏/状态栏主题色。
-11. <meta name="referrer" content="no-referrer">：控制请求头 Referer 的发送策略。
-12. <meta http-equiv="Content-Security-Policy" content="...">：仅作用于解析该标签后的内容。frame-ancestors、sandbox、report-uri 在 meta 中被忽略，也不支持 Report-Only 模式，完整策略应通过 HTTP 响应头下发。
+1. `<meta charset="UTF-8">`：声明文档字符编码，避免中文乱码。应尽早放入 head，完整声明须位于文档前 1024 字节内。
+2. `<meta name="viewport" content="width=device-width, initial-scale=1.0">`：移动端视口设置，让页面按设备宽度渲染，是响应式布局的基础。避免限制用户缩放，以方便低视力用户阅读。
+3. `<meta name="description" content="...">`：页面描述，搜索引擎常用来生成搜索结果摘要，影响点击率。
+4. `<meta name="keywords" content="...">`：页面关键词，早期 SEO 重要，现在主流搜索引擎基本忽略。
+5. `<meta name="author" content="...">`：页面作者。
+6. `<meta name="robots" content="index,follow">`：告诉爬虫是否索引、是否跟踪链接，如 noindex,nofollow。
+7. `<meta http-equiv="refresh" content="5;url=...">`：定时刷新或跳转，现代开发不推荐，应使用 HTTP 重定向或前端路由。
+8. `<meta http-equiv="X-UA-Compatible" content="IE=edge">`：让旧 IE 使用最新渲染模式，现代项目基本不需要。
+9. `<meta property="og:title" content="...">`、og:description、og:image：Open Graph 协议，供支持这个协议的社交平台生成分享卡片。
+10. `<meta name="theme-color" content="#fff">`：移动端浏览器地址栏/状态栏主题色。
+11. `<meta name="referrer" content="no-referrer">`：控制请求头 Referer 的发送策略。
+12. `<meta http-equiv="Content-Security-Policy" content="...">`：仅作用于解析该标签后的内容。frame-ancestors、sandbox、report-uri 在 meta 中被忽略，也不支持 Report-Only 模式，完整策略应通过 HTTP 响应头下发。
 
- 原理上，浏览器解析 HTML 时读取这些元信息，决定解码方式、视口布局、缓存/跳转行为；搜索引擎爬虫和社交平台抓取器也会读取它们做索引和展示。
+ 原理上，浏览器解析 HTML 时读取这些元信息，决定解码方式、视口布局、刷新或跳转行为；搜索引擎爬虫和社交平台抓取器也会读取它们做索引和展示。
 
 适用场景包括：国际化编码、移动端适配、SEO 优化、社交分享、安全策略等。
 
@@ -6784,7 +6641,7 @@ meta 标签位于 <head> 中，用来向浏览器和搜索引擎提供关于页�
 
 ---
 
-## 229. 跨域常用的实现方法？
+## 228. 浏览器要读取跨源 HTTP 接口时，如何选择 CORS、反向代理或 JSONP？
 
 > 原题 ID：`q2447`
 
@@ -6794,28 +6651,23 @@ meta 标签位于 <head> 中，用来向浏览器和搜索引擎提供关于页�
 
 **回答框架**：
 
-CORS（跨域资源共享）：服务端返回 Access-Control-Allow-Origin 等响应头，浏览器据此放行。简单请求直接发；非简单请求（如 PUT、自定义头、application/json）先发 OPTIONS 预检，服务端需正确响应 Access-Control-Allow-Methods/Headers，并可用 Access-Control-Max-Age 缓存预检。跨源携带 Cookie 时设 xhr.withCredentials=true 或 fetch 的 credentials: "include"，同时受 SameSite 和第三方 Cookie 策略约束，服务端 Allow-Origin 不能为 *，且要 Allow-Credentials: true。这是标准、推荐方案。JSONP：利用 <script> 不受同源策略限制，通过回调函数名传参，服务端返回 callback(data)。只支持 GET、无错误状态码、有 XSS 风险，属历史方案。同源反向代理：Nginx 或开发服务器（webpack/vite proxy）把 /api 转发到目标服务，浏览器只看到同源请求。生产常用，能顺带解决 Cookie、鉴权、隐藏后端地址。postMessage：用于 iframe、弹窗等跨窗口通信，需校验 event.origin，避免任意页面注入消息。WebSocket：协议本身不受同源策略限制，服务端可校验 Origin 做安全控制。document.domain：旧方案允许同一父域下的页面放宽部分 DOM 访问限制，不能替代 CORS。Chrome 115 起默认按源划分代理集群，设置 document.domain 通常不生效。Origin-Agent-Cluster: ?0 可在支持且满足条件时请求旧行为，新项目优先用 postMessage。
+确认目标服务的可配置性、同源代理的授权边界和遗留 JSONP 的脚本执行风险。
 
 **参考回答**：
 
-跨域是浏览器同源策略对脚本发起的跨源请求的限制，常用解法有 CORS、JSONP、代理、postMessage、WebSocket 等，生产首选 CORS 或同源反向代理。
+前端页面需要读取另一个源的 HTTP 数据时，先确认能否配置目标服务、是否要统一鉴权，以及对方提供的是 JSON 还是脚本。
 
-先明确：跨域不是服务器拒绝，而是浏览器基于同源策略（协议、域名、端口三者完全相同才算同源）拦截了前端读取跨源响应。请求往往已经发出，只是响应被浏览器挡住。 常用方法：
+1. 能配置目标服务，可用 **CORS**。浏览器按协议、主机和有效端口判断同源。服务端按允许列表响应请求来源，必要时处理 OPTIONS 预检。预检通过后，实际响应也必须满足 CORS 检查。带凭据的跨源读取还要求具体来源和 `Access-Control-Allow-Credentials: true`，Cookie 仍受浏览器策略约束。
+2. 能控制自己的服务端，可用**同源反向代理**。页面访问同源的 `/api`，由服务器转发到指定上游。代理要限制上游与路由，明确校验身份和权限，审慎处理 Cookie 的作用域。开发服务器的代理配置不会自动部署到生产环境。
+3. 旧服务若专门返回回调脚本，经典脚本可实现 **JSONP**。它通常通过 GET 加载并执行对方代码，页面无法像 Fetch 一样检查 HTTP 状态和响应头。只信任数据还不够，还必须信任对方能在本页执行的代码。
 
-1. CORS（跨域资源共享）：服务端返回 Access-Control-Allow-Origin 等响应头，浏览器据此放行。简单请求直接发；非简单请求（如 PUT、自定义头、application/json）先发 OPTIONS 预检，服务端需正确响应 Access-Control-Allow-Methods/Headers，并可用 Access-Control-Max-Age 缓存预检。跨源携带 Cookie 时设 xhr.withCredentials=true 或 fetch 的 credentials: "include"，同时受 SameSite 和第三方 Cookie 策略约束，服务端 Allow-Origin 不能为 *，且要 Allow-Credentials: true。这是标准、推荐方案。
-2. JSONP：利用 <script> 不受同源策略限制，通过回调函数名传参，服务端返回 callback(data)。只支持 GET、无错误状态码、有 XSS 风险，属历史方案。
-3. 同源反向代理：Nginx 或开发服务器（webpack/vite proxy）把 /api 转发到目标服务，浏览器只看到同源请求。生产常用，能顺带解决 Cookie、鉴权、隐藏后端地址。
-4. postMessage：用于 iframe、弹窗等跨窗口通信，需校验 event.origin，避免任意页面注入消息。
-5. WebSocket：协议本身不受同源策略限制，服务端可校验 Origin 做安全控制。
-6. document.domain：旧方案允许同一父域下的页面放宽部分 DOM 访问限制，不能替代 CORS。Chrome 115 起默认按源划分代理集群，设置 document.domain 通常不生效。Origin-Agent-Cluster: ?0 可在支持且满足条件时请求旧行为，新项目优先用 postMessage。 类比：同源策略像小区门禁，只允许本小区住户互相串门；CORS 是物业给外来访客发通行证；代理是把访客先请到本小区再内部转达；JSONP 是借别人的快递员送信，只能送不能收。
+`no-cors` 返回的不透明跨源响应不能给页面读取 JSON。
 
-选型：能改服务端就 CORS；不能改或要统一入口就用 Nginx 代理；老系统兼容才考虑 JSONP。
-
-**常见追问**：跨源 fetch 如何携带 Cookie？为什么携带凭据时不能使用通配的 Allow-Origin？iframe 通信时如何核验消息来源？
+**常见追问**：为什么开发环境使用 Vite 代理时正常，上线后直接请求另一个域名却读不到响应？
 
 ---
 
-## 230. 防抖和节流是什么？手写一个？
+## 229. 防抖和节流有什么区别？如何实现尾沿防抖与首尾都响应的节流？
 
 > 原题 ID：`q2449`
 
@@ -6871,11 +6723,11 @@ function throttle(fn, wait) {
 
 持续输入可能使尾沿防抖一直推迟。节流会先立即执行，窗口内后续调用只更新待处理参数，并共用一个定时器。定时器受主线程调度影响，无法保证精确时刻。组件卸载时可调用 debounced.cancel() 清除待执行的防抖任务。若按钮需要首次点击即响应，可用前缘防抖，静默期内重复触发只重置计时。
 
-**常见追问**：如果节流要求第一次立即执行、最后一次也不能丢失，如何管理定时器和参数？
+**常见追问**：如果组件卸载时仍有尾沿节流回调待执行，怎样设计 cancel 来释放上下文，并使下次调用能立即触发？
 
 ---
 
-## 231. diff算法原理（重点）？
+## 230. 同样把列表末项移到首位，React、Vue 2 和 Vue 3 的 diff 各会如何处理？
 
 > 原题 ID：`q2459`
 
@@ -6885,7 +6737,7 @@ function throttle(fn, wait) {
 
 **回答框架**：
 
-区分 React、Vue 2 和 Vue 3 的同层复用条件与移动策略。
+给列表元素固定键值，分别追踪三种算法如何复用节点与决定移动，再对照实际 DOM 操作。
 
 **参考回答**：
 
@@ -6897,11 +6749,11 @@ Diff 根据新旧节点描述决定哪些可以复用、更新、移动、创建
 
 列表扫描常为线性，Vue 3 的 LIS 步骤通常为 O(n log n)。无 key、重复 key 或特定回退路径需要另行分析。渲染阶段的匹配成本与真实 DOM 操作代价也应分别测量。
 
-**常见追问**：把末项移到首项时，为什么 React 的移动标记数可能比 Vue 3 多？
+**常见追问**：列表使用数组下标作为 key 时，为什么看似减少节点移动却可能让输入框状态跟错数据？
 
 ---
 
-## 232. Vuex中action和mutation有什么区别？
+## 231. Vuex中action和mutation有什么区别？
 
 > 原题 ID：`q2466`
 
@@ -6911,27 +6763,25 @@ Diff 根据新旧节点描述决定哪些可以复用、更新、移动、创建
 
 **回答框架**：
 
-在 Vuex 的单向数据流中，state 是唯一数据源，组件不能直接改 state，必须走 store 提供的通道；mutation 是唯一被允许修改 state 的函数，它接收 state 作为第一个参数、payload 作为第二个参数，并且必须是同步函数；之所以强制同步，是因为 Vuex 的 devtools 需要给每次状态变更打快照（snapshot），如果 mutation 里混入异步，快照记录的顺序和实际 state 变化顺序会错位，导致时间旅行调试失效、状态难以追踪；action 则是一个可以包含任意异步逻辑的函数，它接收 context（包含 commit、dispatch、state、getters 等）和 payload；action 本身不直接改 state，而是通过 context.commit 触发 mutation，或者再 dispatch 其他 action 来组合业务逻辑；典型场景：组件里 dispatch('fetchUser')，action 里先 commit('SET_LOADING', true)，await 接口请求，再 commit('SET_USER', data)，最后 commit('SET_LOADING', false)
+区分 commit 同步状态变更与 dispatch 业务流程，说明快照追踪、Promise 返回和失败清理。
 
 **参考回答**：
 
 mutation 必须是同步的、直接修改 state，用于提交状态变更；action 可以包含异步逻辑和副作用，通过 commit 调用 mutation 来间接修改 state。
 
-在 Vuex 的单向数据流中，state 是唯一数据源，组件不能直接改 state，必须走 store 提供的通道。mutation 是唯一被允许修改 state 的函数，它接收 state 作为第一个参数、payload 作为第二个参数，并且必须是同步函数。之所以强制同步，是因为 Vuex 的 devtools 需要给每次状态变更打快照（snapshot），如果 mutation 里混入异步，快照记录的顺序和实际 state 变化顺序会错位，导致时间旅行调试失效、状态难以追踪。
+在 Vuex 的单向数据流中，state 是唯一数据源，组件应走 store 提供的通道，严格模式会检查 mutation 之外的状态变更，未开启时不能据此假定直接赋值必然被阻止。mutation 是唯一被允许修改 state 的函数，它接收 state 作为第一个参数、payload 作为第二个参数，并且必须是同步函数。之所以强制同步，是因为 Vuex 的 devtools 需要给每次状态变更打快照（snapshot），如果 mutation 里混入异步，快照记录的顺序和实际 state 变化顺序会错位，导致时间旅行调试失效、状态难以追踪。
 
 action 则是一个可以包含任意异步逻辑的函数，它接收 context（包含 commit、dispatch、state、getters 等）和 payload。action 本身不直接改 state，而是通过 context.commit 触发 mutation，或者再 dispatch 其他 action 来组合业务逻辑。
 
-典型场景：组件里 dispatch('fetchUser')，action 里先 commit('SET_LOADING', true)，await 接口请求，再 commit('SET_USER', data)，最后 commit('SET_LOADING', false)。
+典型场景：组件里 dispatch('fetchUser')，action 里先 commit('SET_LOADING', true)，await 接口请求，再 commit('SET_USER', data)，在 finally 中 commit('SET_LOADING', false)。
 
-通俗类比：mutation 像银行柜台的‘记账’操作，必须一笔一笔即时完成、有流水；action 像‘跑腿办事’的流程，可以先打电话、排队、等审批，最后回到柜台让柜员记账。柜台只认同步的记账动作，跑腿过程可以异步。
-
-适用场景：纯同步、简单的状态赋值用 mutation；涉及接口请求、定时器、多个 mutation 组合、条件分支等异步或复杂业务逻辑用 action。Vuex 允许组件直接 commit mutation。统一由组件 dispatch action 是部分团队的约定。Vue 3 新项目通常优先考虑 Pinia，其 action 可直接更新状态，无需 mutation 层。
+组件也可以直接 commit 同步变更。需要等待异步流程时，action 应返回对应的 Promise，调用方再 await dispatch 的结果。
 
 **常见追问**：异步请求先后返回时，怎样避免旧结果覆盖 Vuex 中的新状态？
 
 ---
 
-## 233. vuex为什么要分模块并加命名空间？
+## 232. vuex为什么要分模块并加命名空间？
 
 > 原题 ID：`q2472`
 
@@ -6970,7 +6820,7 @@ Vuex 是单一状态树，所有状态集中在一个 store 里。项目变大�
 
 ---
 
-## 234. Vdom真的很快吗？
+## 233. Vdom真的很快吗？
 
 > 原题 ID：`q2492`
 
@@ -6980,54 +6830,60 @@ Vuex 是单一状态树，所有状态集中在一个 store 里。项目变大�
 
 **回答框架**：
 
-原生 DOM 操作本身并不慢，慢的是「频繁、无节制、跨边界」的操作，比如在循环里反复读写 offsetHeight 触发强制同步布局（layout thrashing）。Vdom 的 diff 是纯 JS 计算，但最终仍要调用原生 DOM API 去 patch。也就是说，Vdom 在原生 DOM 之上加了一层：先算差异，再批量更新。极端场景下，手写命令式 DOM 可以做到「只改一个 textContent」，而 Vdom 可能要先创建 VNode 树、diff、再 patch，反而多花时间。声明式：你描述「UI 应该长什么样」，框架负责把旧 UI 变成新 UI。开发者不用手动追踪哪些节点要改，减少遗漏和状态不一致。可预测的更新模型：状态变化 → 重新渲染 → diff → patch，形成稳定闭环，适合复杂交互和团队协作。跨平台抽象：VNode 是普通 JS 对象，可以渲染到 DOM、Native、Canvas、SSR 字符串等，这是原生 DOM 做不到的。
+比较已知目标的单点写入、整棵重建与虚拟节点调和，区分框架调度、节点复用、布局和绘制成本。
 
 **参考回答**：
 
-Vdom 本身并不比手写原生 DOM 快，它的价值在于用可预测的声明式模型把「状态→UI」的更新成本降到可接受，并在复杂应用里避免手写 DOM 的灾难性错误。
+是否更快取决于比较对象。已知只有一个文本节点变化时，直接改 `textContent` 的路径很短。通过虚拟 DOM 更新可能先运行组件渲染逻辑、创建节点描述和比较新旧树，最后才写入同一节点。长列表里即使只改一项，也可能重新创建和比较整组描述。
 
-先给结论：Vdom 不是「快」的技术，而是「够快且可维护」的技术。
+与整棵卸载再重建相比，按类型和稳定 key 复用节点可以减少创建、销毁和状态丢失。框架还可批量调度更新，或像 Vue 3 那样利用静态提升和补丁标记缩小比较范围。调度与编译优化需要框架实现，并非节点描述对象本身的性质。
 
-1) 为什么说它不一定快？ - 原生 DOM 操作本身并不慢，慢的是「频繁、无节制、跨边界」的操作，比如在循环里反复读写 offsetHeight 触发强制同步布局（layout thrashing）。 - Vdom 的 diff 是纯 JS 计算，但最终仍要调用原生 DOM API 去 patch。也就是说，Vdom 在原生 DOM 之上加了一层：先算差异，再批量更新。 - 极端场景下，手写命令式 DOM 可以做到「只改一个 textContent」，而 Vdom 可能要先创建 VNode 树、diff、再 patch，反而多花时间。
-2) 那它为什么被广泛使用？
-
-- 声明式：你描述「UI 应该长什么样」，框架负责把旧 UI 变成新 UI。开发者不用手动追踪哪些节点要改，减少遗漏和状态不一致。
-- 可预测的更新模型：状态变化 → 重新渲染 → diff → patch，形成稳定闭环，适合复杂交互和团队协作。
-- 跨平台抽象：VNode 是普通 JS 对象，可以渲染到 DOM、Native、Canvas、SSR 字符串等，这是原生 DOM 做不到的。 3) 通俗类比：
-- 手写 DOM 像自己拿刷子补墙：小面积修补最快，但大面积、多房间时容易漏刷、刷错颜色。
-- Vdom 像先画一张「装修对比图」，再让工人按差异施工：画图有成本，但能保证整体一致，适合大工程。 4) 适用场景：
-- 适合：状态驱动、组件化、频繁局部更新的中大型前端应用。
-- 不适合：极致性能的静态页面、单点高频动画、需要直接操作 DOM 的库（如某些图表、编辑器内核），这些场景手写 DOM 或直接命令式更新往往更快。 5) 现代框架的演进： - Vue 3 的编译时优化（静态提升、Patch Flag、Block Tree）让 diff 更精准； - React 的 Fiber 把渲染拆成可中断任务，优化的是「调度」而不是「diff 本身更快」； - Svelte/Solid 等编译时方案直接生成原生 DOM 操作，进一步说明：Vdom 只是实现声明式 UI 的一种手段，不是性能终点。
+真实 DOM 的布局代价也要单独考虑。例如循环中先修改宽度样式再立即读 `offsetHeight`，可能反复触发同步布局。采用虚拟 DOM 后，组件中的测量代码仍会碰到这个问题。声明式描述的主要好处是让框架统一协调状态与视图的更新。
 
 **常见追问**：大列表里每次只改一项时，为什么用虚拟 DOM 仍可能产生较高的更新成本？
 
 ---
 
-## 235. 讲讲v-model的原理？
+## 234. Vue 组件的 v-model 如何展开？怎样让子组件只在用户确认后更新父组件？
 
 > 原题 ID：`q2540`
 
 **高频程度**：★★★
 
-**考察点**：从表单属性和事件映射理解组件 v-model 及修饰符。
+**考察点**：组件 prop 和更新事件的约定、局部草稿的生命周期及父值变化时的处理。
 
 **回答框架**：
 
-从表单属性和事件映射理解组件 v-model 及修饰符。
+展开父子组件的默认和命名绑定，隔离草稿与已提交值，验证确认、取消和外部改值。
 
 **参考回答**：
 
-v-model 把状态绑定到控件属性，再从用户事件写回状态。文本输入框和 textarea 常用 value 与 input，中文输入法组合期间会避免过早同步未确认的内容。复选框和单选框使用 checked 与 change，select 监听 change 并读取所选值。
+Vue 3 中 `<Editor v-model="name" />` 相当于传入 `modelValue`，并在收到 `update:modelValue` 时把新值赋给 name。命名绑定 `v-model:title` 则使用 title 和 `update:title`。Vue 2 组件的默认约定是 value 和 input。
 
-.lazy 将普通文本输入的同步时机改为 change，.trim 处理首尾空白，.number 尝试数值转换，无法转换时不能假设一定得到数字。不同表单类型有自己的处理规则。
+下面假定父组件提供字符串，并约定父值变化时丢弃本地草稿。Vue 3.4 起可在单文件组件中用 defineModel 声明绑定。
 
-Vue 2 组件默认用 value 和 input，可用 model 选项定制。Vue 3 默认用 modelValue 与 update:modelValue，支持命名模型和多个模型。3.4 起可用 defineModel 简化声明。组件处理自定义修饰符时要显式约定转换规则。
+```vue
+<script setup>
+import { ref, watch } from 'vue'
+const model = defineModel({ type: String, required: true })
+const draft = ref(model.value)
+watch(model, value => { draft.value = value })
+</script>
 
-**常见追问**：怎样实现一个只在用户确认时才更新父组件值的输入组件？
+<template>
+  <input v-model="draft">
+  <button type="button" @click="model = draft">确认</button>
+  <button type="button" @click="draft = model">取消</button>
+</template>
+```
+
+输入只改变 draft。确认时才向父组件提交，取消时从父值恢复。若业务不能丢弃未提交的文字，应记录草稿是否被修改，在外部更新时提示冲突。若换成可变对象，两份引用指向同一对象会让嵌套修改提前生效，需要独立草稿或不可变更新。
+
+**常见追问**：父值在用户编辑过程中被服务器刷新时，如何避免静默覆盖本地草稿？
 
 ---
 
-## 236. 为什么跨域的时候有时候请求会发两次？
+## 235. 网络面板里同一跨源接口出现两行，如何判断是 OPTIONS 预检还是重复提交？
 
 > 原题 ID：`q2556`
 
@@ -7043,7 +6899,7 @@ Vue 2 组件默认用 value 和 input，可用 model 选项定制。Vue 3 默认
 
 跨域时请求发两次，通常是因为浏览器对非简单跨域请求先发一个 OPTIONS 预检请求，预检通过后才发真正的业务请求。
 
-跨域请求发两次，核心是 CORS 预检机制。浏览器把跨域请求分为“简单请求”和“非简单请求”。免预检通常需同时满足以下条件。
+先核对两行的方法和请求头。浏览器把跨域请求分为“简单请求”和“非简单请求”。免预检通常需同时满足以下条件。
 
 - 方法为 GET、HEAD 或 POST。
 - 脚本设置的请求头限于 Accept、Accept-Language、Content-Language、Content-Type 和 Range 等允许项。每项值最多 128 字节，Accept 和 Content-Type 不得含 CORS 不安全请求头字节，语言类字段有字符白名单，Range 限单段字节范围（如 bytes=0-99）。
@@ -7056,15 +6912,13 @@ Vue 2 组件默认用 value 和 input，可用 model 选项定制。Vue 3 默认
 
 所以你在 Network 面板里看到两次请求：第一次是 OPTIONS 预检，第二次才是真正的 GET/POST/PUT 等。
 
-通俗类比：你要进一个小区找朋友，保安先拦下你问“你找谁、干什么、有没有预约”，保安打电话确认后，才放你进去。OPTIONS 就是保安的确认电话，真正请求才是你进门。
+若两行都是 POST，就不能解释成一次预检加一次提交。检查网络面板的 Initiator、重定向链、客户端重试配置和服务端请求日志。若只有一次 POST，也可能是匹配了仍有效的预检缓存，服务端可用 `Access-Control-Max-Age` 设置缓存时长，浏览器还会限制上限。
 
-适用场景上，跨源非简单请求需预检授权；同源请求不会；简单请求也不会。预检结果可以被浏览器缓存，通过 Access-Control-Max-Age 指定缓存秒数，浏览器会限制最大有效期。仅当缓存仍有效且匹配当前请求时才可复用。
-
-**常见追问**：在浏览器网络面板中，如何区分 CORS 预检、请求重试与重复提交？
+**常见追问**：为什么同一个 JSON 请求首次出现 OPTIONS，紧接着再请求时可能只看到 POST？
 
 ---
 
-## 237. created和mounted的区别？
+## 236. created和mounted的区别？
 
 > 原题 ID：`q2559`
 
@@ -7096,7 +6950,7 @@ created 在实例创建完成、数据观测/事件/侦听器已初始化但尚�
 
 ---
 
-## 238. 除了vuex还了解过其他的数据管理方案吗？
+## 237. 除了vuex还了解过其他的数据管理方案吗？
 
 > 原题 ID：`q2563`
 
@@ -7106,7 +6960,7 @@ created 在实例创建完成、数据观测/事件/侦听器已初始化但尚�
 
 **回答框架**：
 
-Pinia：Vue 官方推荐的新一代状态库，支持 Option Store 与 Setup Store 两种写法，去掉了 mutation，支持 TypeScript 推断、模块化天然、devtools 友好。适合中大型 Vue 3 项目。Vuex：集中式 store，核心是 state/getters/mutations/actions/modules，适合 Vue 2 或已有历史项目；Vue 3 新项目一般优先 Pinia。provide/inject + composables：轻量共享，适合局部跨层级传递或小型应用；缺点是缺少统一调试、持久化和严格状态变更约束。Redux / Redux Toolkit：单一 store、纯函数 reducer、可预测、生态成熟，适合复杂业务和需要时间旅行调试的场景；RTK 降低了模板代码。MobX：响应式、面向对象，状态可变，通过 observable/action 自动追踪依赖，代码量少，但调试和可预测性弱于 Redux。Zustand：轻量、hook 风格、无 Provider 包裹，适合中小型应用和局部全局状态。
+先区分组件局部状态、跨组件共享状态、服务端缓存与事件流，再按框架、依赖追踪和调试需求选型。
 
 **参考回答**：
 
@@ -7118,18 +6972,20 @@ Pinia：Vue 官方推荐的新一代状态库，支持 Option Store 与 Setup St
 - Vuex：集中式 store，核心是 state/getters/mutations/actions/modules，适合 Vue 2 或已有历史项目；Vue 3 新项目一般优先 Pinia。
 - provide/inject + composables：轻量共享，适合局部跨层级传递或小型应用；缺点是缺少统一调试、持久化和严格状态变更约束。 2) React 生态：
 - Redux / Redux Toolkit：单一 store、纯函数 reducer、可预测、生态成熟，适合复杂业务和需要时间旅行调试的场景；RTK 降低了模板代码。
-- MobX：响应式、面向对象，状态可变，通过 observable/action 自动追踪依赖，代码量少，但调试和可预测性弱于 Redux。
+- MobX：响应式、面向对象，状态可变，在 observer 渲染或 autorun 等追踪函数中读取 observable 时建立依赖，action 用来组织更新，其自身不追踪读取。
 - Zustand：轻量、hook 风格、无 Provider 包裹，适合中小型应用和局部全局状态。
 - Jotai：原子化状态，适合细粒度更新和派生状态。类似的 Recoil 仓库已于 2025 年 1 月归档，新项目可优先评估 Jotai 或 Zustand。
 - TanStack Query/SWR：严格说不是全局状态库，而是服务端状态管理，负责缓存、请求去重、失效、重试、乐观更新，常与上述库配合。 3) 跨框架/通用：
 - RxJS：用流管理异步和复杂事件，适合实时数据、复杂交互，但学习曲线陡。
-- XState：状态机/状态图，适合流程复杂、状态迁移明确的场景，如订单、表单向导。 通俗类比：Vuex/Redux 像“公司中央仓库”，所有物资统一登记、统一发放；Pinia 像“按部门分仓但共享账本”；MobX 像“自动感应仓库”，东西一动就通知相关人；TanStack Query 像“外卖缓存”，重点不是存全局状态，而是管理服务器数据的取用和保鲜。 选型建议：先区分客户端状态和服务端状态；小项目用组合式函数或 Zustand/Pinia；复杂业务用 Redux/Pinia；服务端数据用 TanStack Query/SWR；流程复杂用 XState。
+- XState：状态机/状态图，适合流程复杂、状态迁移明确的场景，如订单、表单向导。
+
+先区分客户端状态和服务端状态；小项目用组合式函数或 Zustand/Pinia；复杂业务用 Redux/Pinia；服务端数据用 TanStack Query/SWR；流程复杂用 XState。
 
 **常见追问**：如果只有少量组件共享状态，如何判断组合式函数是否已足够？
 
 ---
 
-## 239. TypeScript 和 JavaScript 是什么关系？TS 的优势在哪里？
+## 238. TypeScript 和 JavaScript 是什么关系？TS 的优势在哪里？
 
 > 原题 ID：`q2571`
 
@@ -7150,19 +7006,15 @@ TypeScript（TS）由微软开发，在语法层面可视作 JavaScript 的扩�
 为什么用它：
 
 - 1）类型即文档，函数签名一眼看懂；
-- 2）编译期发现拼写错误、类型不匹配、null/undefined 访问等问题，把 bug 左移；3）IDE 智能提示、跳转、重构更可靠；4）大型多人协作、长期维护项目收益最大。
+- 2）编译期发现拼写错误、类型不匹配等问题，开启 strictNullChecks 后还能发现许多潜在的空值访问；3）IDE 智能提示、跳转、重构更可靠；4）大型多人协作、长期维护项目收益最大。
 
-通俗类比：JS 像没有标签的快递箱，运行时打开才知道里面是什么；TS 像给每个箱子贴了标签（类型），搬运前就能发现‘把易碎品当哑铃扔’这类错误。
-
-适用场景：中大型前端/Node 项目、多人协作、需要长期维护的库或 SDK；小型脚本、一次性 demo 用 TS 收益有限。
-
-实际使用：定义 interface/type 描述数据结构，用泛型写可复用组件与工具函数，用联合类型/字面量类型做状态枚举，配合 tsconfig 的 strict 模式、ESLint、构建工具（vite/webpack/ts-node）落地。
+接口和类型断言不会验证网络响应。处理外部数据时可先按 unknown 接收，再用类型守卫或运行时校验库检查字段。只做转译的构建流程还需另行运行类型检查。
 
 **常见追问**：TypeScript 类型检查通过后，为什么仍需验证外部 API 返回的数据？
 
 ---
 
-## 240. 有做过h5和iframe和app的通信吗？
+## 239. 有做过h5和iframe和app的通信吗？
 
 > 原题 ID：`q2579`
 
@@ -7198,7 +7050,7 @@ iframe 常用于微前端和第三方嵌入，接收时还应验证消息格式�
 
 ---
 
-## 241. JavaScript 中子类实例会共享父类定义的对象或数组属性吗？
+## 240. JavaScript 中子类实例会共享父类定义的对象或数组属性吗？
 
 > 原题 ID：`q2587`
 
@@ -7236,7 +7088,7 @@ ES2022 类字段写法也遵循这个区别。实例字段 `own = []` 在每次�
 
 ---
 
-## 242. 浏览器里，微任务中新加入的微任务会在当前检查点执行吗？
+## 241. 浏览器里，微任务中新加入的微任务会在当前检查点执行吗？
 
 > 原题 ID：`q2589`
 
@@ -7268,7 +7120,7 @@ C 在同一轮清空微任务队列时执行。若微任务不断加入新的微
 
 ---
 
-## 243. 服务端请求服务端会跨域吗？
+## 242. 服务端请求服务端会跨域吗？
 
 > 原题 ID：`q2591`
 
@@ -7298,7 +7150,7 @@ C 在同一轮清空微任务队列时执行。若微任务不断加入新的微
 
 ---
 
-## 244. Vite 开发服务器和生产构建分别如何工作？
+## 243. Vite 开发服务器和生产构建分别如何工作？
 
 > 原题 ID：`q2597`
 
@@ -7329,7 +7181,7 @@ C 在同一轮清空微任务队列时执行。若微任务不断加入新的微
 
 ---
 
-## 245. SPA和多页面有什么区别？
+## 244. SPA 和 MPA 的站内导航怎样影响文档加载、状态保留和首屏内容？
 
 > 原题 ID：`q2603`
 
@@ -7339,35 +7191,21 @@ C 在同一轮清空微任务队列时执行。若微任务不断加入新的微
 
 **回答框架**：
 
-页面跳转：SPA 前端路由切换，无整页刷新；MPA 服务端返回新 HTML，整页刷新。资源加载：SPA 首次加载可能较大，之后按需加载；MPA 的公共资源命中新鲜缓存时无需重新下载，但新文档通常要重新解析、执行脚本并重建页面状态。前进后退若命中 bfcache，可恢复原页面。前后端职责：SPA 前端承担路由和渲染，后端多提供 API；MPA 后端负责路由和页面渲染（如 JSP、PHP、模板引擎）。用户体验：SPA 切换流畅、接近原生；MPA 切换可能有白屏和闪烁。SEO：MPA 天然对搜索引擎友好；SPA 可用 SSR、SSG 或预渲染提升内容可抓取性，针对爬虫的动态渲染属于历史过渡方案。状态保持：SPA 页面切换不丢失全局状态；MPA 每次刷新状态重置，需靠 URL、Cookie、Storage 等传递。
+比较文档生命周期、资源复用和状态保留，说明直接访问深层路径以及服务端渲染与前端路由的关系。
 
 **参考回答**：
 
-SPA 是单页应用，首次加载后靠前端路由和 JS 局部更新页面，不整页刷新；多页面应用（MPA）通常通过导航切换 HTML 文档。
+核心区别在一次站内导航是否更换文档。SPA 的应用内导航通常由客户端路由响应，更新当前文档中的视图。MPA 通常导航到另一份 HTML 文档，浏览器重新解析并初始化页面。
 
-SPA（Single Page Application，单页应用）指整个应用只有一个 HTML 入口，页面切换由前端路由（如 history/hash）控制，通过 JS 动态渲染组件、按需请求数据，浏览器不会整页刷新。MPA（Multi Page Application，多页面应用）指每个页面都是独立 HTML，点击链接会向服务器请求新的 HTML 文档，浏览器整页重新加载。
-
-通俗类比：MPA 像去餐厅每点一道菜都要重新进一次门、重新找座位；SPA 像坐在一张桌子上，服务员只把新菜端上来，桌子不动。
-
-核心区别：
-
-1. 页面跳转：SPA 前端路由切换，无整页刷新；MPA 服务端返回新 HTML，整页刷新。
-2. 资源加载：SPA 首次加载可能较大，之后按需加载；MPA 的公共资源命中新鲜缓存时无需重新下载，但新文档通常要重新解析、执行脚本并重建页面状态。前进后退若命中 bfcache，可恢复原页面。
-3. 前后端职责：SPA 前端承担路由和渲染，后端多提供 API；MPA 后端负责路由和页面渲染（如 JSP、PHP、模板引擎）。
-4. 用户体验：SPA 切换流畅、接近原生；MPA 切换可能有白屏和闪烁。
-5. SEO：MPA 天然对搜索引擎友好；SPA 可用 SSR、SSG 或预渲染提升内容可抓取性，针对爬虫的动态渲染属于历史过渡方案。
-6. 状态保持：SPA 页面切换不丢失全局状态；MPA 每次刷新状态重置，需靠 URL、Cookie、Storage 等传递。
-7. 部署与运维：SPA 常为静态资源，可 CDN 部署，但需处理前端路由 fallback；MPA 与后端部署耦合更深。
-
-适用场景：SPA 适合后台管理系统、社交应用、交互复杂、登录后使用的产品；MPA 适合内容型网站、电商商品页、官网、对 SEO 和首屏速度要求高的场景。
-
-实际项目常用混合方案，如 Next.js/Nuxt.js 的 SSR/SSG，兼顾首屏、SEO 和 SPA 体验。
+- SPA 可复用内存中的全局状态和应用外壳。切换时仍可能加载代码块或数据，刷新后若无持久化也会丢失内存状态。History 模式下直接访问深层 URL，服务器要能返回相应 HTML，同时保留接口、静态资源和真正的 404 处理。
+- MPA 的新文档通常重建脚本状态，但公共资源可命中缓存，前进后退还可能从往返缓存恢复。跨页状态可显式写入 URL、存储或服务端会话。
+- 文档可以预生成或由服务器动态生成。首屏内容能否直接读取，取决于初始 HTML 是否包含正文。SPA 也可以先服务端渲染再水合，静态生成的多页站也无需绑定特定后端。
 
 **常见追问**：用户直接刷新 SPA 的深层路由时，服务端怎样区分前端路由与不存在的静态文件？
 
 ---
 
-## 246. mixin 和 mixins 区别？
+## 245. Vue 中全局 mixin 与组件的 mixins 选项有什么区别？同名选项如何合并？
 
 > 原题 ID：`q2605`
 
@@ -7377,25 +7215,21 @@ SPA（Single Page Application，单页应用）指整个应用只有一个 HTML 
 
 **回答框架**：
 
-mixin（混入）是一种代码复用设计模式：把一组可复用的属性/方法/生命周期逻辑抽成一个独立单元，让多个类或组件“合并”进去，从而避免继承层级过深；它强调“横向复用”，类似把几份调料倒进同一锅汤里，最终汤里既有原味也有调料味；mixins 则通常是某个框架里的具体 API 名称，最典型的是 Vue 2 的 `mixins: [myMixin]` 选项：组件和 mixin 的选项会按规则合并，Vue 2 中 data 返回的普通对象递归合并，同名冲突以组件为准。methods 按键浅合并，同名时组件优先。watch 的同名处理器和生命周期钩子会合并为数组，混入的钩子先执行；React 早期也常用 `createClass` 的 mixins，后来被 HOC、Render Props、Hooks 取代；所以区别可以概括为：mixin 是“概念/模式”，mixins 是“某个框架中承载该模式的配置字段或复数形式”；面试中如果问“mixin 和 mixins 区别”，核心是区分抽象概念与具体实现，而不是把两者当成两个完全不同的技术
+先看注册范围，再分别说明生命周期、方法、侦听器和两代 Vue 的 data 合并规则。
 
 **参考回答**：
 
-mixin 是通用设计模式/语言特性概念，指可复用代码片段；mixins 通常是具体框架（如 Vue 2）中用于声明混入的配置选项名，二者是概念与实现的关系。
+在 Vue 选项式 API 中，mixin 是一组可复用的组件选项。Vue 2 用 `Vue.mixin(m)` 全局注册，Vue 3 用 `app.mixin(m)` 注册到当前应用，都会影响范围内之后创建的组件。组件的 `mixins: [m1, m2]` 则只把这些选项合入该组件定义。
 
-mixin（混入）是一种代码复用设计模式：把一组可复用的属性/方法/生命周期逻辑抽成一个独立单元，让多个类或组件“合并”进去，从而避免继承层级过深。它强调“横向复用”，类似把几份调料倒进同一锅汤里，最终汤里既有原味也有调料味。 mixins 则通常是某个框架里的具体 API 名称，最典型的是 Vue 2 的 `mixins: [myMixin]` 选项：组件和 mixin 的选项会按规则合并，Vue 2 中 data 返回的普通对象递归合并，同名冲突以组件为准。methods 按键浅合并，同名时组件优先。watch 的同名处理器和生命周期钩子会合并为数组，混入的钩子先执行。
+对普通不同的钩子函数，通常先运行全局混入钩子，再按数组顺序运行局部混入钩子，最后运行组件自身同名钩子。methods 按键合并，同名时组件自身优先。多个同名 watch 处理器可以并存。data 的合并要区分版本，Vue 2 会递归合并普通对象，Vue 3 只做根级浅合并，组件提供同名嵌套对象时会替换混入中的整个对应值。
 
-Vue 2 的 Vue.mixin() 是全局注册入口，Vue 3 对应 app.mixin()。Vue 3 仍支持 mixins，但更推荐组合式函数，便于显式追踪数据来源、避免命名冲突和隐式依赖。
-
-React 早期也常用 `createClass` 的 mixins，后来被 HOC、Render Props、Hooks 取代。
-
-所以区别可以概括为：mixin 是“概念/模式”，mixins 是“某个框架中承载该模式的配置字段或复数形式”。面试中如果问“mixin 和 mixins 区别”，核心是区分抽象概念与具体实现，而不是把两者当成两个完全不同的技术。
+全局混入可能影响第三方组件。Vue 3 中复用关联逻辑通常可优先采用组合式函数，明确输入、返回值和依赖。
 
 **常见追问**：全局混入和组件局部混入声明同名钩子时，如何判断调用顺序和影响范围？
 
 ---
 
-## 247. Vue 的 watch 与 created 谁先执行？
+## 246. Vue 的 watch 与 created 谁先执行？
 
 > 原题 ID：`q2637`
 
@@ -7419,7 +7253,7 @@ Vue 3 的 setup 先于选项式生命周期钩子运行，在其中同步注册�
 
 ---
 
-## 248. esm 和 cjs 的区别？
+## 247. esm 和 cjs 的区别？
 
 > 原题 ID：`q2649`
 
@@ -7429,7 +7263,7 @@ Vue 3 的 setup 先于选项式生命周期钩子运行，在其中同步注册�
 
 **回答框架**：
 
-按模块链接、导出语义、运行环境与互操作条件比较 ESM 和 CommonJS。
+比较声明和加载时机、导出绑定与执行环境，再说明循环依赖和两类模块互操作时的注意事项。
 
 **参考回答**：
 
@@ -7443,7 +7277,7 @@ Node.js 可通过扩展名及 package.json 的 type 等判断格式。ESM 引用
 
 ---
 
-## 249. 浏览器拖放事件的事件对象和 dataTransfer 分别是什么类型？
+## 248. 浏览器拖放事件的事件对象和 dataTransfer 分别是什么类型？
 
 > 原题 ID：`q2656`
 
@@ -7494,7 +7328,7 @@ target.addEventListener('drop', event => {
 
 ---
 
-## 250. hooks的闭包 ，会有什么问题吗？
+## 249. hooks的闭包 ，会有什么问题吗？
 
 > 原题 ID：`q2672`
 
@@ -7533,7 +7367,7 @@ React 19.2 起可用 useEffectEvent 封装 Effect 内的非响应式逻辑，例
 
 ---
 
-## 251. Redux 的 dispatch 如何将 action 交给对应的 reducer 处理？
+## 250. Redux 的 dispatch 如何将 action 交给对应的 reducer 处理？
 
 > 原题 ID：`q2680`
 
@@ -7564,11 +7398,13 @@ function rootReducer(state = {}, action) {
 
 基础 dispatch 检查 action 是否为普通对象，并阻止在 reducer 执行期间再次 dispatch。中间件可提前处理 thunk 等其他输入。现代项目常用 Redux Toolkit 的 configureStore 和 createSlice 来组织这些逻辑。
 
+React 组件通常经 Provider 拿到 store，使用 useSelector 订阅选中的状态。dispatch 后会重新计算选择结果，默认用严格相等检查变化。选择器每次返回新对象可能引起额外更新，原地改写又可能让变化无法被发现。可缩小选择范围、保持不可变更新，必要时使用记忆化选择器。
+
 **常见追问**：中间件改变了 action 的传递过程时，怎样确认 reducer 最终收到了什么？
 
 ---
 
-## 252. 用 const 定义了一个 对象后，能用另一个对象替换吗？
+## 251. const 声明的对象能被另一个对象替换吗？修改它的别名会发生什么？
 
 > 原题 ID：`q2710`
 
@@ -7578,32 +7414,29 @@ function rootReducer(state = {}, action) {
 
 **回答框架**：
 
-区分绑定不可重赋值和对象可变性，再说明浅冻结及严格模式下的行为。
+比较同一对象的别名、经别名修改属性和重新绑定变量，区分 let 与 const 的赋值行为。
 
 **参考回答**：
 
-不能。const 只保证变量绑定（引用）不可重新赋值，但对象内部属性仍可修改。
-
-在 JavaScript 中，const 声明的变量必须在声明时初始化，并且之后不能再被重新赋值。对于对象来说，const 锁定的是变量名到对象引用之间的绑定关系，而不是对象本身的内容。
+不能把同一个 const 绑定重新指向另一个对象。能否修改它所指对象的属性，则取决于该对象和属性自身的限制。
 
 ```js
-const obj = { a: 1 }
-obj.a = 2 // 修改已有属性
-obj.b = 3 // 新增属性
-obj = { b: 2 } // TypeError，不能重新赋值
+const original = { count: 1 }
+let alias = original
+alias.count++
+console.log(original.count) // 2
+alias = { count: 9 }
+console.log(original.count, alias.count) // 2 9
+original = alias // TypeError
 ```
 
-通俗类比：const 就像给一个盒子贴了固定标签，标签不能撕下来贴到另一个盒子上，但盒子里的东西可以换。
+最初两个变量引用同一对象，通过 alias 修改普通可写属性，original 也能读到变化。随后给 alias 重新赋值只改了这个 let 绑定。最后试图给 original 重新赋值时，即使不在严格模式下也会抛出异常。
 
-Object.freeze() 只做浅冻结。给冻结对象的只读数据属性赋值，严格模式下抛 TypeError，非严格模式下一般静默失败。嵌套对象仍需另行冻结。
-
-适用场景：const 适合声明不希望被重新赋值的引用，比如模块导入、常量配置对象、函数引用等；但要注意它并不提供对象内容的不可变性。
-
-**常见追问**：const 与 Object.freeze 分别限制什么？冻结外层对象后还能修改其嵌套数组吗？
+**常见追问**：函数参数接收到 const 变量引用的对象后，修改参数属性与给参数重新赋值，对调用方分别有何影响？
 
 ---
 
-## 253. 网络请求的源码？ 比如有看过 axios 源码，封装过吗？
+## 252. Axios 如何处理一次请求？在项目中通常怎样封装？
 
 > 原题 ID：`q2770`
 
@@ -7613,7 +7446,7 @@ Object.freeze() 只做浅冻结。给冻结对象的只读数据属性赋值，�
 
 **回答框架**：
 
-按 Axios 版本说明配置合并、拦截器顺序、适配器派发和请求封装。
+沿一次 Axios 调用追踪配置合并、拦截器、适配器与响应处理，再说明业务封装应承担哪些职责。
 
 **参考回答**：
 
@@ -7627,7 +7460,7 @@ Object.freeze() 只做浅冻结。给冻结对象的只读数据属性赋值，�
 
 ---
 
-## 254. 在 setTimeout 回调中创建 Promise，执行器和 then 回调分别何时执行？
+## 253. 在 setTimeout 回调中创建 Promise，执行器和 then 回调分别何时执行？
 
 > 原题 ID：`q2779`
 
@@ -7660,7 +7493,7 @@ setTimeout(() => {
 
 ---
 
-## 255. JavaScript 中声明对象和数字后，V8 可能如何存储这些值？
+## 254. JavaScript 中声明对象和数字后，V8 可能如何存储这些值？
 
 > 原题 ID：`q2780`
 
@@ -7686,7 +7519,7 @@ V8 常用带标记的值表示。能装入 Smi 范围的整数直接编码在槽
 
 ---
 
-## 256. 实现 debounce，调用方式 debounce(fn, duration, leading)？
+## 255. 实现 debounce，调用方式 debounce(fn, duration, leading)？
 
 > 原题 ID：`q2809`
 
@@ -7737,7 +7570,7 @@ function debounce(fn, duration, leading = false) {
 
 ---
 
-## 257. JSONP和ajax有什么区别，手写一个JSONP(promise版的)，window上挂在的函数如何避免重名？
+## 256. JSONP和ajax有什么区别，手写一个JSONP(promise版的)，window上挂在的函数如何避免重名？
 
 > 原题 ID：`q2829`
 
@@ -7813,7 +7646,7 @@ function jsonp(input, params = {}, timeout = 5000) {
 
 ---
 
-## 258. 鼠标滚动的时候，会触发很多次事件，如何解决的？
+## 257. 鼠标滚动的时候，会触发很多次事件，如何解决的？
 
 > 原题 ID：`q2836`
 
@@ -7853,7 +7686,7 @@ function dispose() {
 
 ---
 
-## 259. 基础原理 八股文不用背，但Promise/事件循环/闭包的原理得懂？
+## 258. 循环中同时注册 Promise 和定时器回调时，事件循环与闭包怎样决定输出？
 
 > 原题 ID：`q3155`
 
@@ -7863,21 +7696,29 @@ function dispose() {
 
 **回答框架**：
 
-从执行栈、异步队列和词法作用域推导行为，而非背诵固定输出顺序。
+先列出同步循环的赋值与入队，再区分微任务与定时器，最后检查各次迭代是否共享同一绑定。
 
 **参考回答**：
 
-Promise 执行器同步执行，then 回调在结果可用后作为微任务调度。async 函数从调用开始同步执行直到遇到 await，后续部分等待相应值的解析，再通过微任务恢复。
+在浏览器的同一段同步脚本中运行以下代码。
 
-浏览器中，同一任务内按相同先后加入同一微任务队列的回调通常按入队顺序执行。一个检查点可以清空多轮新增微任务，随后才可能有绘制机会。定时器时间是最小等待条件之一，不能当作精确调度时刻。Node.js 还需考虑 nextTick 和 libuv 阶段。
+```js
+for (var i = 0; i < 2; i++) {
+  Promise.resolve().then(() => console.log("promise", i))
+  setTimeout(() => console.log("timer", i), 0)
+}
+console.log("done")
+```
 
-闭包让函数保留对创建位置词法环境的访问。它捕获绑定，未必是创建当时的值副本。循环里 var 常共享同一绑定，let 可以为每次迭代创建新绑定。推导输出时先列出同步赋值，再列队列，最后看每次回调读取的是哪个绑定。
+同步循环先注册两个 Promise 回调和两个定时器，退出时 i 已为 2。先输出 done，再在微任务检查点输出两次 promise 2，随后定时器任务各输出 timer 2。这里的闭包共享同一个 var 绑定，读取的是执行回调时的值。定时器的零延迟也不代表立即执行。
 
-**常见追问**：为什么在异步回调中读取同一个变量，得到的可能是最后一次赋值？
+把循环头换成 `let i = 0` 后，每次迭代有独立绑定。同步输出后依次为 promise 0、promise 1、timer 0、timer 1。调度规则没变，变化来自捕获的绑定。
+
+**常见追问**：若保留 var，如何在注册回调时给每次迭代保存一个独立的值？
 
 ---
 
-## 260. Vite 如何处理 CommonJS 依赖？
+## 259. Vite 如何处理 CommonJS 依赖？
 
 > 原题 ID：`q3239`
 
@@ -7901,7 +7742,7 @@ Promise 执行器同步执行，then 回调在结果可用后作为微任务调�
 
 ---
 
-## 261. threejs 中如何实现拾取？
+## 260. threejs 中如何实现拾取？
 
 > 原题 ID：`q3244`
 
@@ -7915,9 +7756,9 @@ Promise 执行器同步执行，then 回调在结果可用后作为微任务调�
 
 **参考回答**：
 
-Three.js 拾取的核心是射线检测（Raycaster）：从相机出发经过鼠标位置发一条射线，与场景中的物体求交，返回被击中的对象列表。
+Three.js 用 Raycaster 将指针转换成一条三维射线。透视相机的射线从相机位置出发并穿过指针对应的屏幕点。正交相机的各条射线方向平行，起点随指针横向、纵向位置变化。
 
-拾取（Picking）就是判断用户点击/悬停时选中了哪个 3D 物体。Three.js 提供 THREE.Raycaster 类，原理是：把屏幕上的二维鼠标坐标转换成标准化设备坐标（NDC，范围 -1 到 1），再用 raycaster.setFromCamera(mouse, camera) 生成一条从相机出发、穿过该屏幕点的射线，最后调用 raycaster.intersectObjects(objects, recursive) 与物体求交，返回按距离排序的相交结果数组，数组第一项就是最近的被拾取对象。
+下面假设画布无边框与内边距、没有旋转变换，且相机视口覆盖整块画布。先用画布的 CSS 边界将指针换为标准化设备坐标（NDC），注意翻转 Y 轴。`intersectObjects` 的结果按距离从近到远排序，空数组表示未命中。
 
 ```js
 const raycaster = new THREE.Raycaster()
@@ -7936,9 +7777,7 @@ canvas.addEventListener('pointerdown', event => {
 
 InstancedMesh 的命中结果带 instanceId，点云拾取容差可用 raycaster.params.Points.threshold 调节。悬停可监听 pointermove 并按帧合并。
 
-适用场景：鼠标点击选中模型、悬停高亮、拖拽、点击地面放置物体、UI 与 3D 交互等。
-
-通俗类比：就像在房间里用激光笔从眼睛（相机）射出一束光，穿过你手指在窗户（屏幕）上点的位置，看这束光先打到哪个物体，先打到的就是被选中的。 除了 Raycaster，还有几种拾取方式：
+还可按负载选择其他拾取或加速手段。
 
 1) GPU 拾取（颜色拾取）：把每个物体用唯一颜色渲染到离屏 RenderTarget，读取鼠标像素颜色反查物体，适合大量物体或像素级精确拾取；
 2) 基于包围盒/包围球的快速筛选，先粗测再精测；
@@ -7948,7 +7787,7 @@ InstancedMesh 的命中结果带 instanceId，点云拾取容差可用 raycaster
 
 ---
 
-## 262. webgl 渲染流程？
+## 261. webgl 渲染流程？
 
 > 原题 ID：`q3252`
 
@@ -7967,16 +7806,16 @@ WebGL 渲染流程是：JS 准备顶点/索引数据并上传 GPU，编写并编
 WebGL 不是 3D 引擎，而是基于 OpenGL ES 的浏览器 GPU 绘图 API，本质是“把数据送到 GPU，让 GPU 按管线画到画布上”。可以类比成一条工厂流水线：
 
 1. 准备数据：JS 用 Float32Array 等准备顶点位置、颜色、UV、法线等，通过 createBuffer/bufferData 上传到 GPU 的 VBO；索引数据上传到 IBO/EBO。
-2. 编写着色器：顶点着色器负责把每个顶点从模型空间变换到裁剪空间（MVP 矩阵），可传颜色/UV 给片元；片元着色器负责计算每个像素最终颜色。用 createShader/shaderSource/compileShader 编译，再 createProgram/attachShader/linkProgram 链接成 program。
+2. 编写着色器：顶点着色器负责把每个顶点从模型空间变换到裁剪空间（MVP 矩阵），可传颜色/UV 给片元；片元着色器计算候选颜色，经过测试、混合和写掩码后才得到缓冲区结果。用 createShader/shaderSource/compileShader 编译，再 createProgram/attachShader/linkProgram 链接成 program。
 3. 设置状态：useProgram、bindBuffer、vertexAttribPointer 告诉 GPU 顶点数据怎么读，enableVertexAttribArray 启用属性。WebGL 2 可用 VAO 记录顶点属性与索引缓冲绑定。用 activeTexture、bindTexture 将纹理绑定到纹理单元。设置 viewport、清屏颜色、深度测试、混合、剔除等。
 4. 传 uniform：把 MVP 矩阵、纹理单元索引、光照参数等每帧或每个物体变化的数据通过 uniformMatrix4fv/uniform1i 等传给着色器。
 5. 绘制：drawArrays 或 drawElements 发起绘制。GPU 开始执行图形管线：
 
 - 顶点着色器：逐顶点执行，做坐标变换；
-- 图元装配：把顶点按点/线/三角形组装；
+- 图元装配：把顶点按点/线/三角形组装，在齐次裁剪空间裁剪，随后做透视除法和视口变换；
 - 光栅化：把三角形离散成片元（候选像素），并插值 varying；
 - 片元着色器：逐片元计算颜色；
-- 逐片元操作：深度测试、模板测试、混合，决定是否写入帧缓冲；
+- 逐片元操作：模板测试、深度测试、混合，决定是否写入帧缓冲；
 - 帧缓冲：默认是 canvas 的后备缓冲区，浏览器合成后显示到屏幕。
 
 以 WebGL 1（GLSL ES 1.00）为例：画一个三角形，顶点着色器里 gl_Position = uMVP * vec4(aPosition,1.0)，片元着色器里 gl_FragColor = vec4(1,0,0,1)，JS 里每帧 clear 后 drawArrays(gl.TRIANGLES,0,3)。
@@ -7989,7 +7828,7 @@ WebGL 2 使用 GLSL ES 3.00 时以 #version 300 es 开头，用 in/out 传递数
 
 ---
 
-## 263. webgl 中的深度测试和模版测试？
+## 262. WebGL 中深度测试与模板测试各有什么作用？如何绘制区域遮罩？
 
 > 原题 ID：`q3253`
 
@@ -7999,7 +7838,7 @@ WebGL 2 使用 GLSL ES 3.00 时以 #version 300 es 开头，用 in/out 传递数
 
 **回答框架**：
 
-原理：每个像素除了颜色，还有一个深度值(0~1，通常来自 gl_Position.z/w 经视口变换)。开启 gl.DEPTH_TEST 后，GPU 把当前片元的深度与深度缓冲中已有值按 gl.depthFunc 比较，默认 gl.LESS：新片元更近才通过并写入。作用：解决不透明物体的前后遮挡，避免依赖绘制顺序，是 3D 场景正确渲染的基础。类比：像往一个盒子里插卡片，只有比已有卡片更靠前的才能盖上去。关键 API：gl.enable(gl.DEPTH_TEST)、gl.depthFunc(gl.LESS)、gl.depthMask(true/false)、gl.clear(gl.DEPTH_BUFFER_BIT)。适用：不透明几何体；透明物体通常要关闭深度写入(depthMask(false))并按从远到近排序。原理：每个像素有一个模板缓冲(通常 8 位整数)。开启 gl.STENCIL_TEST 后，GPU 用 gl.stencilFunc(func, ref, mask) 把 ref 与缓冲值按 mask 比较，决定片元是否通过；再按 gl.stencilOp(sfail, dpfail, dppass) 在三种情况(模板失败/深度失败/都通过)下对模板值做 keep/replace/incr/decr 等操作。
+区分深度和模板缓冲。说明模板失败、深度失败、两者通过时的处理，最后用两次绘制构造遮罩并恢复状态。
 
 **参考回答**：
 
@@ -8020,13 +7859,13 @@ WebGL 2 使用 GLSL ES 3.00 时以 #version 300 es 开头，用 in/out 传递数
 - 原理：每个像素有一个模板缓冲(通常 8 位整数)。开启 gl.STENCIL_TEST 后，GPU 用 gl.stencilFunc(func, ref, mask) 把 ref 与缓冲值按 mask 比较，决定片元是否通过；再按 gl.stencilOp(sfail, dpfail, dppass) 在三种情况(模板失败/深度失败/都通过)下对模板值做 keep/replace/incr/decr 等操作。
 - 作用：做遮罩、描边、反射、阴影体、UI 裁剪、传送门等需要“按形状限制绘制区域”的效果。
 - 类比：像喷漆时贴一张镂空模板，只有镂空处能上色，且模板本身还能被修改。
-- 关键 API：gl.enable(gl.STENCIL_TEST)、gl.stencilFunc、gl.stencilOp、gl.stencilMask、gl.clear(gl.STENCIL_BUFFER_BIT)。 3) 两者关系与顺序：模板测试先于深度测试。模板失败会按 sfail 处理且不进入深度测试；深度失败按 dpfail；都通过按 dppass。深度测试失败默认不影响模板，但可通过 stencilOp 的 dpfail 修改。 4) 典型组合用法：先画一个形状写入模板(如 gl.stencilFunc(gl.ALWAYS, 1, 0xFF), gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE))，再开启 gl.stencilFunc(gl.EQUAL, 1, 0xFF) 只在模板为 1 的区域绘制内容，实现遮罩/描边。
+- 关键 API：gl.enable(gl.STENCIL_TEST)、gl.stencilFunc、gl.stencilOp、gl.stencilMask、gl.clear(gl.STENCIL_BUFFER_BIT)。 3) 两者关系与顺序：模板测试先于深度测试。模板失败会按 sfail 处理且不进入深度测试；深度失败按 dpfail；都通过按 dppass。深度测试失败默认不影响模板，但可通过 stencilOp 的 dpfail 修改。 4) 若只要一个平面遮罩，先确保有模板缓冲并放开模板写掩码，把模板值清为 0。绘制遮罩时临时关闭深度测试和颜色、深度写入，设置 `gl.stencilFunc(gl.ALWAYS, 1, 0xff)` 与 `gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE)`，将覆盖区模板设为 1。接着恢复内容所需的颜色、深度状态，用 `gl.stencilMask(0)` 禁止改写模板，并用 `gl.stencilFunc(gl.EQUAL, 1, 0xff)` 只绘制遮罩内的内容。完成后恢复之前的测试、写掩码等状态，否则还可能影响下一帧清屏。
 
 **常见追问**：绘制遮罩时，深度测试失败会怎样影响模板缓冲区的更新？
 
 ---
 
-## 264. postMessage API 能跨域吗？
+## 263. postMessage API 能跨域吗？
 
 > 原题 ID：`q3257`
 
@@ -8036,64 +7875,64 @@ WebGL 2 使用 GLSL ES 3.00 时以 #version 300 es 开头，用 in/out 传递数
 
 **回答框架**：
 
-必须指定 targetOrigin，不要用 '*'，否则目标窗口跳转到其他源后也可能收到消息，可能泄露敏感数据。接收方必须校验 e.origin 和 e.source，防止恶意页面伪造消息。传递的数据通过结构化克隆算法序列化，支持对象、数组、Map、Set、ArrayBuffer 等，也支持原生 Error，自定义错误类原型和 stack 等信息不保证保留。不能直接克隆函数、DOM 节点、Symbol 值；也可用 transfer 转移 ArrayBuffer 所有权，实现零拷贝。适用场景：iframe 嵌入第三方支付/登录、微前端主子应用通信、跨域 OAuth 弹窗。另有 Worker 自己的消息接口。BroadcastChannel 和 SharedWorker 适用于同源且存储分区等条件匹配的页面，不能替代跨源窗口通信。
+发送时指定预期目标源，接收时核对来源、窗口和消息格式，再说明结构化克隆及权限边界。
 
 **参考回答**：
 
-能，postMessage 是浏览器提供的跨源通信 API，只要拿到目标窗口的引用并指定目标 origin，就能在不同源的窗口或 iframe之间安全地传递消息。
+可以。Window.postMessage 允许持有对方窗口引用的页面跨源交换消息。它不会开放另一个源的 DOM 或存储。跨源传递敏感数据时，发送方应显式指定目标源，省略时默认仅限同源，通配符可能把数据交给已导航到其他来源的页面。
 
-postMessage 是 HTML5 引入的跨文档消息传递机制，定义在 window、MessagePort、Worker、ServiceWorker 等对象上。它的核心能力就是跨域通信：同源策略限制的是脚本直接读取另一个源的 DOM、Cookie、localStorage 等，但 postMessage 提供了一条受控的“消息通道”，允许你把数据序列化后发给另一个窗口，由对方通过 message 事件接收。
+父页在确认 iframe 已就绪后发送消息。
 
-典型用法： 1) 父页面向 iframe 发消息： iframe.contentWindow.postMessage({type:'ready'}, 'https://other.com'); 2) iframe 接收： window.addEventListener('message', (e) => { if (e.source !== window.parent || e.origin !== 'https://parent.com') return; console.log(e.data); }); 3) 反向：iframe 用 window.parent.postMessage(data, 'https://parent.com')。 关键点： - 必须指定 targetOrigin，不要用 '*'，否则目标窗口跳转到其他源后也可能收到消息，可能泄露敏感数据。 - 接收方必须校验 e.origin 和 e.source，防止恶意页面伪造消息。 - 传递的数据通过结构化克隆算法序列化，支持对象、数组、Map、Set、ArrayBuffer 等，也支持原生 Error，自定义错误类原型和 stack 等信息不保证保留。不能直接克隆函数、DOM 节点、Symbol 值；也可用 transfer 转移 ArrayBuffer 所有权，实现零拷贝。 - 适用场景：iframe 嵌入第三方支付/登录、微前端主子应用通信、跨域 OAuth 弹窗。另有 Worker 自己的消息接口。BroadcastChannel 和 SharedWorker 适用于同源且存储分区等条件匹配的页面，不能替代跨源窗口通信。 通俗类比：同源策略像小区门禁，不允许你直接进别人家翻东西；postMessage 像小区里的“快递柜”——你把包裹放进去，指定收件人地址，对方凭取件码取走，双方不用进对方家门，但能安全交换物品。
+```js
+frame.contentWindow.postMessage({ type: 'select', id: 42 }, 'https://child.example')
+```
+
+子页在接收时核对发送窗口、完整来源和消息结构。
+
+```js
+window.addEventListener('message', event => {
+  if (event.source !== window.parent || event.origin !== 'https://parent.example') return
+  const data = event.data
+  if (data?.type !== 'select' || !Number.isSafeInteger(data.id)) return
+  console.log(data.id)
+})
+```
+
+消息按结构化克隆算法传递，不能直接克隆函数或 DOM 节点。转移 ArrayBuffer 会使发送方的原缓冲区分离。涉及敏感操作仍须做权限检查。频繁通信可在核验双方身份后传递 MessagePort，独立管理会话和断开重连。
+
+编辑器与预览窗口高频同步时，分别测量克隆耗时、消息大小、接收积压与绘制次数。若整棵页面树的传输占主导，可按版本发送增量，重连或发现版本缺口时重新同步快照。专用通道能分开会话，不能消除结构化克隆成本。
 
 **常见追问**：接收来自 iframe 的消息时，只检查消息体字段为什么不够？
 
 ---
 
-## 265. 如何跨域访问？
+## 264. 跨源 iframe 通信、服务端单向推送和双向实时连接，各该用什么方式？
 
 > 原题 ID：`q3274`
 
 **高频程度**：★★★
 
-**考察点**：区分 CORS、同源代理、跨窗口通信和服务端推送的适用边界。
+**考察点**：区分跨窗口消息、EventSource 和 WebSocket 的数据方向与来源校验。
 
 **回答框架**：
 
-CORS（推荐，W3C 标准）：服务端返回 Access-Control-Allow-Origin 等响应头。简单请求直接发；非简单请求（自定义头、PUT/DELETE、JSON 等）先发 OPTIONS 预检，服务端需返回 Allow-Methods/Allow-Headers。带 Cookie 时前端要 xhr.withCredentials=true，且 Allow-Origin 不能为 *，需 Allow-Credentials: true。反向代理（Nginx / Node 中间层）：让浏览器只访问同源的前端服务器，由服务器转发到目标服务，浏览器视角无跨域。生产最常用。JSONP：利用 <script> 不受同源限制，服务端返回 callback(data)。只支持 GET，有 XSS 风险，已基本淘汰。postMessage + iframe：用于页面间跨源通信，需校验 event.origin。WebSocket 握手不使用普通 CORS 授权流程，服务端应验证 Origin 和凭证。跨源 SSE（EventSource）则受 CORS 约束。document.domain：旧版子域 DOM 互访手段。Chrome 115 起默认设置无效，Origin-Agent-Cluster: ?0 仅在满足条件时可用于兼容旧行为。
+先判定通信双方和方向，再分别说明消息接收校验、SSE 的 CORS 约束和 WebSocket 握手认证。
 
 **参考回答**：
 
-跨域是浏览器同源策略对脚本发起的跨源请求的限制，解决方式分两类：服务端授权（CORS）或绕过浏览器限制（代理、JSONP、postMessage 等）。
+先确定双方是两个页面，还是页面和服务器。
 
-**一、什么是跨域**
+- 页面与跨源 iframe 或弹窗之间可用 `postMessage`。发送方指定精确的 `targetOrigin`，接收方核对 `event.origin`、`event.source` 和消息结构。收到消息并不赋予跨源 DOM 访问权。
+- 只需服务器持续推送文本事件时，可用 EventSource。跨源 SSE 连接仍走 CORS。若设置 `withCredentials: true`，服务端需返回匹配的具体来源和允许凭据的响应头，Cookie 仍受浏览器策略限制。
+- 需要持续双向通信可用 WebSocket。浏览器握手不按 Fetch 的 CORS 预检和响应头规则授权。服务端应校验浏览器请求的 Origin，独立认证并按业务消息做权限检查。生产环境使用安全传输。
 
-同源策略要求协议、域名、端口三者完全相同。只要有一项不同，浏览器就认为是跨源。
+如果只是偶尔读取一次跨源 HTTP 响应，常规 Fetch 配合 CORS 或同源代理即可。
 
-注意：跨域限制是浏览器施加给 JS 的安全策略，请求本身往往已经发出并到达服务器，只是响应被浏览器拦截不给 JS 读取。
-
-**二、为什么要有同源策略**
-
-防止恶意站点用用户已登录的 Cookie 去读取银行/邮箱等站点的数据。部分跨站写入仍可发出，防 CSRF 需结合 SameSite 和 CSRF Token。防 XSS 则要按上下文转义输出，并用 CSP 等措施纵深防御。
-
-**三、常见解决方案**
-
-1. CORS（推荐，W3C 标准）：服务端返回 Access-Control-Allow-Origin 等响应头。简单请求直接发；非简单请求（自定义头、PUT/DELETE、JSON 等）先发 OPTIONS 预检，服务端需返回 Allow-Methods/Allow-Headers。带 Cookie 时前端要 xhr.withCredentials=true，且 Allow-Origin 不能为 *，需 Allow-Credentials: true。
-2. 反向代理（Nginx / Node 中间层）：让浏览器只访问同源的前端服务器，由服务器转发到目标服务，浏览器视角无跨域。生产最常用。
-3. JSONP：利用 <script> 不受同源限制，服务端返回 callback(data)。只支持 GET，有 XSS 风险，已基本淘汰。
-4. postMessage + iframe：用于页面间跨源通信，需校验 event.origin。
-5. WebSocket 握手不使用普通 CORS 授权流程，服务端应验证 Origin 和凭证。跨源 SSE（EventSource）则受 CORS 约束。
-6. document.domain：旧版子域 DOM 互访手段。Chrome 115 起默认设置无效，Origin-Agent-Cluster: ?0 仅在满足条件时可用于兼容旧行为。
-
-**四、类比**
-
-同源策略像小区门禁：你可以把信（请求）投到隔壁小区，但隔壁小区的回信必须经过你所在小区的物业（浏览器）审核，物业不认的就不给你看。CORS 就是隔壁小区提前给物业发授权函。
-
-**常见追问**：使用凭据发起跨源请求时，客户端选项和服务端响应头如何配合？
+**常见追问**：WebSocket 握手为什么不能只依赖 Access-Control-Allow-Origin 保护已登录的用户？
 
 ---
 
-## 266. 为什么禁止跨域？
+## 265. 同源策略为什么要限制脚本读取跨源响应？它能阻止所有跨站写入吗？
 
 > 原题 ID：`q3277`
 
@@ -8103,7 +7942,7 @@ CORS（推荐，W3C 标准）：服务端返回 Access-Control-Allow-Origin 等�
 
 **回答框架**：
 
-开发时前后端分离，前端 3000 端口、后端 8080 端口，属于跨域。常用 CORS（服务端设置 Access-Control-Allow-Origin）解决。简单请求直接发；非简单请求（如 PUT、自定义头）会先发 OPTIONS 预检，服务端需正确响应预检。携带 Cookie 的跨域请求需服务端设置 Access-Control-Allow-Credentials: true 且 Allow-Origin 不能为 *。其他方案：JSONP（仅 GET，利用 script 标签）、代理服务器（同源代理转发）、postMessage（窗口间通信）。
+以带凭据的读取为例说明信息隔离，再区分跨源嵌入、脚本读取和写入操作的安全要求。
 
 **参考回答**：
 
@@ -8113,22 +7952,13 @@ CORS（推荐，W3C 标准）：服务端返回 Access-Control-Allow-Origin 等�
 
 此时你访问了恶意网站 evil.com，它用 JS 向 bank.com 发起请求，只有在请求凭据模式和 Cookie 策略允许时才会携带银行 Cookie。许多浏览器默认按 Lax 处理未指定 SameSite 的 Cookie，通常不会随跨站 fetch 发送。在请求带有有效凭据的前提下，如果没有同源策略，evil.com 就能读取你的账户余额、转账记录。同源策略把不同源的页面隔离开，让 evil.com 默认无法读取 bank.com 的响应。但跨站表单仍可能提交写请求，转账接口还应验证 CSRF Token、来源和用户授权，并合理配置 SameSite。
 
-通俗类比：同源策略像小区门禁——你可以走到别人家门口（发请求），但门禁不让你进去拿东西（读响应）。
+跨源嵌入图片等资源与向脚本暴露响应内容是两种能力。例如页面一般可以显示跨源图片，但把未经相应 CORS 授权的跨源图片绘入画布，会使画布失去源干净状态，脚本不能再直接读回像素。
 
-适用场景与解法：
-
-1. 开发时前后端分离，前端 3000 端口、后端 8080 端口，属于跨域。常用 CORS（服务端设置 Access-Control-Allow-Origin）解决。
-2. 简单请求直接发；非简单请求（如 PUT、自定义头）会先发 OPTIONS 预检，服务端需正确响应预检。
-3. 携带 Cookie 的跨域请求需服务端设置 Access-Control-Allow-Credentials: true 且 Allow-Origin 不能为 *。
-4. 其他方案：JSONP（仅 GET，利用 script 标签）、代理服务器（同源代理转发）、postMessage（窗口间通信）。
-
-注意：跨域是浏览器行为，curl、Postman、服务端之间调用不受限。
-
-**常见追问**：同源策略为什么会限制读取跨源响应，却仍允许某些跨源资源加载？
+**常见追问**：同一站点的不同子域是否同源？为什么 Cookie 可能发送成功，脚本却读不到结果？
 
 ---
 
-## 267. 什么是sass和less？
+## 266. Sass、Less 的变量、嵌套和混入在构建后会变成什么 CSS？
 
 > 原题 ID：`q3292`
 
@@ -8138,22 +7968,32 @@ CORS（推荐，W3C 标准）：服务端返回 Access-Control-Allow-Origin 等�
 
 **回答框架**：
 
-变量：$color: #333;（Sass）或 @color: #333;（Less），统一改主题色。嵌套：.nav { a { color: red; } } 编译成 .nav a { color: red; }，层级清晰。混入 Mixin：把可复用样式块抽出来，可传参，类似函数。继承/扩展：@extend 或 :extend 复用选择器。运算与内置函数：颜色变暗、单位计算等。模块化：Less 用 @import 拆分文件。Dart Sass 1.80.0 起弃用 Sass @import，改用 @use 与 @forward，数学和颜色函数等可从 sass:math、sass:color 引入。
+用一段源码解释变量替换、混入展开与选择器生成，区分构建期变量和浏览器运行时自定义属性。
 
 **参考回答**：
 
-Sass 和 Less 都是 CSS 预处理器，用变量、嵌套、混入、函数等编程能力生成 CSS，解决原生 CSS 难维护、难复用的问题。
+Sass 和 Less 是 CSS 预处理器。开发者写变量、嵌套规则和可复用的混入，构建工具调用编译器，把结果作为 CSS 交给浏览器。以 SCSS 为例。
 
-CSS 预处理器本质是「用更高级的语言写样式，再编译成浏览器能识别的 CSS」。可以类比：原生 CSS 像手写汇编，Sass/Less 像写带变量和函数的高级语言，最后编译回汇编。 核心能力： 1. 变量：$color: #333;（Sass）或 @color: #333;（Less），统一改主题色。 2. 嵌套：.nav { a { color: red; } } 编译成 .nav a { color: red; }，层级清晰。 3. 混入 Mixin：把可复用样式块抽出来，可传参，类似函数。 4. 继承/扩展：@extend 或 :extend 复用选择器。 5. 运算与内置函数：颜色变暗、单位计算等。 6. 模块化：Less 用 @import 拆分文件。Dart Sass 1.80.0 起弃用 Sass @import，改用 @use 与 @forward，数学和颜色函数等可从 sass:math、sass:color 引入。 两者区别： - 语言与实现：Sass 最初是 Ruby 实现，后主流用 Dart Sass；Less 是 JS 实现，可在浏览器端直接运行（引入 less.js，适合演示，生产通常在构建时预编译）。 - 语法：Sass 有 .sass 缩进语法和 .scss 类 CSS 语法；Less 语法更接近原生 CSS。 - 变量符号：Sass 用 $，Less 用 @。
+```scss
+$brand: #246;
+@mixin label($size) {
+  font-size: $size;
+  color: $brand;
+}
+.nav {
+  a { @include label(14px); }
+}
+```
 
-- 能力：Sass 提供 @function、@if/@for 等完整控制流，逻辑能力更强；Less 相对轻量，混入和守卫（when）也能满足多数需求。
-- 生态：Sass 社区和框架支持更广（Bootstrap 4/5 用 Sass），Less 在早期 Ant Design 等项目中常见。 适用场景：中大型项目、需要主题定制/设计系统、组件库样式复用；小项目若构建链简单也可不用。现代 CSS 已有变量、嵌套等能力，但预处理器在混入、函数、模块化上仍有优势。
+编译得到的核心规则为 `.nav a { font-size: 14px; color: #246; }`。混入在调用处展开，嵌套生成组合选择器，编译变量不会保留成浏览器里的实时绑定。Less 可用 `@brand`、参数混入及相同的嵌套方式生成类似结果。
 
-**常见追问**：构建完成后，浏览器实际加载的是预处理器语法还是生成的 CSS？
+过深嵌套会使选择器难以覆盖，多处展开混入也可能增大产物。若要运行时换色，可让产物引用 `var(--brand)`，切换主题时只修改自定义属性。
+
+**常见追问**：多处调用同一个混入为什么可能增大 CSS 体积？怎样查看编译后的选择器？
 
 ---
 
-## 268. canvas图层怎么用？
+## 267. canvas图层怎么用？
 
 > 原题 ID：`q3293`
 
@@ -8171,13 +8011,13 @@ Canvas 本身没有图层概念，所谓“图层”是用多个 canvas 元素�
 
 Canvas 是一个立即模式（immediate mode）的位图绘制接口：你调用 fillRect、drawImage 等命令后，像素立刻被画到同一张画布上，绘制命令本身不保留对象结构，所以无法像 Photoshop 或 SVG 那样直接“选中某个图层”。
 
-实际开发中的“图层”通常有三种做法： 1）DOM 多 canvas 叠加：在同一个容器里放多个绝对定位、尺寸相同的 <canvas>，例如底层画背景/网格，中层画图形，顶层画交互控件或光标。每层独立重绘，改哪层只清哪层，避免整屏重画。 2）离屏 canvas（OffscreenCanvas 或 document.createElement('canvas')）：把不常变的内容先画到离屏画布，再一次性 drawImage 到主画布。
+实际开发中的“图层”通常有三种做法： 1）DOM 多 canvas 叠加：在同一个容器里放多个绝对定位、尺寸相同的 `<canvas>`，例如底层画背景/网格，中层画图形，顶层画交互控件或光标。每层独立重绘，改哪层只清哪层，避免整屏重画。 2）离屏 canvas（OffscreenCanvas 或 document.createElement('canvas')）：把不常变的内容先画到离屏画布，再一次性 drawImage 到主画布。
 
 例如地图底图、复杂图标、粒子纹理，只画一次，后续每帧只做合成。
 
-3）单 canvas 内逻辑分层：维护多个绘制列表/场景图，按 z-index 顺序重绘，或者用脏矩形只清局部再重画。 通过 save/restore 隔离绘图状态，用 globalAlpha 与 globalCompositeOperation 控制透明度和合成方式。
+3）单 canvas 内逻辑分层：维护多个绘制列表/场景图，按应用维护的层次顺序重绘，或者用脏矩形只清局部再重画。 通过 save/restore 隔离绘图状态，用 globalAlpha 与 globalCompositeOperation 控制透明度和合成方式。
 
-为什么需要图层？因为 canvas 重绘成本与像素面积、绘制命令数相关。如果不分层，每帧都要清空整张画布并重画所有内容，复杂场景会掉帧。
+为什么需要图层？因为 canvas 重绘成本与像素面积、绘制命令数相关。即使只有一张画布，也可只更新受影响区域。额外画布需要新的像素缓冲，还会增加合成开销。以普通 RGBA8 缓冲为例，像素数据约为位图宽 × 位图高 × 4 字节，高设备像素比下尤其要注意内存。
 
 分层后可以做到：静态层不重绘、动态层小面积重绘、交互层独立更新。
 
@@ -8206,7 +8046,7 @@ function render(x, y) {
 
 ---
 
-## 269. 如何捕获promise错误？
+## 268. 如何捕获promise错误？
 
 > 原题 ID：`q3296`
 
@@ -8233,7 +8073,7 @@ function render(x, y) {
 
 ---
 
-## 270. 如何用flex让8个图标排成两行？
+## 269. 如何用flex让8个图标排成两行？
 
 > 原题 ID：`q3308`
 
@@ -8243,7 +8083,7 @@ function render(x, y) {
 
 **回答框架**：
 
-用每行四个项目的实际可用宽度推导换行和间距。
+设置容器换行，按每行四项计算含间距的可用宽度，最后验证窄屏和不同内容长度下的排列。
 
 **参考回答**：
 
@@ -8267,7 +8107,7 @@ function render(x, y) {
 
 ---
 
-## 271. 自己如何调前后端api？
+## 270. 自己如何调前后端api？
 
 > 原题 ID：`q3309`
 
@@ -8311,7 +8151,7 @@ async function loadUsers(token) {
 
 ---
 
-## 272. 跨域怎么做post？
+## 271. 跨源 POST 用 Fetch 和表单提交到 iframe 有什么区别？什么时候能读到结果？
 
 > 原题 ID：`q3310`
 
@@ -8327,7 +8167,7 @@ async function loadUsers(token) {
 
 现代接口优先通过 fetch 发送 POST 并由服务端配置 CORS。application/json 等非简单请求还需预检通过。
 
-旧系统用 iframe 实现跨域 POST 的核心是：在页面中动态创建一个隐藏 iframe，其 name 属性作为 target，再创建一个 form 设置 method=post、target=该 iframe name、action=目标跨域地址，提交表单后请求由 iframe 发出，从而绕过 XHR 的同源限制；但响应被浏览器同源策略隔离，父页面无法读取 iframe 内的返回内容。
+旧系统用 iframe 实现跨域 POST 的核心是：在页面中动态创建一个隐藏 iframe，其 name 属性作为 target，再创建一个 form 设置 method=post、target=该 iframe name、action=目标跨域地址，提交后将 iframe 作为导航目标；但响应被浏览器同源策略隔离，父页面无法读取 iframe 内的返回内容。
 
 **一、为什么需要这种方案**
 
@@ -8335,8 +8175,8 @@ async function loadUsers(token) {
 
 **二、具体做法**
 
-1. 在页面中放一个隐藏 iframe：<iframe name="crossPostTarget" style="display:none"></iframe>
-2. 创建表单：<form action="https://other.com/api" method="post" target="crossPostTarget" enctype="application/x-www-form-urlencoded">
+1. 在页面中放一个隐藏 iframe：`<iframe name="crossPostTarget" style="display:none"></iframe>`
+2. 创建表单：`<form action="https://api.example.org/submit" method="post" target="crossPostTarget" enctype="application/x-www-form-urlencoded">`
 3. 把要提交的数据作为 hidden input 加入表单，然后 form.submit()。
 4. 浏览器会把表单提交到 action 指定的跨域地址，并且把响应加载到 name 对应的 iframe 中。
 
@@ -8352,15 +8192,11 @@ async function loadUsers(token) {
 
 - 需要向第三方跨域接口 POST 数据，且不要求直接读取响应体。 - 老系统、支付跳转、OAuth 表单 POST、埋点上报等。 - 现代替代方案：CORS、fetch + no-cors（只能发简单请求且读不到响应）、服务端代理、postMessage 配合 iframe 通信。
 
-**五、通俗类比**
-
-同源策略像小区门禁：你可以把信（请求）投到隔壁小区的信箱（跨域服务器），但隔壁小区的回信（响应）不会让你直接拆开看。iframe + form 就是“用隔壁小区的信箱投信”，信能送到，但回信内容你看不到。
-
 **常见追问**：使用 JSON 和普通表单发送跨源 POST，哪些条件会导致预检行为不同？
 
 ---
 
-## 273. 单个 Canvas 如何隔离绘图状态并控制图层透明度和合成顺序？
+## 272. 单个 Canvas 如何隔离绘图状态并控制图层透明度和合成顺序？
 
 > 原题 ID：`q3323`
 
@@ -8395,7 +8231,7 @@ restore 恢复的是绘图状态，不能撤销已经写入的像素。globalAlp
 
 ---
 
-## 274. null和undefined的区别？
+## 273. null和undefined的区别？
 
 > 原题 ID：`q3325`
 
@@ -8405,23 +8241,22 @@ restore 恢复的是绘图状态，不能撤销已经写入的像素。globalAlp
 
 **回答框架**：
 
-undefined：变量声明后未赋值、函数没有 return、访问对象不存在的属性、函数调用少传参数时，引擎自动给出的“缺失”状态。它是“系统默认的未定义”。null：开发者主动赋值的“空值”，表示“这里有意置空”，例如 let user = null，表示当前没有用户对象。typeof undefined === 'undefined'；typeof null === 'object'（历史遗留 bug，早期用低位标签表示类型，null 的标签为 000，与对象相同）；null == undefined 为 true（宽松相等算法对这对值有专门的相等规则，不需要先做类型转换），但 null === undefined 为 false。变量声明后暂时没有值，通常保持 undefined，不必手动赋值。
+说明常见来源，比较类型、相等、参数默认值和空值合并，再通过 JSON 序列化区分缺失与显式置空。
 
 **参考回答**：
 
-undefined 表示“声明了但未赋值/访问不到”，null 表示“主动赋的空值”，二者类型不同、语义不同。
+null 和 undefined 是两种不同的原始值。业务常用 null 表示显式置空，undefined 常见于已经执行的无初值 let 声明、缺失属性、未传参数或没有返回值的函数。两者都能主动赋值。直接读取未声明变量或暂时性死区里的绑定通常抛出 ReferenceError。
 
-在 JavaScript 中，undefined 和 null 都表示“没有值”，但来源和语义不同。 1) 语义与来源
-
-- undefined：变量声明后未赋值、函数没有 return、访问对象不存在的属性、函数调用少传参数时，引擎自动给出的“缺失”状态。它是“系统默认的未定义”。
-- null：开发者主动赋值的“空值”，表示“这里有意置空”，例如 let user = null，表示当前没有用户对象。 通俗类比：undefined 像快递单上“收件人信息还没填”，是系统默认的空；null 像你主动在表格里写“无”，表示你明确知道这里应该为空。 2) 类型与判断 - typeof undefined === 'undefined' - typeof null === 'object'（历史遗留 bug，早期用低位标签表示类型，null 的标签为 000，与对象相同） - null == undefined 为 true（宽松相等算法对这对值有专门的相等规则，不需要先做类型转换），但 null === undefined 为 false。 3) 使用场景 - 变量声明后暂时没有值，通常保持 undefined，不必手动赋值。 - 需要明确表示“空对象/无结果”时用 null，例如接口返回 data: null。 - JSON.stringify 会忽略对象中值为 undefined 的属性，但保留 null；JSON 标准也不支持 undefined。 - 默认参数和解构默认值仅在取值为 undefined 时生效，传 null 不触发。obj?.a 在 obj 为 null 或 undefined 时都短路返回 undefined。x ?? fallback 在 x 为这两种值时都采用右侧。 4) 实践建议
-- 统一约定：只用一种表示空值，通常推荐 null 表示业务空值，undefined 交给引擎。 - 判断时优先用 === null 或 === undefined，或 value == null 同时判断两者。
+- `typeof null` 是 `"object"`，`typeof undefined` 是 `"undefined"`。`null == undefined` 为真，`null === undefined` 为假。
+- 默认参数和解构默认值只在取值为 undefined 时生效。可选链遇二者都短路到 undefined，空值合并运算符 `??` 遇二者都取右侧。
+- 默认 JSON 序列化会省略对象中值为 undefined 的属性，保留值为 null 的属性。数组中的 undefined 会输出为 null。
+- 读取缺失属性和显式写入 undefined 的属性都可能得到 undefined。需要区分时可用 `Object.hasOwn(obj, key)` 判断是否有自有属性。
 
 **常见追问**：对象属性缺失与显式赋值为 null，在 JSON 序列化后有什么差异？
 
 ---
 
-## 275. 你有没有做登陆态持久化，怎么做的（设置cookie过期时间）？
+## 274. 你有没有做登陆态持久化，怎么做的（设置cookie过期时间）？
 
 > 原题 ID：`q3345`
 
@@ -8452,7 +8287,7 @@ Cookie 存活不代表服务端会话有效。服务端另设空闲超时与最�
 
 ---
 
-## 276. JSONP原理？
+## 275. JSONP原理？
 
 > 原题 ID：`q3356`
 
@@ -8466,27 +8301,15 @@ Cookie 存活不代表服务端会话有效。服务端另设空闲超时与最�
 
 **参考回答**：
 
-JSONP 利用 <script> 标签不受同源策略限制的特性，通过动态插入 script 请求跨域接口，服务端返回一段调用前端预定义回调函数的 JS 代码，从而把数据'当代码'传回来。
+JSONP 借助经典脚本允许跨源加载的机制，把数据放进一次函数调用中。页面提前定义全局回调，创建 script 元素，请求可信端点并把回调名作为参数。服务端返回形如 `cb({"name":"tom"})` 的 JavaScript。浏览器在页面上下文执行它，页面由此得到回调参数，最后移除脚本节点和临时回调。
 
-原理拆解：
-
-1) 同源策略限制的是 XHR/fetch 的响应读取，但 <script>、<img>、<link> 等标签可以跨域加载资源，这是 JSONP 的立足点。
-2) 前端流程：先全局注册一个回调函数，例如 window.cb = function(data){...}；然后动态创建 <script src="https://api.example.com/user?callback=cb"> 插入文档。
-3) 服务端流程：识别 callback 参数，把数据包成 JS 调用语句返回，Content-Type 通常是 application/javascript，响应体形如：cb({"name":"tom","age":18});
-4) 浏览器把这段响应当脚本执行，于是 cb 被调用，数据以参数形式进入前端逻辑，实现跨域取数。
-5) 收尾：执行完通常移除 script 标签、清理全局回调，避免污染和内存泄漏。
-
-通俗类比：同源策略像小区门禁不让外人进你家（XHR 读不到别家数据），但允许邮递员往你家信箱塞信件（script 可跨域加载）。JSONP 就是让对面把数据写成'一封信+一句指令：请执行 cb(内容)'，你收到后照做，数据就到手了。 关键约束：只支持 GET（script 只能发 GET）；需要服务端配合返回可执行 JS；回调名要可约定。
-
-适用场景：老系统、需要兼容 IE、第三方只提供 JSONP 接口时。现代项目优先 CORS，跨域且需要 POST/自定义头/错误码时 JSONP 无能为力。
-
-服务端若直接拼接任意 callback，可能造成反射型 XSS。应只接受约定的回调名或严格匹配固定前缀加数字的标识符，拒绝其他输入，用可靠的 JSON 序列化器输出数据，返回正确的脚本 MIME 类型并设置 X-Content-Type-Options: nosniff。不要通过 JSONP 返回敏感用户数据。
+脚本加载仍可能被 CSP 等策略阻止。经典 JSONP 使用 GET，不能像 Fetch 那样自由选择请求方法、设置请求头或读取状态码。服务端须限制回调名，按约定的格式生成脚本并可靠序列化数据。脚本以页面权限执行，只能接入可信端点，也不宜交付用户敏感数据。现代接口通常采用 JSON 和受控的 CORS 配置。
 
 **常见追问**：现代项目为何更常采用受控的 CORS 接口来代替 JSONP？
 
 ---
 
-## 277. 登陆的cookie怎么存的？
+## 276. 登录会话 Cookie 怎样保存和回传？为什么同名 Cookie 会同时出现在请求里？
 
 > 原题 ID：`q3362`
 
@@ -8496,41 +8319,27 @@ JSONP 利用 <script> 标签不受同源策略限制的特性，通过动态插�
 
 **回答框架**：
 
-服务端认证通过后用 Set-Cookie 下发凭证，浏览器按域、路径、有效期及安全策略保存和发送。服务端按会话 ID 查询状态或验证令牌，说明两种方案的过期和撤销方式。
+从 Set-Cookie 说明作用域、传输和可读范围，再检查服务端会话有效性及同名 Cookie 清理。
 
 **参考回答**：
 
-登录 Cookie 本质是服务端下发的会话凭证（通常是 Session ID 或 JWT），浏览器按域名自动存储并在后续请求中通过 Cookie 请求头回传，服务端据此识别用户身份。
+服务器验证用户后，通过响应头下发会话标识。比如在 HTTPS 站点上，示意值 sid 由服务端另行安全生成。
 
-**一、基本流程**
+```http
+Set-Cookie: sid=opaque-id; Path=/; HttpOnly; Secure; SameSite=Lax
+```
 
-1. 用户提交账号密码，服务端校验通过后创建会话（Session），生成一个不可猜测的随机 ID（如 32 字节随机串），把用户信息存到服务端存储（内存/Redis/数据库）。
-2. 服务端在响应里设置 Set-Cookie 头，例如： Set-Cookie: SESSIONID=abc123; Path=/; Domain=.example.com; Max-Age=3600; HttpOnly; Secure; SameSite=Lax
-3. 浏览器收到后通常按 (name, domain, path) 区分普通 Cookie。省略 Domain 时为 host-only，只发往设置它的主机。分区 Cookie 还要考虑分区键。单个 Cookie 的常见上限约为 4 KiB。
-4. 之后满足路径、域、凭据及隐私策略等条件时浏览器带上 Cookie: SESSIONID=abc123，服务端解析后查会话，得到用户身份。
+不设 Domain 时为 host-only，仅发往设置它的主机。显式指定 Domain 通常只能是当前主机或允许的父域，不能设置到无关域或公共后缀。Path 限制请求路径，不是页面间的安全边界。HttpOnly 限制脚本读取，Secure 限制安全传输，SameSite、请求凭据模式和浏览器隐私策略都会影响发送。
 
-**二、关键属性**
+满足条件时浏览器自动附加 `Cookie: sid=opaque-id`。服务器用它查找会话，检查有效期、撤销状态及本次操作权限。使用自包含令牌时也应验证签名与有效期，提前撤销通常还需要服务端记录或其他失效机制。
 
-- Domain/Path：决定 Cookie 发给哪些域名和路径，Domain 不能跨顶级域，防止越权。
-- Expires/Max-Age：会话 Cookie（不设过期，通常随会话结束，可能被会话恢复保留）vs 持久 Cookie。
-- HttpOnly：禁止 JS 通过 document.cookie 读取，防 XSS 窃取。
-- Secure：只在 HTTPS 下发送，防中间人窃听。
-- SameSite=Strict/Lax/None：限制跨站发送以降低 CSRF 风险，None 允许跨站，必须配合 Secure。
+同名 Cookie 若路径不同，可能在请求中一起出现，而 Cookie 请求头不会附带各自的 Path。避免依赖出现顺序，退出时撤销服务端凭证，并按原有名称、域和路径分别设置 `Max-Age=0` 清理。
 
-**三、两种主流存法**
-
-1. 有状态：Cookie 只存 Session ID，用户数据在服务端。优点是可随时踢人、撤销；缺点是服务端要存会话，分布式需 Redis 等共享存储。
-2. 无状态：Cookie 存 JWT（自包含用户信息和签名）。优点是服务端不存状态、易水平扩展；缺点是难以主动失效、体积大、需注意签名算法和过期。
-
-**四、通俗类比**
-
-Cookie 就像游乐园手环：进门验票后工作人员给你戴一个手环（Set-Cookie），之后玩每个项目只要亮手环（自动带 Cookie），工作人员看手环编号去系统里查你是谁（查 Session），不用每次重新验票。
-
-**常见追问**：同名 Cookie 具有不同 Path 时，如何识别并清理已过期的登录状态？
+**常见追问**：省略 Domain 和显式指定父域时，哪些子域能收到这个 Cookie？
 
 ---
 
-## 278. 跨域请求怎么设置header字段？
+## 277. 跨域请求怎么设置header字段？
 
 > 原题 ID：`q3364`
 
@@ -8540,7 +8349,7 @@ Cookie 就像游乐园手环：进门验票后工作人员给你戴一个手环�
 
 **回答框架**：
 
-区分浏览器请求头、服务端 CORS 响应、预检和含凭据请求的来源校验。
+区分请求端可以设置的字段与响应端要允许的来源、方法和头，再检查预检结果与凭据设置。
 
 **参考回答**：
 
@@ -8565,7 +8374,7 @@ Nginx 可用 http 级 map 将允许的完整来源映射为相同值，默认空
 
 ---
 
-## 279. Axios怎么实现拦截？
+## 278. Axios 请求拦截器如何筛选、移除和切换同步执行路径？
 
 > 原题 ID：`q3365`
 
@@ -8579,13 +8388,13 @@ InterceptorManager 存储成对回调。先按 runWhen 筛选请求拦截器，�
 
 **参考回答**：
 
-Axios 通过内部维护的拦截器数组（request/response 各一个）在请求真正发出前和响应返回后按顺序执行用户注册的拦截器，默认异步路径使用 Promise 链。
+以 Axios 1.7.9 为例，它通过内部维护的拦截器数组（request/response 各一个）在请求真正发出前和响应返回后按顺序执行用户注册的拦截器，默认异步路径使用 Promise 链。
 
 Axios 的拦截器实现可以拆成三部分：
 
 1. 存储结构：Axios 实例内部有 interceptors.request 和 interceptors.response 两个 InterceptorManager 对象，每个对象里有一个 handlers 数组，用来保存用户通过 use 注册的 {fulfilled, rejected} 对。
 2. 注册与移除：axios.interceptors.request.use(onFulfilled, onRejected) 会把这对回调 push 进数组，并返回一个 id；eject(id) 会把对应位置置为 null，从而移除拦截器。
-3. 执行流程：默认异步路径构造一条 Promise 链。按传统顺序，请求拦截器按“后注册先执行”的顺序（unshift 到链头）插入，响应拦截器按“先注册先执行”的顺序（push 到链尾）插入。中间是 [dispatchRequest.bind(this), undefined] 这一对。支持 legacyInterceptorReqResOrdering 的版本还要看配置，关闭兼容顺序时请求拦截器按注册顺序运行。
+3. 执行流程：默认异步路径构造一条 Promise 链。按传统顺序，请求拦截器按“后注册先执行”的顺序（unshift 到链头）插入，响应拦截器按“先注册先执行”的顺序（push 到链尾）插入。中间是 [dispatchRequest.bind(this), undefined] 这一对。其他版本应核对实际源码和配置。
 
 ```js
 Promise.resolve(config)
@@ -8598,15 +8407,13 @@ Promise.resolve(config)
 
 请求拦截器可通过 use 的第三个参数设置 runWhen，返回 false 时跳过。仅当所有参与的请求拦截器都声明 synchronous: true 时，才同步执行请求拦截逻辑。dispatchRequest 仍通过 xhr、http 或 fetch 等适配器异步请求。响应拦截器仍走 Promise 链，不支持这两个请求选项。
 
-通俗类比：请求拦截器像寄快递前的一排打包台，后放上去的包裹先被处理；响应拦截器像收快递后的一排拆包台，先到的先拆。
+默认异步路径中的每对处理器属于同一次 then 调用。成功处理器抛出的异常传给后续链路，不能靠同一次 then 的第二个参数捕获。同步请求路径由源码中的循环和异常处理控制，不能直接套用这段 Promise 链推断异常顺序。
 
-适用场景：统一加 token、统一处理 loading、统一错误提示、统一刷新 token、统一转换响应数据等。
-
-**常见追问**：runWhen 返回 false 会怎样？混用同步和异步请求拦截器时，Axios 如何选择执行路径？
+**常见追问**：异步链里，一个请求拦截器的成功处理器抛错，为什么同一对里的失败处理器不一定能捕获？
 
 ---
 
-## 280. Promise 如何串联？返回值和异常如何在链中传递？
+## 279. Promise 如何串联？返回值和异常如何在链中传递？
 
 > 原题 ID：`q3374`
 
@@ -8654,7 +8461,7 @@ finally 回调不接收结果参数，普通返回值会被忽略，返回的 Pr
 
 ---
 
-## 281. 移动端适配中，viewport、媒体查询、Flex、rem 与 vw 分别解决什么问题？
+## 280. 移动端适配中，viewport、媒体查询、Flex、rem 与 vw 分别解决什么问题？
 
 > 原题 ID：`q3381`
 
@@ -8664,55 +8471,24 @@ finally 回调不接收结果参数，普通返回值会被忽略，返回的 Pr
 
 **回答框架**：
 
-简单活动页/需要严格等比还原设计稿：rem 或 vw。后台/内容型页面：媒体查询 + flex/grid 做响应式。现代项目：优先 flex/grid + 媒体查询 + clamp()，rem 用于字号体系，vw 用于少量全屏元素。
+先配置布局视口，区分 CSS 像素和设备像素。再以文章页为例区分断点、容器内布局、根字号和视口比例的职责。
 
 **参考回答**：
 
-移动端适配的核心是让页面在不同尺寸/DPR/视口下保持一致的视觉与交互体验，主流手段是 viewport 元标签 + 媒体查询 + flex 弹性布局 + rem 配合动态根字号或直接使用 vw 视口单位。
+移动端先区分布局视口、当前可见区域和设备像素。布局按 CSS 像素计算，设备像素比影响位图清晰度和画布缓冲尺寸。页面可在 head 中加入 `<meta name="viewport" content="width=device-width, initial-scale=1">`，让页面在常见移动设备上按设备的 CSS 宽度布局，保留用户缩放能力。
 
-**一、先理解三个基础概念：**
+- **媒体查询** 负责切换布局结构，例如从多栏切到单栏。断点之间仍可配合连续变化的尺寸。
+- **Flex** 负责在一个容器内分配空间，受子项的基础尺寸、增长与收缩系数、最小尺寸影响。
+- **rem** 以根字号为比例尺，便于统一字号和间距。若根字号固定，视口变宽不会自动放大 rem。
+- **vw** 与视口宽度关联，可让部分尺寸连续缩放。正文不宜只用 vw，可保留 rem 作为字号基准，结合 clamp 和内容最大宽度控制阅读体验。
 
-1) 视口(viewport)：移动浏览器默认有一个 layout viewport（通常 980px 宽，为了让 PC 页面能塞下），还有 visual viewport（用户实际看到的区域）。不加 meta 时页面会被缩小显示，字很小。
-2) 设备像素比 DPR = 物理像素 / CSS 像素。iPhone 的 DPR 常见 2 或 3，所以 1px 的 CSS 边框在物理上占 2~3 个像素，这就是 1px 边框问题和图片模糊问题的根源。
-3) CSS 像素：布局计算用的逻辑单位，与设备无关。
-
-**二、viewport**
-
-meta： <meta name="viewport" content="width=device-width, initial-scale=1"> width=device-width 让 layout viewport 等于设备宽度（CSS 像素），initial-scale=1 设置初始缩放比例为 1。
-
-这是所有移动适配的前提。
-
-注意 user-scalable=no 会伤害可访问性，iOS 上还可能被忽略，现代实践更推荐只写 width=device-width, initial-scale=1。
-
-**三、媒体查询：**
-
-@media (max-width: 768px) { ... } 根据视口宽度/高度/分辨率/横竖屏切换样式。适合做断点式的响应式布局（如 PC 三栏、平板两栏、手机一栏）。缺点是断点之间是离散的，无法做到完全连续适配。
-
-**四、flex：**
-
-display:flex 让子元素按主轴/交叉轴弹性分配空间，flex:1 表示可伸缩。它解决的是“容器内元素如何按比例/内容自适应排布”，是布局层面的适配，与屏幕尺寸无关，天然适合移动端一行多列、导航栏、卡片列表。
-
-**五、rem：**
-
-rem 是相对于根元素 html 的 font-size。做法是：用 JS 或 CSS 根据视口宽度动态设置 html 的 font-size，例如设计稿 750px 宽、以 100px 为基准，则 html.fontSize = clientWidth / 7.5，然后所有尺寸写 rem。
-
-这样整个页面随屏幕等比缩放。
-
-**六、vw/vh：**
-
-1vw = 视口宽度的 1%。可以直接用 vw 做等比缩放，无需 JS，例如 font-size: calc(100vw / 7.5)。配合 clamp() 可限制最大最小值，避免大屏字过大。
-
-**七、选型建议：**
-
-- 简单活动页/需要严格等比还原设计稿：rem 或 vw。
-- 后台/内容型页面：媒体查询 + flex/grid 做响应式。
-- 现代项目：优先 flex/grid + 媒体查询 + clamp()，rem 用于字号体系，vw 用于少量全屏元素。 通俗类比：viewport 是“画布尺寸”，媒体查询是“按房间大小换家具摆放方案”，flex 是“家具之间自动分空间”，rem 是“所有家具按同一个比例尺缩放”。
+例如文章页可用媒体查询隐藏窄屏侧栏，用 Flex 排布操作区，用 rem 设置正文和间距，用 max-width 限制正文列，避免平板上行长失控。
 
 **常见追问**：页面在平板上内容过宽、文字也过大时，如何分别限制布局宽度和字号？
 
 ---
 
-## 282. CSS 水平垂直居中有哪些实现方式？padding: auto 是否有效？
+## 281. CSS 水平垂直居中有哪些实现方式？padding: auto 是否有效？
 
 > 原题 ID：`q3386`
 
@@ -8747,7 +8523,7 @@ rem 是相对于根元素 html 的 font-size。做法是：用 JS 或 CSS 根据
 
 ---
 
-## 283. 刷新后动态路由丢失怎么处理？
+## 282. 刷新后动态路由丢失怎么处理？
 
 > 原题 ID：`q1446`
 
@@ -8757,7 +8533,7 @@ rem 是相对于根元素 html 的 font-size。做法是：用 JS 或 CSS 根据
 
 **回答框架**：
 
-把服务器刷新回退、身份恢复、动态路由注册和真正的 404 分开。
+重现直接刷新受保护页面的过程，恢复登录状态和权限，注册路由后重新匹配并处理无权访问。
 
 **参考回答**：
 
@@ -8771,7 +8547,7 @@ React Router 可先加载配置再创建路由树，或使用相应版本支持�
 
 ---
 
-## 284. AntV X6 具体承担什么？节点和边的数据结构怎么设计？
+## 283. AntV X6 具体承担什么？节点和边的数据结构怎么设计？
 
 > 原题 ID：`q1899`
 
@@ -8781,7 +8557,7 @@ React Router 可先加载配置再创建路由树，或使用相应版本支持�
 
 **回答框架**：
 
-AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交互框架”，不负责业务逻辑；它承担：1) 渲染：基于 SVG 绘制节点、边、标签，支持自定义节点/边；2) 交互：拖拽、连线、框选、缩放、平移、对齐线、快捷键等；3) 数据驱动：通过 graph.fromJSON(data) 和 graph.toJSON() 实现图数据与视图的双向同步；4) 布局：可配合独立包 @antv/layout 使用 Dagre、Force 等算法算出坐标，再导入画布；5) 事件系统：节点/边/画布事件监听
+明确画布与业务状态职责。用稳定 Cell ID 和连接桩表达拓扑，用 data 关联业务实体。通过快照往返核验边的端点和状态同步。
 
 **参考回答**：
 
@@ -8791,7 +8567,7 @@ AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交
 
 1) 渲染：基于 SVG 绘制节点、边、标签，支持自定义节点/边；
 2) 交互：拖拽、连线、框选、缩放、平移、对齐线、快捷键等；
-3) 数据驱动：通过 graph.fromJSON(data) 和 graph.toJSON() 实现图数据与视图的双向同步；
+3) 数据驱动：graph.toJSON() 导出图数据快照，graph.fromJSON(data) 根据快照恢复图。应用层仍需监听图事件或调用模型方法同步外部状态；
 4) 布局：可配合独立包 @antv/layout 使用 Dagre、Force 等算法算出坐标，再导入画布；
 5) 事件系统：节点/边/画布事件监听。
 
@@ -8801,7 +8577,7 @@ AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交
 
 例如：{ id: 'n1', shape: 'rect', x: 100, y: 100, width: 80, height: 40, label: '节点1', attrs: { body: { fill: '#fff', stroke: '#333' }, label: { fontSize: 12 } }, data: { type: 'user' } }。
 
-边数据结构设计：核心字段：id、shape（如 'edge'、'double-edge' 或自定义）、source（起点，可为节点 id 或 { cell, port, x, y }）、target（终点，同 source）、vertices（折线点）、router（路由，如 'manhattan'、'orth'）、connector（连接器，如 'normal'、'rounded'）、labels（边标签）、attrs（线条样式）、data。
+边数据结构设计：核心字段：id、shape（如 'edge'、'double-edge' 或自定义）、source（起点，可为节点 id、连接桩 { cell, port } 或坐标 { x, y }）、target（终点，同 source）、vertices（折线点）、router（路由，如 'manhattan'、'orth'）、connector（连接器，如 'normal'、'rounded'）、labels（边标签）、attrs（线条样式）、data。
 
 例如：{ id: 'e1', shape: 'edge', source: 'n1', target: 'n2', router: 'manhattan', connector: 'rounded', attrs: { line: { stroke: '#999', strokeWidth: 2 } }, labels: [{ attrs: { text: { text: '连接' } } }] }。
 
@@ -8816,7 +8592,7 @@ AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交
 
 ---
 
-## 285. AI 生成的 Markdown 内容怎么高效渲染？
+## 284. AI 生成的 Markdown 内容怎么高效渲染？
 
 > 原题 ID：`q2051`
 
@@ -8841,7 +8617,7 @@ AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交
 
 ---
 
-## 286. v-if 和 v-for 的优先级哪个高？
+## 285. 从 Vue 2 迁移到 Vue 3 后，同一元素上的 v-if 为什么可能读不到 v-for 的循环变量？
 
 > 原题 ID：`q2357`
 
@@ -8851,25 +8627,15 @@ AntV X6 是蚂蚁金服开源的图编辑引擎，定位是“图的渲染与交
 
 **回答框架**：
 
-说明 Vue 2 与 Vue 3 在同一节点的优先级变化，再说明计算属性、外层 v-if 和 template v-for 的适用情况。
+比较两代 Vue 同节点的优先级，解释求值作用域，再用外层 template 循环修正逐项条件。
 
 **参考回答**：
 
 在同一元素上，Vue 2 的 v-for 优先，先进入循环再判断每一项。Vue 3 的 v-if 优先，条件里访问不到同节点 v-for 引入的迭代变量。因此不要把两者写在同一节点。
 
-若只显示部分数据，推荐先用计算属性筛出可见项。若要控制整个列表显示，把条件放在外层。Vue 3 示例假定 list 是 ref：
+例如 `<li v-for="item in list" v-if="item.visible">` 在 Vue 2 中可以按当前项求值。在 Vue 3，条件先在外层作用域求值，若没有其他同名绑定，访问 `item.visible` 可能报错。即使外层有同名变量，也不会读取当前迭代项。
 
-```js
-const visibleItems = computed(() => list.value.filter(item => item.visible))
-```
-
-```html
-<ul v-if="shouldShowList">
-  <li v-for="item in visibleItems" :key="item.id">{{ item.name }}</li>
-</ul>
-```
-
-若每一项内部有不同的展示分支，Vue 3 也可用外层循环引入变量，内层单独判断：
+逐项条件需要访问当前项时，可先在外层引入循环变量，再在里面判断。Vue 3 中将 key 放在循环的 template 上。
 
 ```html
 <template v-for="item in list" :key="item.id">
@@ -8877,62 +8643,36 @@ const visibleItems = computed(() => list.value.filter(item => item.visible))
 </template>
 ```
 
-**常见追问**：同一元素上同时写 v-if 和 v-for，迁移到 Vue 3 时可能遇到什么作用域问题？
+**常见追问**：外层如果恰好存在一个同名的 item，为什么这个迁移错误可能没有抛出异常？
 
 ---
 
-## 287. Canvas和SVG的区别？
+## 286. 缩放散点图后如何准确点选图元？Canvas 和内联 SVG 各要维护哪些状态？
 
 > 原题 ID：`q2359`
 
 **高频程度**：★★★
 
-**考察点**：Canvas 位图绘制和 SVG 矢量节点的差异，以及缩放、事件交互和大量图形更新的成本。
+**考察点**：区分图元事件委托与手动命中检测，检查坐标变换、设备像素比及绘制成本。
 
 **回答框架**：
 
-Canvas：2D 上下文将绘图结果写入位图，WebGL 则通过 GPU 管线渲染到帧缓冲。画完即“烧录”进像素，浏览器不保留图形语义。适合大量像素操作、逐帧重绘。SVG：用 XML 描述矢量图形，每个 <rect>、<circle>、<path> 都是真实 DOM 节点，浏览器维护场景图，缩放不糊，天然支持 CSS 样式、动画、事件冒泡和可访问性。Canvas 像“画布+画笔”：你画完一笔，画布只记得颜色，不记得那是一棵树；要改树的位置，只能擦掉重画。SVG 像“乐高积木”：每个图形都是独立积木，可以单独移动、换色、加点击事件，浏览器帮你重新拼装。Canvas：图形数量极大（上万粒子、游戏、地图瓦片、图像处理、视频滤镜）时性能更稳，因为不创建 DOM；但频繁重绘全屏、高分辨率下也吃 CPU/GPU。SVG：图形数量中等、需要交互/动画/缩放/可访问性时更优，如图标、图表、流程图、地图标注；节点过多（几千以上）会因 DOM 和样式计算变慢。
+用业务 ID 标识图元。对照 SVG 的图元命中与 Canvas 的坐标逆变换，再按实际交互测量性能。
 
 **参考回答**：
 
-Canvas 是像素级即时绘制、绘制后无 DOM 记忆；SVG 是基于 XML 的矢量 DOM，图形是对象、可被 CSS/JS 操作和事件绑定。
+以可缩放散点图为例，保留业务点的 ID 和数据坐标，用同一套变换把数据映射到屏幕。
 
-Canvas 和 SVG 都是浏览器绘图技术，但底层模型完全不同。
+- **内联 SVG** 可给图形绑定数据 ID，用 `viewBox` 或组变换缩放。浏览器按几何形状与 `pointer-events` 命中图元，可在父节点委托指针事件。以图片方式嵌入的 SVG 不能由宿主页面这样逐点绑定事件。
+- **Canvas 2D** 需自己维护点集和当前变换。按 CSS 显示尺寸与设备像素比设定位图大小，尺寸变化后重设变换并重绘。无边框、内边距和额外旋转时，先用 `clientX - rect.left` 和 `clientY - rect.top` 得到显示区坐标，再按绘制所用的坐标系换算，逆变换到数据空间。若绘制已按设备像素比归一到 CSS 像素，避免重复乘比例。可用空间索引筛选候选，再做距离判断。
 
-**1) 渲染模型**
+比较时固定同一数据集、屏幕尺寸、缩放与交互轨迹，测量帧耗时、内存和点击响应。更新频率、图元复杂度和命中算法都会改变结果。
 
-
-- Canvas：2D 上下文将绘图结果写入位图，WebGL 则通过 GPU 管线渲染到帧缓冲。画完即“烧录”进像素，浏览器不保留图形语义。适合大量像素操作、逐帧重绘。
-- SVG：用 XML 描述矢量图形，每个 <rect>、<circle>、<path> 都是真实 DOM 节点，浏览器维护场景图，缩放不糊，天然支持 CSS 样式、动画、事件冒泡和可访问性。
-
-**2) 通俗类比**
-
-- Canvas 像“画布+画笔”：你画完一笔，画布只记得颜色，不记得那是一棵树；要改树的位置，只能擦掉重画。
-- SVG 像“乐高积木”：每个图形都是独立积木，可以单独移动、换色、加点击事件，浏览器帮你重新拼装。
-
-**3) 性能与适用场景**
-
-- Canvas：图形数量极大（上万粒子、游戏、地图瓦片、图像处理、视频滤镜）时性能更稳，因为不创建 DOM；但频繁重绘全屏、高分辨率下也吃 CPU/GPU。
-- SVG：图形数量中等、需要交互/动画/缩放/可访问性时更优，如图标、图表、流程图、地图标注；节点过多（几千以上）会因 DOM 和样式计算变慢。
-
-**4) 关键差异**
-
-- 分辨率：Canvas 依赖像素，缩放会模糊，需处理 devicePixelRatio；SVG 矢量，任意缩放清晰。
-- 事件：Canvas 只能监听整个画布，需自己做命中检测（如颜色拾取、几何计算）；SVG 可直接给图形绑事件。
-- 可访问性/SEO：SVG 文本可被读屏和搜索引擎识别；Canvas 内容对它们基本不可见。
-- 导出：Canvas 可 toDataURL 导出位图；SVG 可序列化为矢量文件。
-
-**5) 选型建议**
-
-- 需要大量动态像素、游戏、实时滤镜 → Canvas/WebGL。
-- 需要矢量清晰、交互丰富、DOM 可维护、可访问 → SVG。
-- 混合方案：用 SVG 做 UI 和交互层，Canvas 做背景粒子/高性能层；或 OffscreenCanvas + Worker 提升 Canvas 性能。
-
-**常见追问**：对可缩放且需要逐个绑定事件的图形，Canvas 与 SVG 各需要维护哪些状态？
+**常见追问**：若 Canvas 上的点击位置随缩放逐渐偏移，怎样排查设备像素比被重复计算？
 
 ---
 
-## 288. 默认情况下，哪些情况是块级元素、哪些是内联元素？
+## 287. 默认情况下，哪些情况是块级元素、哪些是内联元素？
 
 > 原题 ID：`q2422`
 
@@ -8942,7 +8682,7 @@ Canvas 和 SVG 都是浏览器绘图技术，但底层模型完全不同。
 
 **回答框架**：
 
-按默认外部显示类型、内部布局方式和是否替换元素分类。
+列举默认显示方式不同的元素，对照它们如何换行、占宽和参与布局，再说明 CSS 改写后的变化。
 
 **参考回答**：
 
@@ -8956,38 +8696,36 @@ display:inline-block 可行内参与排版又可设置盒尺寸。作者样式�
 
 ---
 
-## 289. 何时使用怪异盒子模型？
+## 288. 两列都设了 border-box 和 50% 宽，为什么加间距后仍会溢出？
 
 > 原题 ID：`q2427`
 
 **高频程度**：★★★
 
-**考察点**：固定外部尺寸或按比例分栏时，如何用 border-box 将内边距和边框计入指定宽高。
+**考察点**：区分边框盒宽度、列间距、外边距和 Flex 最小尺寸约束。
 
 **回答框架**：
 
-响应式/流式布局：希望 width: 50% 的两个元素加 padding 后仍能并排，不换行。栅格系统：Bootstrap 等框架全局设置 *, *::before, *::after { box-sizing: border-box }，让列宽计算直观。表单控件：input、textarea、button 设置 width: 100% 时，若用标准盒模型，padding 和 border 会撑破容器。需要精确控制元素总占位：如固定宽度侧边栏、卡片组件，设置 width 后不希望再手动减 padding/border。
+先明确容器可用宽度与 Flex 伸缩条件，算出额外间距，再调整列宽并检查最小尺寸。
 
 **参考回答**：
 
-怪异盒子模型（border-box）在需要让元素的 width/height 直接包含 padding 和 border、从而简化布局计算时使用，典型场景是响应式布局、栅格系统、表单控件和任何希望设置宽度后不被内边距撑大的地方。
+在需要固定边框盒尺寸的表单或分栏中，`box-sizing: border-box` 可以把内边距和边框计入给定宽度。它是标准 CSS 属性，无需开启怪异模式。
 
-CSS 盒子模型有两种：标准盒模型（content-box）和怪异盒模型（border-box）。标准盒模型下，width 只表示内容区宽度，元素实际占宽 = width + padding + border；怪异盒模型下，width 表示内容区 + padding + border 的总宽度，元素实际占宽就是 width。
+假设 Flex 容器内容区宽 600px，每列设 `flex: 0 0 50%`，无外边距。若采用 border-box，且没有最小尺寸干扰，两列各占 300px。此时增加 16px 列间距，就需要 616px。可以改为
 
-通俗类比：标准盒模型像买一个“净含量”标注的箱子，箱子外还要加泡沫和纸壳，最终占地比标称大；怪异盒模型像买一个“外包装尺寸”标注的箱子，标多少占地就是多少，内部空间自动被 padding/border 挤占。 何时使用：
+```css
+.row { display: flex; gap: 16px; }
+.col { box-sizing: border-box; min-width: 0; flex: 0 0 calc((100% - 16px) / 2); }
+```
 
-1. 响应式/流式布局：希望 width: 50% 的两个元素加 padding 后仍能并排，不换行。
-2. 栅格系统：Bootstrap 等框架全局设置 *, *::before, *::after { box-sizing: border-box }，让列宽计算直观。
-3. 表单控件：input、textarea、button 设置 width: 100% 时，若用标准盒模型，padding 和 border 会撑破容器。
-4. 需要精确控制元素总占位：如固定宽度侧边栏、卡片组件，设置 width 后不希望再手动减 padding/border。 设置方式：box-sizing: border-box; 通常配合全局重置：*, *::before, *::after { box-sizing: border-box; }。
+每列得到 292px。margin 和 gap 都不含在边框盒内。长内容、固定最小宽度或过大的内边距仍可能导致溢出，需要分别检查。
 
-现代 box-sizing: border-box 是标准 CSS 属性，不需要开启 IE 怪异模式。忽略其他尺寸约束时，若左右 padding 和 border 总和超过 width，内容区最小为 0，边框盒宽度即为左右 padding 和 border 之和。margin 始终另算。
-
-**常见追问**：给 border-box 元素设置很小的宽度时，内边距与边框会如何影响最终尺寸？
+**常见追问**：给两列增加水平 margin 后，计算时还要扣除哪些宽度？
 
 ---
 
-## 290. 深拷贝浅拷贝的区别？手写深拷贝？
+## 289. 深拷贝浅拷贝的区别？手写深拷贝？
 
 > 原题 ID：`q2442`
 
@@ -8997,7 +8735,7 @@ CSS 盒子模型有两种：标准盒模型（content-box）和怪异盒模型�
 
 **回答框架**：
 
-先界定支持类型，再用引用映射处理循环和共享、保留属性描述符。
+用嵌套引用展示浅拷贝的共享关系，限定手写实现支持的类型，再测试循环引用与共享子对象。
 
 **参考回答**：
 
@@ -9033,7 +8771,7 @@ function cloneData(x, seen = new WeakMap()) {
 
 ---
 
-## 291. nextTick的原理？
+## 290. Vue 2.7 与 Vue 3 的 nextTick 分别如何排队？为什么不保证界面已绘制？
 
 > 原题 ID：`q2457`
 
@@ -9043,21 +8781,21 @@ function cloneData(x, seen = new WeakMap()) {
 
 **回答框架**：
 
-明确 nextTick 的版本差异和 DOM 更新与绘制之间的边界。
+先演示变更状态后读取 DOM 的时机，再对比两个版本如何安排更新和回调，最后说明绘制边界。
 
 **参考回答**：
 
 Vue 会合并重复更新。状态改变后立即读取数据通常能得到新值，直接读取 DOM 却可能仍是旧视图。等待 nextTick 的含义是等待本轮已安排的 DOM 更新刷新完成。
 
-Vue 2 使用回调队列，按环境优先选 Promise.then、MutationObserver，再降级到 setImmediate 或 setTimeout。后两者走任务调度。Vue 3 的标准调度器基于 Promise，nextTick 关联 currentFlushPromise，若当前没有待完成的刷新则使用已解决的 Promise。
+以 Vue 2.7 为例，nextTick 使用回调队列，按环境优先选 Promise.then、MutationObserver，再降级到 setImmediate 或 setTimeout。后两者走任务调度。Vue 3 通过已兑现的 Promise 安排 flushJobs，维护去重的更新任务队列，nextTick 关联 currentFlushPromise，若当前没有待完成的刷新则使用已解决的 Promise。
 
 微任务会占用主线程，连续追加微任务可以推迟绘制。nextTick 不保证图片已经解码、字体完成加载或屏幕已经更新。需要协调动画时还要考虑 requestAnimationFrame 和实际资源就绪条件。
 
-**常见追问**：更新列表后要滚到底部，为什么应先写入数据再 await nextTick？
+**常见追问**：需要在列表图片完成解码后重新测量高度时，除了等待 Vue 更新，还要等哪些信号？
 
 ---
 
-## 292. 页面非常卡顿，卡顿不是因为数据很多，而是因为有很多计算，导致掉帧了，如何找出卡顿的原因？
+## 291. 页面非常卡顿，卡顿不是因为数据很多，而是因为有很多计算，导致掉帧了，如何找出卡顿的原因？
 
 > 原题 ID：`q2535`
 
@@ -9067,18 +8805,18 @@ Vue 2 使用回调队列，按环境优先选 Promise.then、MutationObserver，
 
 **回答框架**：
 
-打开 Chrome DevTools → Performance 面板，勾选 Screenshots、Memory，点击录制，复现卡顿几秒后停止。看顶部的 FPS 图表：红色条表示掉帧；看 Main 主线程轨道：出现标红的三角/长条即 Long Task（>50ms）。展开长任务的 Call Tree（自顶向下）或 Bottom-Up（自底向上）视图，按 Self Time 排序，找到自己业务代码里耗时最长的函数。结合火焰图判断类型：如果是纯 JS 计算（如大循环、递归、复杂算法），就是 CPU 密集；如果伴随大量紫色 Recalculate Style / Layout，说明计算触发了频繁的样式/布局读写（布局抖动）。用 console.time/timeEnd 或 performance.mark/measure 在可疑函数前后打点，进一步量化。
+定位超预算帧，区分脚本、强制布局与合成问题，按热点选择分片、缓存或 Worker，并复测同一场景。
 
 **参考回答**：
 
 用 Performance 面板录制后看主线程火焰图，定位长任务（Long Task）中耗时最长的函数调用栈，区分是 JS 计算、样式重算还是布局抖动。
 
-核心思路是「先测量、再定位、后优化」。卡顿的本质是主线程被长时间占用，导致每帧（60Hz 约 16.7ms，120Hz 约 8.3ms，均包含布局和绘制时间）无法及时完成渲染，出现掉帧。 步骤：
+核心思路是「先测量、再定位、后优化」。本题先验证是否因主线程被长时间占用，导致每帧（60Hz 约 16.7ms，120Hz 约 8.3ms，均包含布局和绘制时间）无法及时完成渲染，出现掉帧。 步骤：
 
 1. 打开 Chrome DevTools → Performance 面板，勾选 Screenshots、Memory，点击录制，复现卡顿几秒后停止。
-2. 看顶部的 FPS 图表：红色条表示掉帧；看 Main 主线程轨道：出现标红的三角/长条即 Long Task（>50ms）。
+2. 在帧轨道定位未及时呈现的帧，核对 Main 轨道附近的任务。超过 50ms 的长任务值得优先检查，多个不足 50ms 的任务也可能挤占帧预算。
 3. 展开长任务的 Call Tree（自顶向下）或 Bottom-Up（自底向上）视图，按 Self Time 排序，找到自己业务代码里耗时最长的函数。
-4. 结合火焰图判断类型：如果是纯 JS 计算（如大循环、递归、复杂算法），就是 CPU 密集；如果伴随大量紫色 Recalculate Style / Layout，说明计算触发了频繁的样式/布局读写（布局抖动）。
+4. 结合火焰图判断类型：如果是纯 JS 计算（如大循环、递归、复杂算法），就是 CPU 密集；如果伴随大量紫色 Recalculate Style / Layout，需要进一步检查触发栈和强制重排提示，确认是否有交替写样式和读几何信息。
 5. 用 console.time/timeEnd 或 performance.mark/measure 在可疑函数前后打点，进一步量化。
 
 通俗类比：主线程像只有一个收银员的超市，每帧就是一位顾客。某个顾客（计算任务）买了 500 件商品，后面所有人都在排队，画面就卡住了。Performance 面板就是监控录像，能看出是哪个顾客、卡在哪一步。
@@ -9089,11 +8827,13 @@ Vue 2 使用回调队列，按环境优先选 Promise.then、MutationObserver，
 - 缓存计算结果（memo）；
 - 避免在循环里读写 DOM 触发强制同步布局。
 
+在同样的设备、数据与交互路径下复测帧耗时和主线程占用。若主线程很空，继续排查栅格化、合成和 GPU。
+
 **常见追问**：如何通过性能录制区分主线程计算、强制布局和频繁组件更新导致的卡顿？
 
 ---
 
-## 293. setTimeout延时写成0，我们一般什么情况会这么做？
+## 292. setTimeout延时写成0，我们一般什么情况会这么做？
 
 > 原题 ID：`q2582`
 
@@ -9136,7 +8876,7 @@ Node.js 的 setTimeout(..., 0) 会按 1ms 阈值调度，setImmediate 在 check 
 
 ---
 
-## 294. 在嵌套的微任务，用户去对页面进行交互，能成功吗？
+## 293. 持续追加微任务时，浏览器能及时处理点击并更新页面吗？
 
 > 原题 ID：`q2590`
 
@@ -9156,35 +8896,38 @@ Node.js 的 setTimeout(..., 0) 会按 1ms 阈值调度，setImmediate 在 check 
 
 如果每个微任务都继续安排下一个，队列长期不空，主线程的事件处理和渲染可能一直得不到机会。处理大批量工作时，应分片并让出主线程，或把适合的计算移到 Worker。反复 await 已兑现的 Promise 仍可能只产生微任务。
 
-**常见追问**：有限的微任务链何时会让出主线程？连续输入事件为何可能合并？无限追加微任务对交互回调和绘制有什么影响？
+**常见追问**：为什么在长循环中反复 await Promise.resolve() 仍会卡顿？怎样真正让出主线程？
 
 ---
 
-## 295. newVnode和oldVnode都有子节点，通过updateChildren对比子节点？
+## 294. 新旧 VNode 同时含有子列表时，Vue 2 的 updateChildren 和 Vue 3 如何处理一次插入、删除和重排？
 
 > 原题 ID：`q2612`
 
 **高频程度**：★★★
 
-**考察点**：说明 Vue 2 双端比较和 Vue 3 keyed diff 中索引表、锚点与 LIS 的作用。
+**考察点**：从具体列表推演中间区间的索引编码、节点复用、锚点和最少移动。
 
 **回答框架**：
 
-说明 Vue 2 双端比较和 Vue 3 keyed diff 中索引表、锚点与 LIS 的作用。
+用同一列表对比 Vue 2 双端匹配与 Vue 3 中间区间索引映射，推演创建、卸载、移动和锚点选择。
 
 **参考回答**：
 
-Vue 2 的 updateChildren 同时维护新旧数组的头尾下标。先跳过旧数组中已移走的空位，再按旧头对新头、旧尾对新尾、旧头对新尾、旧尾对新头尝试 sameVnode。命中则 patch 并推进对应指针，交叉命中时在允许移动的条件下调整 DOM 顺序。
+以 Vue 3 的 `patchKeyedChildren` 为例，假定 key 在同层唯一且复用项类型相同。旧列表为 [A,B,C,D,E]，新列表为 [A,D,B,F,E]。
 
-四种都未命中时，根据新头的 key 在剩余旧节点映射中查找，无 key 时可线性扫描。找到且类型匹配就复用、移动并标记原位置，找不到则创建。旧区间先耗尽就按锚点插入剩余新节点，新区间先耗尽就删除剩余旧节点。稳定唯一 key 时通常为 O(n)，反复无 key 扫描可能达到 O(n²)。
+1. 先同步公共前缀 A 与后缀 E。中段按新节点建立 key 到新下标的映射。
+2. 遍历旧中段。B 和 D 都能更新，C 在新表里不存在，应卸载。按新中段 [D,B,F] 的顺序记录旧下标加一，得到 [4,2,0]。0 表示还没有可复用旧节点，因此旧下标 0 也需要加一编码。
+3. 复用节点的相对顺序发生变化。忽略 0 后，最长递增子序列长度为 1，可保留 B，把 D 移到 B 前。
+4. 从右向左放置，先在 E 前创建 F，保留 B，最后把 D 放在 B 前。这样处理每项时，右边的节点已经可用作插入锚点。
 
-Vue 3 的 patchKeyedChildren 先同步前后缀。中段给**新节点**建立 keyToNewIndexMap，再遍历旧节点，删除消失的项并记录新位置对应的旧下标加一，零表示待创建。检测到顺序变化才对非零映射求最长递增子序列。最后从右向左用后继作锚点，创建新项、移动序列外的复用项，保留序列内项。稳定 key 下，扫描 O(n)，求 LIS 时 O(n log n)，辅助空间 O(n)。
+映射和扫描通常为 O(n)，存在逆序时计算最长递增子序列通常为 O(n log n)，额外空间 O(n)。对比 Vue 2 的 updateChildren，同一个例子中先匹配 A、E，剩余旧节点 [B,C,D]、新节点 [D,B,F]，旧尾 D 与新头 D 匹配，允许移动时直接将 D 移到 B 前。随后复用 B、创建 F、移除 C，无须计算最长递增子序列。
 
-**常见追问**：为什么 Vue 3 的新旧下标映射要把旧下标加一？
+**常见追问**：若中段只新增节点，所有复用节点的相对顺序未变，为什么可以跳过最长递增子序列计算？
 
 ---
 
-## 296. HTML5 拖拽时为什么触发了 dragover 却没有 drop？如何兼容触屏？
+## 295. HTML5 拖拽时为什么触发了 dragover 却没有 drop？如何兼容触屏？
 
 > 原题 ID：`q2655`
 
@@ -9210,7 +8953,7 @@ Vue 3 的 patchKeyedChildren 先同步前后缀。中段给**新节点**建立 k
 
 ---
 
-## 297. 有了解过 你们渲染引擎是 怎么解析你们这个 json schema 的吗？
+## 296. 有了解过 你们渲染引擎是 怎么解析你们这个 json schema 的吗？
 
 > 原题 ID：`q2663`
 
@@ -9240,7 +8983,7 @@ Vue 3 的 patchKeyedChildren 先同步前后缀。中段给**新节点**建立 k
 
 ---
 
-## 298. hooks 大概的原理你知道吗？
+## 297. React 如何在函数组件的多次渲染之间找到各个 Hook 的状态？
 
 > 原题 ID：`q2669`
 
@@ -9250,27 +8993,23 @@ Vue 3 的 patchKeyedChildren 先同步前后缀。中段给**新节点**建立 k
 
 **回答框架**：
 
-存储位置：每个函数组件对应一个 Fiber 节点，Fiber 上有 memoizedState 字段，指向一条 Hooks 链表。每个 Hook 节点保存自己的状态（memoizedState）、更新队列（queue）和 next 指针。调用顺序：首次渲染时，每调用一个 Hook（如 useState、useEffect），就按顺序在链表尾部创建一个节点；更新渲染时，React 用一个全局的 currentHook 指针，按同样的顺序依次读取已有节点。常规 Hook 必须在函数组件或自定义 Hook 的顶层按固定顺序调用，不能放在条件、循环、事件处理器或普通嵌套回调里。React 19 的 use API 例外，可在组件或 Hook 内的条件和循环中调用。状态更新：useState 返回的 setState 会把更新放入该 Hook 的 queue，并触发调度。下次渲染时，React 会遍历 queue 计算新状态。useEffect 则把 effect 函数和依赖数组存在 Hook 节点上，更新渲染时用 Object.is 逐项比较依赖，变化后在提交阶段之后清理旧副作用并执行新回调。
+先区分组件身份和调用位置，再以状态队列说明更新，最后解释条件调用导致的错位和 use API 的例外。
 
 **参考回答**：
 
-Hooks 本质是把组件的状态和副作用按调用顺序存进链表/数组，每次渲染按同一顺序读取，从而让函数组件拥有状态。
+组件每次渲染都会重新执行函数，局部变量不会自动跨渲染保存。React 将状态关联到组件在树中的身份和当前渲染中的 Hook 调用位置。
 
-在 React 中，函数组件每次渲染都会重新执行，普通局部变量无法跨渲染保存。Hooks 通过“按调用顺序存储”的机制解决这个问题。 原理可以拆成三层：
+以 useState 为例，React 的典型实现会在组件 Fiber 的 memoizedState 上维护 Hook 链表。挂载时依次建立记录，更新时按相同顺序使用相应记录及更新队列。setter 提交更新，下一次渲染按队列计算状态。useEffect 等有各自的依赖和副作用记录。链表是实现细节，不能由此推断所有 Hook API 都各占一个状态节点。
 
-1. 存储位置：每个函数组件对应一个 Fiber 节点，Fiber 上有 memoizedState 字段，指向一条 Hooks 链表。每个 Hook 节点保存自己的状态（memoizedState）、更新队列（queue）和 next 指针。
-2. 调用顺序：首次渲染时，每调用一个 Hook（如 useState、useEffect），就按顺序在链表尾部创建一个节点；更新渲染时，React 用一个全局的 currentHook 指针，按同样的顺序依次读取已有节点。常规 Hook 必须在函数组件或自定义 Hook 的顶层按固定顺序调用，不能放在条件、循环、事件处理器或普通嵌套回调里。React 19 的 use API 例外，可在组件或 Hook 内的条件和循环中调用。
-3. 状态更新：useState 返回的 setState 会把更新放入该 Hook 的 queue，并触发调度。下次渲染时，React 会遍历 queue 计算新状态。useEffect 则把 effect 函数和依赖数组存在 Hook 节点上，更新渲染时用 Object.is 逐项比较依赖，变化后在提交阶段之后清理旧副作用并执行新回调。
+例如在两个 useState 中间有条件地插入第三个 useState，分支改变后，React 无法再把调用位置稳定地对应到原来的状态，可能报告 Hook 数量或顺序错误。普通 Hook 应在函数组件或自定义 Hook 顶层无条件调用，条件判断可以移到副作用内部。
 
-通俗类比：就像去银行办业务，每个窗口（Hook）按取号顺序服务。你第一次去按顺序开了“存款”“理财”“挂失”三个窗口；第二次去必须还是同样的顺序，柜员才能把上次的记录对应上。如果你中间插队或跳过，记录就全乱了。
-
-适用场景：函数组件中需要状态、副作用、上下文、性能优化等能力时使用。它让逻辑按关注点组织，而不是按生命周期拆分，便于复用（自定义 Hook）。
+React 19 的 use API 可以在组件或 Hook 内的条件分支和循环中调用，但不能放在 try/catch 内。这个例外不适用于 useState 等普通 Hook。
 
 **常见追问**：为什么把普通状态 Hook 放到条件分支里会破坏多次渲染间的对应关系？
 
 ---
 
-## 299. 能按照拖拽的执行顺序说一下嘛？
+## 298. 浏览器原生拖放时，源元素与目标元素各会收到哪些事件？取消和跨目标移动时顺序如何变化？
 
 > 原题 ID：`q2745`
 
@@ -9280,29 +9019,23 @@ Hooks 本质是把组件的状态和副作用按调用顺序存进链表/数组�
 
 **回答框架**：
 
-拿起箱子（dragstart）：用户按住可拖拽元素（draggable="true"）并移动鼠标，在源元素上触发 dragstart。此时可调用 dataTransfer.setData(format, data) 写入要传递的数据，并设置 effectAllowed（copy/move/link）。搬运途中（drag）：鼠标移动过程中在源元素上持续触发 drag，频率类似 mousemove，一般只用来做视觉反馈。进入目标（dragenter）：拖拽物进入某个可放置区域时，在该目标元素上触发 dragenter，通常在这里加高亮样式。悬停目标（dragover）：在目标上持续触发，约每几百毫秒一次。关键点：必须在 dragover 中调用 event.preventDefault()，否则浏览器认为该区域不接受放置，后续 drop 不会触发。这里也可用 dataTransfer.dropEffect 控制显示“复制/移动”光标。离开目标（dragleave）：拖出目标区域时触发，用来移除高亮。注意它会在子元素间移动时误触发，需要判断 relatedTarget 或做计数。放下（drop）：在目标上松开鼠标触发，此时用 dataTransfer.getData(format) 取数据并完成业务逻辑。drop 里通常也要 preventDefault，防止浏览器默认行为（如把链接当页面打开）。
+区分源端开始、周期性拖动和结束，与目标端进入、悬停、离开和放置，说明取消及外部文件拖入的例外。
 
 **参考回答**：
 
-拖拽本质是一条由浏览器原生 Drag & Drop 事件驱动的状态机，顺序为 dragstart → drag → dragenter → dragover → drop/dragleave → dragend，其中 dragover 必须 preventDefault 才能触发 drop。
+页面内拖拽分源元素和目标元素，两者的事件可能交错。
 
-浏览器原生拖拽（HTML5 Drag and Drop API）不是一次事件，而是一串按用户操作阶段触发的事件流，可以类比成“搬家”：
-
-1. 拿起箱子（dragstart）：用户按住可拖拽元素（draggable="true"）并移动鼠标，在源元素上触发 dragstart。此时可调用 dataTransfer.setData(format, data) 写入要传递的数据，并设置 effectAllowed（copy/move/link）。
-2. 搬运途中（drag）：鼠标移动过程中在源元素上持续触发 drag，频率类似 mousemove，一般只用来做视觉反馈。
-3. 进入目标（dragenter）：拖拽物进入某个可放置区域时，在该目标元素上触发 dragenter，通常在这里加高亮样式。
-4. 悬停目标（dragover）：在目标上持续触发，约每几百毫秒一次。关键点：必须在 dragover 中调用 event.preventDefault()，否则浏览器认为该区域不接受放置，后续 drop 不会触发。这里也可用 dataTransfer.dropEffect 控制显示“复制/移动”光标。
-5. 离开目标（dragleave）：拖出目标区域时触发，用来移除高亮。注意它会在子元素间移动时误触发，需要判断 relatedTarget 或做计数。
-6. 放下（drop）：在目标上松开鼠标触发，此时用 dataTransfer.getData(format) 取数据并完成业务逻辑。drop 里通常也要 preventDefault，防止浏览器默认行为（如把链接当页面打开）。
-7. 结束（dragend）：无论成功放下还是取消，最后都在源元素上触发 dragend，用来清理状态、复位样式。 完整顺序可记为：dragstart → drag → dragenter → dragover →（重复 dragover）→ drop → dragend；若中途离开则 dragenter → dragleave → dragend。
-
-适用场景：列表排序、看板（Kanban）卡片移动、文件上传、跨窗口/跨应用拖拽。它天然支持跨浏览器窗口甚至跨应用传数据，这是 mousedown/mousemove 手写拖拽做不到的；但移动端支持差、样式定制受限，所以很多库（如 react-dnd、SortableJS）会封装或改用 Pointer Events。
+1. 源元素开始拖动时触发 dragstart，写入 dataTransfer 并设置 effectAllowed。拖动中源侧会周期性收到 drag，不能假定与 mousemove 一一对应。
+2. 进入某个目标会触发 dragenter，停留期间反复触发 dragover。普通自定义放置区可在确认接受该数据后取消 dragover 的默认行为，并选择与源侧兼容的 dropEffect。
+3. 离开目标时触发 dragleave，可移除高亮。它不意味着拖拽结束，用户还能进入其他目标。在嵌套元素间移动时注意区分真正离开容器和切换子元素。
+4. 在有效目标释放时触发 drop，在这里读取数据、阻止不需要的默认动作并处理业务。取消操作或目标不接受时，可能没有 drop。
+5. 页面内发起的拖拽结束时在源元素处理 dragend，清理源侧临时状态。从系统文件管理器拖入文件时，页面中没有对应的源元素，不能依赖页面里的 dragstart 或 dragend 清理。
 
 **常见追问**：拖拽结束但没有成功放下时，哪些事件仍能用于清理界面状态？
 
 ---
 
-## 300. React 的 setState 是同步还是异步的？
+## 299. React 的 setState 是同步还是异步的？
 
 > 原题 ID：`q2762`
 
@@ -9347,7 +9080,7 @@ export class Counter extends Component {
 
 ---
 
-## 301. 移动端开发一般怎么判断是什么平台，安卓、IOS、微信？
+## 300. 移动端开发一般怎么判断是什么平台，安卓、IOS、微信？
 
 > 原题 ID：`q2793`
 
@@ -9379,7 +9112,7 @@ const likelyIOS = /iPhone|iPad|iPod/i.test(ua) ||
 
 ---
 
-## 302. 移动端页面，页面的尺寸、宽高怎么去处理？
+## 301. 移动端页面，页面的尺寸、宽高怎么去处理？
 
 > 原题 ID：`q2794`
 
@@ -9389,7 +9122,7 @@ const likelyIOS = /iPhone|iPad|iPod/i.test(ua) ||
 
 **回答框架**：
 
-统一设计稿尺寸、视口 CSS 像素与根字号的换算关系。
+先明确布局视口与可视区域，再处理尺寸换算、安全区和软键盘弹出后的高度变化。
 
 **参考回答**：
 
@@ -9403,7 +9136,7 @@ const likelyIOS = /iPhone|iPad|iPod/i.test(ua) ||
 
 ---
 
-## 303. 为什么请求放在useEffect里，放在外面和放里面有什么区别？
+## 302. 为什么请求放在useEffect里，放在外面和放里面有什么区别？
 
 > 原题 ID：`q2825`
 
@@ -9421,12 +9154,10 @@ useEffect 里的请求在组件渲染提交后执行，捕获对应那次提交�
 
 核心区别在于“执行时机”和“执行次数”。
 
-1) 执行时机：React 函数组件每次渲染都会完整执行函数体。写在组件函数体顶层（render 阶段）的 fetch 会在渲染过程中同步发起，属于“渲染副作用”，网络等待本身不阻塞 JS，但 SSR 也可能意外发起请求，且 React 的并发特性（如 StrictMode 双调用、并发渲染中断重试）下可能被多次执行。useEffect 的回调是在浏览器完成 DOM 提交（commit）之后异步执行，属于“提交副作用”，不阻塞渲染，是 React 官方指定的副作用位置。
+1) 执行时机：React 函数组件每次渲染都会完整执行函数体。写在组件函数体顶层（render 阶段）的 fetch 会在渲染过程中同步发起，属于“渲染副作用”，网络等待本身不阻塞 JS，但 SSR 也可能意外发起请求，且 开发环境 StrictMode 检查或并发渲染重试下可能被多次执行。useEffect 在客户端提交之后运行。交互触发的 Effect 有可能在绘制前执行，内部同步重计算仍会占用主线程。服务端渲染期间不会执行 Effect。
 2) 执行次数与依赖：放外面每次渲染都跑一次，父组件重渲染、自身 setState 都会触发新请求，容易死循环（请求→setState→重渲染→再请求）。useEffect 通过依赖数组控制：[] 通常在挂载后执行，[id] 在挂载和 id 变化后执行。开发环境根级 StrictMode 还会额外检查初始化和清理，能精确表达“什么时候该请求”。
 3) 闭包与数据一致性：useEffect 回调捕获的是本次渲染的 props/state，配合依赖数组能保证请求参数与渲染一致。放外面虽然也能读到当前值，但无法控制何时重跑，且请求返回后 setState 时组件可能已卸载。
 4) 竞态与清理：useEffect 可返回清理函数，用 AbortController 中止受支持的请求，或用标志位忽略过期结果，避免“后发先至”导致旧数据覆盖新数据。React 18 起取消了卸载后更新状态的相关警告，但参数变化带来的竞态仍需主动处理。
-
-通俗类比：组件函数体像“做菜的过程”，render 阶段是切菜配菜，useEffect 是“菜端上桌后再去拿饮料”。拿饮料不该在切菜时顺手做，否则每切一次菜就拿一次饮料；而且菜还没上桌，饮料放哪都不对。
 
 适用场景：与外部系统同步可放 useEffect，用户主动触发的请求可放事件处理器，首屏数据也可交给框架的数据加载机制；纯计算、派生数据直接在渲染中算，不要放 effect。
 
@@ -9436,7 +9167,7 @@ useEffect 里的请求在组件渲染提交后执行，捕获对应那次提交�
 
 ---
 
-## 304. VuePress 如何生成静态文档站？与 Hexo、Docusaurus、VitePress 相比有什么特点？
+## 303. VuePress 如何生成静态文档站？与 Hexo、Docusaurus、VitePress 相比有什么特点？
 
 > 原题 ID：`q3145`
 
@@ -9466,7 +9197,7 @@ VuePress 是基于 Vue 的静态网站生成器，专为技术文档和知识库
 
 ---
 
-## 305. 为什么手写 Promise/EventEmitter 的考察重点变了？
+## 304. 为什么手写 Promise/EventEmitter 的考察重点变了？
 
 > 原题 ID：`q3151`
 
@@ -9476,7 +9207,7 @@ VuePress 是基于 Vue 的静态网站生成器，专为技术文档和知识库
 
 **回答框架**：
 
-将面试中的实现任务拆成语义、不变量、反例和测试。
+先列出对外行为约定，再用异常、异步顺序、重复订阅和取消等用例检查实现。
 
 **参考回答**：
 
@@ -9494,7 +9225,7 @@ VuePress 是基于 Vue 的静态网站生成器，专为技术文档和知识库
 
 ---
 
-## 306. 下面两种 Promise 返回值中，哪一种形成自解析循环？手写 then 时应该如何处理？
+## 305. 下面两种 Promise 返回值中，哪一种形成自解析循环？手写 then 时应该如何处理？
 
 > 原题 ID：`q3152`
 
@@ -9529,7 +9260,7 @@ q 的回调返回已经成功的源 Promise，q 会采用 p 的结果。r 的回
 
 ---
 
-## 307. 如何顺序执行10个异步任务？
+## 306. 如何顺序执行10个异步任务？
 
 > 原题 ID：`q3317`
 
@@ -9563,7 +9294,7 @@ async function run(tasks) {
 
 ---
 
-## 308. 遍历列表创建异步任务，怎样按输入顺序收集全部结果并限制并发？
+## 307. 遍历列表创建异步任务，怎样按输入顺序收集全部结果并限制并发？
 
 > 原题 ID：`q3318`
 
@@ -9601,7 +9332,7 @@ async function collect(items, handle, limit = 8) {
 
 ---
 
-## 309. 弹窗怎么去做拆分？
+## 308. 弹窗怎么去做拆分？
 
 > 原题 ID：`q1374`
 
@@ -9633,7 +9364,7 @@ React 命令式弹窗若另建渲染根，可能拿不到当前主题和语言 C
 
 ---
 
-## 310. 箭头函数和普通函数的区别？
+## 309. 箭头函数和普通函数的区别？
 
 > 原题 ID：`q1463`
 
@@ -9678,7 +9409,7 @@ new F(); // 得到 x 为 1 的实例
 
 ---
 
-## 311. 用虚拟列表有哪些需要考虑的点，怎么做的？
+## 310. 用虚拟列表有哪些需要考虑的点，怎么做的？
 
 > 原题 ID：`q1495`
 
@@ -9688,7 +9419,7 @@ new F(); // 得到 x 为 1 的实例
 
 **回答框架**：
 
-确定滚动容器（window 或某个 overflow:auto 的 div），监听 scroll 事件。计算可视区间：startIndex = floor(scrollTop / itemHeight)，endIndex = ceil((scrollTop + viewportHeight) / itemHeight)。用绝对定位或 transform 把渲染出的项偏移到正确位置，通常外层容器高度设为 total = itemCount * itemHeight，撑出滚动条。只渲染 items.slice(Math.max(0, startIndex - buffer), Math.min(itemCount, endIndex + buffer))，左闭右开，buffer 用于减少快速滚动时的白屏。滚动时用 requestAnimationFrame 节流，只更新变化的区间，避免频繁重排。定高 vs 不定高：定高最简单，直接乘除；不定高需要测量每项真实高度，维护位置缓存（如 prefix sum 或 Fenwick 树），支持二分查找定位。
+确定滚动容器和坐标系，计算可见区间与缓冲，按首个渲染项的偏移放置窗口，处理滚动锚定和超长内容。
 
 **参考回答**：
 
@@ -9700,7 +9431,7 @@ new F(); // 得到 x 为 1 的实例
 2. 计算可视区间：startIndex = floor(scrollTop / itemHeight)，endIndex = ceil((scrollTop + viewportHeight) / itemHeight)。
 3. 用绝对定位或 transform 把渲染出的项偏移到正确位置，通常外层容器高度设为 total = itemCount * itemHeight，撑出滚动条。
 4. 只渲染 items.slice(Math.max(0, startIndex - buffer), Math.min(itemCount, endIndex + buffer))，左闭右开，buffer 用于减少快速滚动时的白屏。
-5. 滚动时用 requestAnimationFrame 节流，只更新变化的区间，避免频繁重排。 需要考虑的点：
+5. 滚动时用 requestAnimationFrame 合并同一帧内的写入，若要固定限频需另行计时，只更新变化的区间，避免频繁重排。 需要考虑的点：
 
 - 定高 vs 不定高：定高最简单，直接乘除；不定高需要测量每项真实高度，维护位置缓存（如 prefix sum 或 Fenwick 树），支持二分查找定位。
 - 滚动容器：window 滚动和局部 div 滚动计算方式不同，要统一坐标系。
@@ -9708,45 +9439,45 @@ new F(); // 得到 x 为 1 的实例
 - 滚动锚定：数据插入/删除时保持当前视口位置不跳动。
 - 动态高度变化：图片加载、展开收起导致高度变化，需要重新测量并修正偏移。
 - 性能：可视区间不变时跳过 setState，位移优先用 transform。浏览器可表示的布局高度有限，具体上限依引擎和版本而异，极长列表可分段滚动或重映射偏移。
-- 可访问性与 SEO：虚拟列表会丢失未渲染内容，需要配合 aria 或服务端渲染。 - 横向虚拟列表、网格虚拟列表、树形虚拟列表是变体。 适用场景：长列表、聊天记录、日志、表格、下拉选择器、无限滚动。数据量小（如 < 100）时没必要用，反而增加复杂度。
+- 可访问性与 SEO：虚拟列表会丢失未渲染内容，需要配合 aria 或服务端渲染。 - 横向虚拟列表、网格虚拟列表、树形虚拟列表是变体。 适用场景：长列表、聊天记录、日志、表格、下拉选择器、无限滚动。是否引入虚拟化应根据实际节点成本与性能测量决定。
 
-**常见追问**：为什么不能无上限地设置占位高度？当总高度接近某些 Blink 版本约 3355 万 CSS 像素的布局表示上限时，如何分段计算滚动位置并保持锚点稳定？
+**常见追问**：总高度超过目标浏览器的实际布局上限时，如何分段映射滚动位置并保持锚点稳定？
 
 ---
 
-## 312. link和@import的区别？
+## 311. 把 link 引用改成 CSS 的 @import 后样式为什么失效？声明顺序与层叠层有何影响？
 
 > 原题 ID：`q1534`
 
 **高频程度**：★★★
 
-**考察点**：HTML 的 link 和 CSS 的 @import 在样式表发现时机、依赖关系与加载顺序上的差异。
+**考察点**：判断导入位置是否合法，区分资源到达顺序、规则书写顺序与层叠层优先级。
 
 **回答框架**：
 
-link 可由 HTML 解析器提前发现并通过 DOM 控制。@import 在解析到相应 CSS 规则后发现，可通过 CSSOM 调整，注意规则位置要求。
+先看导入位置是否合规，再检查导入的层和其他层的声明顺序，最后比较同层内的层叠条件。
 
 **参考回答**：
 
-link 是 HTML 标签，@import 是 CSS 语法；link 并行加载且可被 JS 操作，嵌套 @import 可能延迟发现依赖，实际项目应优先用 link。
+HTML 的 `<link rel="stylesheet">` 引入独立样式表。CSS 的 `@import` 在当前样式表中声明依赖，普通样式规则之后的导入会被忽略，前面可以有符合语法的 `@charset` 和声明层顺序的 `@layer` 语句。浏览器读到导入规则才有机会发现这项依赖。
 
-两者都能引入外部 CSS，但本质不同。
+```css
+@layer vendor, app;
+@import url("vendor.css") layer(vendor);
+@layer app {
+  .button { color: navy; }
+}
+```
 
-1. 归属与加载机制 - link 是 HTML 标签，属于文档结构的一部分，浏览器解析 HTML 时就会发起请求，通常与页面其他资源并行加载。 - @import 是 CSS 规则，只能写在 CSS 文件或 <style> 中，浏览器必须先下载并解析到包含它的 CSS，才会去请求被导入的 CSS，因此容易形成串行加载，增加首屏渲染时间。
-2. 兼容性 - 现代浏览器均支持两种写法，选型主要看依赖发现时机、层叠顺序与控制需求。
-3. 可控性 - link 是 DOM 节点，可以用 JavaScript 动态创建、修改 href、禁用/启用样式表，也可以配合 media 属性做响应式加载。 - @import 是 CSS 规则，不能像 link 节点那样直接改 href 或切换 disabled，但可在有权访问的 CSSOM 上用 deleteRule 和 insertRule 替换规则。
-4. 功能范围 - link 除了 CSS，还能引入 favicon、预加载资源、RSS 等。 - @import 只能引入 CSS。
-5. 优先级/层叠 - 两者引入的样式在层叠顺序上取决于出现位置，但 @import 必须写在样式表最前面（可位于 @charset 和预先声明层顺序的 @layer 语句之后），否则会被忽略。
+这里将第三方样式放到 vendor 层。在同一来源下，普通声明先比较层次，app 层中的普通规则可覆盖 vendor 层里优先级更低的普通规则，即使后者选择器更具体。重要声明的层顺序反转。
 
-通俗类比：link 像直接在 HTML 里贴了一张“资源清单”，浏览器一看到就派人去取；@import 像在 CSS 里写了一句“请再去看另一份文件”，浏览器得先读完当前文件才知道还要取什么，自然慢一步。
+把 @import 移到普通选择器规则之后会使其失效。若改由多个 link 引入样式，在来源、重要性、层、特异性及作用域接近度等条件都相同的情况下，按样式表和规则的出现顺序决定胜负，下载先后不决定覆盖顺序。
 
-适用场景：常规项目用 link；需要按媒体查询条件加载、或老式 CSS 模块化拆分时可能用 @import，但现代构建工具（Webpack/Vite）通常会把 @import 内联打包，运行时已不是浏览器原生 @import。
-
-**常见追问**：多层 @import 会怎样影响浏览器发现样式资源的时间？
+**常见追问**：同一来源的两个层都使用 !important 时，层次顺序与普通声明有何差异？
 
 ---
 
-## 313. for...in和for...of的区别？
+## 312. for...in和for...of的区别？
 
 > 原题 ID：`q1535`
 
@@ -9787,7 +9518,7 @@ for (const value of arr) {
 
 ---
 
-## 314. VUEX的原理？
+## 313. VUEX的原理？
 
 > 原题 ID：`q1536`
 
@@ -9825,7 +9556,7 @@ Vuex 目前处于维护模式。Vue 官方推荐新项目使用 Pinia，它取�
 
 ---
 
-## 315. 动态表单联动怎么做？例如 A 字段选择“报销”，B 字段才显示，C 字段变为必填？
+## 314. 动态表单联动怎么做？例如 A 字段选择“报销”，B 字段才显示，C 字段变为必填？
 
 > 原题 ID：`q1901`
 
@@ -9847,18 +9578,18 @@ Vuex 目前处于维护模式。Vue 官方推荐新项目使用 Pinia，它取�
 
 **二、三种主流实现层次**
 
-1) 命令式（最朴素）：在 A 的 onChange 里写 if (value === '报销') { setShowB(true); setCRequired(true) }。
+1) 命令式（最朴素）：在 A 的 onChange 里写 `const active = value === '报销'; setShowB(active); setCRequired(active)`。
 
 - 优点：直观、上手快。
 - 缺点：字段一多就变成 N×M 的 if 网，规则散落、难维护、难复用，改一个字段要翻遍所有 onChange。 2) 声明式规则表（推荐，工程上最常用）：把联动抽成配置数据，例如： { field: 'B', visibleWhen: { A: '报销' } } { field: 'C', requiredWhen: { A: '报销' } } 运行时用一个「依赖图/依赖索引」：先扫描所有规则，建立 A -> [B, C] 的反向依赖表；A 变化时只重算依赖它的字段，而不是全表重算。
 - 优点：规则集中、可配置化、可后端下发、可做低代码表单引擎。
 - 关键点：显隐和必填要区分「UI 隐藏」与「数据/校验是否参与提交」。 3) 响应式/依赖追踪（Vue computed、MobX、React + 状态库）：把每个字段的 visible/required 写成依赖 A 的派生值，框架自动追踪依赖并重算。
 - 类比：computed 就是「自动重算的 Excel 公式」。
-- 注意：React 里要避免在 render 中直接改 state 造成循环更新，应使用 useMemo 派生或受控状态 + effect。
+- 注意：React 里要避免在 render 中直接改 state 造成循环更新，可在渲染时直接计算派生值，只有计算昂贵且有收益时才考虑 useMemo。
 
 **三、必须处理的细节**
 
-1) 隐藏字段的数据处理：隐藏时通常要「清空值 + 从校验中移除 + 不参与提交」，否则会出现「看不见但校验报错」或脏数据提交。
+1) 隐藏字段的数据处理：按业务约定保留草稿或清空值，若隐藏字段不再适用，应取消对应校验、清理旧错误并从提交内容中排除，否则会出现「看不见但校验报错」或脏数据提交。
 2) 必填是动态的：校验规则要随状态重算，不能初始化时固定。
 3) 级联与循环依赖：A 影响 B，B 又影响 C，要按拓扑顺序重算；要检测循环依赖并报错，避免死循环。
 4) 联动触发时机：初始化回填（编辑态）时也要跑一遍规则，否则编辑已有数据时显隐/必填不对。
@@ -9891,7 +9622,7 @@ function recompute(changedField, values, apply) {
 
 ---
 
-## 316. watch和watchEffect的区别？
+## 315. watch和watchEffect的区别？
 
 > 原题 ID：`q2349`
 
@@ -9901,16 +9632,16 @@ function recompute(changedField, values, apply) {
 
 **回答框架**：
 
-依赖收集方式：watch 必须显式传入监听源（ref、reactive 对象、getter 函数或数组），Vue 只追踪你指定的源；watchEffect 不需要指定源，它会立即执行一次回调，只在同步执行阶段自动收集读取到的响应式依赖，异步函数首次 await 之后才读取的值不会被追踪，之后任一依赖变化都会重新执行。执行时机：watch 默认是懒执行的，只有监听源变化时才触发回调（除非设置 immediate: true）；watchEffect 会立即执行一次，相当于自带 immediate。回调参数：watch 的回调能拿到新值、旧值以及 onCleanup 清理函数；watchEffect 的回调只能拿到 onCleanup，拿不到新旧值，因为它不针对某个具体源。适用场景：需要明确知道哪个数据变了、需要旧值做对比、需要懒执行或精确控制监听源时用 watch；副作用逻辑依赖多个响应式数据、且不需要旧值、希望自动追踪依赖时用 watchEffect，代码更简洁。
+比较显式源和同步读取收集、首次调度和新旧值，说明 await 边界、深层变更与停止监听。
 
 **参考回答**：
 
-watch 需显式指定监听源且默认懒执行，watchEffect 自动收集依赖并立即执行，二者在依赖收集、执行时机和回调参数上不同。
+watch 需显式指定监听源且默认懒执行，watchEffect 自动收集依赖且默认立即执行，二者在依赖收集、执行时机和回调参数上不同。
 
 watch 和 watchEffect 都是 Vue 3 组合式 API 中用于响应式副作用的函数，核心区别如下：
 
-1. 依赖收集方式：watch 必须显式传入监听源（ref、reactive 对象、getter 函数或数组），Vue 只追踪你指定的源；watchEffect 不需要指定源，它会立即执行一次回调，只在同步执行阶段自动收集读取到的响应式依赖，异步函数首次 await 之后才读取的值不会被追踪，之后任一依赖变化都会重新执行。
-2. 执行时机：watch 默认是懒执行的，只有监听源变化时才触发回调（除非设置 immediate: true）；watchEffect 会立即执行一次，相当于自带 immediate。
+1. 依赖收集方式：watch 必须显式传入监听源（ref、reactive 对象、getter 函数或数组），Vue 只追踪你指定的源；watchEffect 不需要指定源，默认会立即执行一次回调，只在同步执行阶段自动收集读取到的响应式依赖，异步函数首次 await 之后才读取的值不会被追踪，依赖变化可触发重新执行，同一批更新可能合并。
+2. 执行时机：watch 默认是懒执行的，只有监听源变化时才触发回调（除非设置 immediate: true）；watchEffect 默认立即运行，配置 flush: "post" 时首次执行也会排到更新后。
 3. 回调参数：watch 的回调能拿到新值、旧值以及 onCleanup 清理函数；watchEffect 的回调只能拿到 onCleanup，拿不到新旧值，因为它不针对某个具体源。
 4. 适用场景：需要明确知道哪个数据变了、需要旧值做对比、需要懒执行或精确控制监听源时用 watch；副作用逻辑依赖多个响应式数据、且不需要旧值、希望自动追踪依赖时用 watchEffect，代码更简洁。
 
@@ -9922,7 +9653,7 @@ watch 和 watchEffect 都是 Vue 3 组合式 API 中用于响应式副作用的�
 
 ---
 
-## 317. EventBus与mitt区别？
+## 316. EventBus与mitt区别？
 
 > 原题 ID：`q2351`
 
@@ -9974,7 +9705,7 @@ emitter.off('*', log);
 
 ---
 
-## 318. script setup 是干啥的？
+## 317. script setup 是干啥的？
 
 > 原题 ID：`q2356`
 
@@ -10013,7 +9744,7 @@ function inc() {
 
 ---
 
-## 319. 标准盒模型和IE盒模型的区别在于设置width和height时，对应的范围不同？
+## 318. content-box 和 border-box 如何根据指定宽高计算内容区与边框盒尺寸？
 
 > 原题 ID：`q2361`
 
@@ -10023,25 +9754,22 @@ function inc() {
 
 **回答框架**：
 
-在 CSS 中，盒模型由内容（content）、内边距（padding）、边框（border）、外边距（margin）组成；标准盒模型（box-sizing: content-box）下，设置 width 和 height 只作用于内容区，元素实际占据的宽度 = width + padding-left + padding-right + border-left + border-right + margin-left + margin-right；IE 盒模型（box-sizing: border-box）下，width 和 height 包含内容、内边距和边框，元素实际占据的宽度 = width + margin-left + margin-right，内容区宽度 = width - padding-left - padding-right - border-left - border-right；通俗类比：标准盒模型像买一个“净含量”标称的盒子，盒子本身有厚度（padding/border），总大小会超出标称；IE 盒模型像买一个“外径”标称的盒子，厚度算在内，总大小就是标称值；适用场景：border-box 更符合直觉，便于布局计算，尤其适合响应式设计、栅格系统
+分别计算两种模型的内容区和边框盒，注意内边距与边框超过指定宽度时，内容区最小为零。
 
 **参考回答**：
 
-标准盒模型（content-box）的 width/height 只包含内容区；IE 盒模型（border-box）的 width/height 包含内容、内边距和边框。
+标准 CSS 属性 `box-sizing` 决定指定宽高的解释。设普通块元素没有额外的最小、最大尺寸约束，左右内边距与边框的总和为 S，指定宽度为 W。
 
-在 CSS 中，盒模型由内容（content）、内边距（padding）、边框（border）、外边距（margin）组成。标准盒模型（box-sizing: content-box）下，设置 width 和 height 只作用于内容区，元素实际占据的宽度 = width + padding-left + padding-right + border-left + border-right + margin-left + margin-right。
+- `content-box` 下内容宽度为 W，边框盒宽度为 W+S。
+- `border-box` 下内容宽度为 max(0,W−S)，边框盒宽度为 max(W,S)。这与历史上所说的 IE 盒模型有相似之处，无需切换浏览器文档模式。
 
-IE 盒模型（box-sizing: border-box）下，width 和 height 包含内容、内边距和边框，忽略其他约束时，内容区宽度 = max(0, width - 左右内边距之和 - 左右边框之和)。边框盒至少容纳内边距与边框，因此可能超过指定的 width。两种模型都不把 margin 计入边框盒，计算外部占位时再考虑它。
+例如 width 为 100px，左右各 12px 内边距和 2px 边框，S 为 28px。两种模型的边框盒分别是 128px 与 100px，内容区分别是 100px 与 72px。若指定宽度改为 20px，采用 border-box 时内容区收缩到 0，边框盒仍有 28px。高度可按上下方向同样计算，两种模型都不含 margin。
 
-通俗类比：标准盒模型像买一个“净含量”标称的盒子，盒子本身有厚度（padding/border），总大小会超出标称；IE 盒模型像买一个“外径”标称的盒子，厚度算在内，总大小就是标称值。
-
-适用场景：border-box 更符合直觉，便于布局计算，尤其适合响应式设计、栅格系统；content-box 是 CSS 默认值，适合需要精确控制内容区尺寸的场景。现代开发中常全局设置 *, *::before, *::after { box-sizing: border-box; }。
-
-**常见追问**：当边框和内边距之和大于指定宽度时，内容区与最终盒子各有多宽？
+**常见追问**：如果边框和内边距不变，给元素增加 margin 会改变哪个盒子的尺寸或占位？
 
 ---
 
-## 320. em 和 rem 在嵌套字号、内边距与根元素上分别如何计算？
+## 319. em 和 rem 在嵌套字号、内边距与根元素上分别如何计算？
 
 > 原题 ID：`q2362`
 
@@ -10051,7 +9779,7 @@ IE 盒模型（box-sizing: border-box）下，width 和 height 包含内容、�
 
 **回答框架**：
 
-按属性判断 em 和 rem 的参照字号，补全根元素自身的例外。
+从根字号和父字号出发，按属性确定计算基准，再逐层求出嵌套元素的实际字号与内边距。
 
 **参考回答**：
 
@@ -10063,7 +9791,7 @@ IE 盒模型（box-sizing: border-box）下，width 和 height 包含内容、�
 
 ---
 
-## 321. px、em、rem的区别？
+## 320. px、em、rem的区别？
 
 > 原题 ID：`q2363`
 
@@ -10073,7 +9801,7 @@ IE 盒模型（box-sizing: border-box）下，width 和 height 包含内容、�
 
 **回答框架**：
 
-比较 CSS 像素、局部字号比例和全局字号比例的适用范围。
+说明三种单位各自的参照，比较用户修改字号后的表现，再为排版和细线等场景选型。
 
 **参考回答**：
 
@@ -10085,7 +9813,7 @@ px 是 CSS 绝对长度单位，CSS 像素与物理设备像素并非一一对�
 
 ---
 
-## 322. 对BFC的理解，如何创建BFC？
+## 321. 对BFC的理解，如何创建BFC？
 
 > 原题 ID：`q2366`
 
@@ -10128,7 +9856,7 @@ BFC（Block Formatting Context，块级格式化上下文）规定一组块级�
 
 ---
 
-## 323. 什么是 CSS 外边距折叠？怎样计算和避免？
+## 322. 什么是 CSS 外边距折叠？怎样计算和避免？
 
 > 原题 ID：`q2367`
 
@@ -10159,7 +9887,7 @@ BFC（Block Formatting Context，块级格式化上下文）规定一组块级�
 
 ---
 
-## 324. 如何解决1px？
+## 323. 如何解决1px？
 
 > 原题 ID：`q2368`
 
@@ -10191,7 +9919,7 @@ BFC（Block Formatting Context，块级格式化上下文）规定一组块级�
 
 ---
 
-## 325. iframe 有哪些优点和缺点？
+## 324. iframe 有哪些优点和缺点？
 
 > 原题 ID：`q2369`
 
@@ -10201,26 +9929,26 @@ BFC（Block Formatting Context，块级格式化上下文）规定一组块级�
 
 **回答框架**：
 
-隔离性：CSS、JS、全局变量互不影响，适合嵌入第三方内容（广告、地图、支付、视频），避免样式污染和脚本冲突。安全性：配合 sandbox 属性可限制脚本、表单、同源、弹窗等；配合 allow 控制摄像头、麦克风等权限；跨域时受同源策略保护。复用与解耦：多个页面可复用同一子应用，微前端常用 iframe 做运行时隔离。独立加载：子页面可独立导航、刷新，不影响父页面。性能：每个 iframe 都是独立文档和渲染上下文，增加内存、网络和布局开销；过多 iframe 会拖慢页面。通信成本：跨域窗口间常用 postMessage，需处理 origin 校验、消息格式和时序；同源可直接访问 DOM 但有耦合风险。
+说明独立文档的样式与脚本边界，再评估权限、消息来源、导航、可访问性和跨站登录状态。
 
 **参考回答**：
 
 iframe 是浏览器提供的独立嵌套浏览上下文，优点是隔离、复用与安全沙箱，缺点是性能开销、通信复杂、SEO/可访问性差和布局限制。
 
-iframe（内联框架）本质上是在当前页面里嵌入另一个完整的浏览上下文（browsing context），它有自己的 window、document、history 和 JS 执行环境。可以把它类比成“页面里开了一扇独立的小窗户”：窗外风景（子页面）和屋内（父页面）互不干扰，但想递东西（通信）就得走专门的窗口（postMessage）。
+iframe（内联框架）本质上是在当前页面里嵌入另一个完整的浏览上下文（browsing context），它有自己的 window、document 和 JS 执行环境，子框架的导航也可影响用户的前进后退历史。可以把它类比成“页面里开了一扇独立的小窗户”：窗外风景（子页面）和屋内（父页面）互不干扰，但想递东西（通信）就得走专门的窗口（postMessage）。
 
 优点：
 
-1. 隔离性：CSS、JS、全局变量互不影响，适合嵌入第三方内容（广告、地图、支付、视频），避免样式污染和脚本冲突。
+1. 隔离性：样式表和全局对象分离，但同源且未受沙箱限制时脚本仍能访问对方 DOM，适合嵌入第三方内容（广告、地图、支付、视频），避免样式污染和脚本冲突。
 2. 安全性：配合 sandbox 属性可限制脚本、表单、同源、弹窗等；配合 allow 控制摄像头、麦克风等权限；跨域时受同源策略保护。
 3. 复用与解耦：多个页面可复用同一子应用，微前端常用 iframe 做运行时隔离。
-4. 独立加载：子页面可独立导航、刷新，不影响父页面。
+4. 独立加载：子页面可独立导航、刷新，无需重新加载整个父文档。
 
 缺点：
 
 1. 性能：每个 iframe 都是独立文档和渲染上下文，增加内存、网络和布局开销；过多 iframe 会拖慢页面。
 2. 通信成本：跨域窗口间常用 postMessage，需处理 origin 校验、消息格式和时序；同源可直接访问 DOM 但有耦合风险。
-3. SEO 与可访问性：搜索引擎对 iframe 内容索引有限，屏幕阅读器对嵌套上下文支持不佳。
+3. SEO 与可访问性：关键内容不宜只依赖嵌入文档。给 iframe 设置描述用途的 title，并验证键盘焦点能进入和退出。
 4. 布局与交互：高度自适应需 JS 计算，滚动、焦点、键盘事件、右键菜单等行为可能异常；移动端体验差。
 5. 安全风险：若未正确配置 sandbox/allow，可能被恶意页面利用；尤其同源 iframe 同时开放 allow-scripts 与 allow-same-origin 时，子页脚本可能移除 sandbox 后重载。被嵌入站点可通过 HTTP 响应头 CSP frame-ancestors 限定父页面来源以防点击劫持。跨站 iframe 的第三方 Cookie 还可能被阻止或分区，登录态需单独验证。
 
@@ -10230,7 +9958,7 @@ iframe（内联框架）本质上是在当前页面里嵌入另一个完整的�
 
 ---
 
-## 326. 如何让offsetWidth等于100px？
+## 325. 如何让offsetWidth等于100px？
 
 > 原题 ID：`q2373`
 
@@ -10240,7 +9968,7 @@ iframe（内联框架）本质上是在当前页面里嵌入另一个完整的�
 
 **回答框架**：
 
-区分布局宽度、内容宽度与变换后的视觉尺寸。
+先列出 offsetWidth 计入的盒模型部分，再设置宽度与 box-sizing，最后读取实际值验证。
 
 **参考回答**：
 
@@ -10254,7 +9982,7 @@ clientWidth 排除边框和占位滚动条。若关心变换后的可见边界�
 
 ---
 
-## 327. 一旦父节点元素应用了 display:none，父节点及其子孙节点元素全部不可见，而且无论其子孙元素如何不屈地挣扎都无济于事？
+## 326. 父元素设为 display: none 后，为什么改子元素的 display 也无法单独显示它？
 
 > 原题 ID：`q2377`
 
@@ -10264,29 +9992,21 @@ clientWidth 排除边框和占位滚动条。若关心变换后的可见边界�
 
 **回答框架**：
 
-visibility:hidden：元素仍占据布局空间，只是不可见；子孙若显式设置 visibility:visible 是可以重新显示出来的（这是它和 display:none 的核心区别）。opacity:0：元素仍参与布局和事件，只是完全透明，子孙也无法通过设置 opacity 恢复（因为父级整体透明度为 0，子级透明度是相乘叠加的）。display:none：不生成盒子、不占空间、不参与布局、不响应事件、不被无障碍树读取。
+区分 DOM 存在与生成布局盒。比较 visibility、opacity 的后代覆盖规则，说明指针命中与脚本事件的差异。
 
 **参考回答**：
 
-display:none 会让元素及其整个子树从渲染树中彻底移除，子孙元素无论设置什么 display/visibility/opacity 都无法显示，因为它们的盒子根本不会被生成。
+不能。祖先为 `display: none` 时，该祖先与其子树不生成布局盒。即使给后代设 `display: block` 或 `visibility: visible`，也无法在这棵子树里单独恢复显示。需要恢复祖先布局或调整文档结构。
 
-要理解这句话，先要区分 DOM 树和渲染树（Render Tree）。浏览器渲染流程大致是：解析 HTML 得到 DOM 树，解析 CSS 得到 CSSOM，两者结合生成渲染树，再布局（layout/reflow）、绘制（paint）、合成（composite）。 关键点在于：display:none 的元素不会进入渲染树。
+DOM 节点及其监听器仍可存在。没有布局盒就无法通过正常指针命中该元素，但脚本依然可以调用 `dispatchEvent`。这类子树通常不会单独出现在无障碍树中，被可见元素的 `aria-labelledby` 或 `aria-describedby` 引用时，隐藏文本仍可能参与名称或描述计算。
 
-也就是说，它自己不生成任何盒子（box），它的所有子孙节点也不会被遍历生成盒子——因为渲染树构建时遇到 display:none 就直接跳过整棵子树。既然子孙元素连盒子都没有，自然谈不上布局、绘制、可见性。
+`visibility: hidden` 保留布局，后代可显式恢复可见。`opacity: 0` 保留布局和通常的命中行为，整个组透明，内部元素无法用自身透明度抵消。
 
-通俗类比：DOM 是一份公司组织架构图，渲染树是实际来上班的人名单。父节点 display:none 相当于整个部门被裁撤，部门里所有员工（子孙节点）都不用来上班了。员工个人再怎么在工牌上写“我很显眼”（visibility:visible、opacity:1、display:block），也没用，因为根本没人来上班。
-
-对比几个容易混淆的属性：
-
-- visibility:hidden：元素仍占据布局空间，只是不可见；子孙若显式设置 visibility:visible 是可以重新显示出来的（这是它和 display:none 的核心区别）。
-- opacity:0：元素仍参与布局和事件，只是完全透明，子孙也无法通过设置 opacity 恢复（因为父级整体透明度为 0，子级透明度是相乘叠加的）。
-- display:none：不生成盒子、不占空间、不参与布局、不响应事件、不被无障碍树读取。 适用场景：需要彻底隐藏且不占位时用 display:none（如 Tab 切换、条件渲染）；需要保留占位、做过渡动画时用 visibility 或 opacity。
-
-**常见追问**：父元素设置 display:none 后，能否仅靠修改子元素的 display 恢复显示？
+**常见追问**：隐藏子树里保留的监听器还能收到脚本调用 dispatchEvent 发出的事件吗？
 
 ---
 
-## 328. 使用clear清除浮动的原理？
+## 327. 使用clear清除浮动的原理？
 
 > 原题 ID：`q2378`
 
@@ -10324,7 +10044,7 @@ display:none 会让元素及其整个子树从渲染树中彻底移除，子孙�
 
 ---
 
-## 329. 伪元素和伪类的区别和作用？
+## 328. 伪元素和伪类的区别和作用？
 
 > 原题 ID：`q2379`
 
@@ -10334,15 +10054,15 @@ display:none 会让元素及其整个子树从渲染树中彻底移除，子孙�
 
 **回答框架**：
 
-1) 概念：伪类（pseudo-class）用一个冒号表示，用来给处于特定状态或满足特定结构条件的已有元素加样式，例如 a:hover、input:focus、li:first-child、:not(.active)；它本质上是选择器的“条件过滤器”，不创建新元素；伪元素（pseudo-element）用两个冒号表示（CSS3 规范，兼容旧写法可一个冒号），用来选中元素中并不存在于 DOM 的抽象部分，或凭空生成一个子元素，例如 p::first-line、p::first-letter、::before、::after、::selection、::placeholder；2) 通俗类比：伪类像“给已经存在的演员加一个状态标签”——正在被鼠标悬停的按钮、被选中的复选框；伪元素像“给演员临时加一顶帽子或一条字幕”——它原本不在 DOM 里，是 CSS 渲染时虚构出来的部分；3) 作用与场景：伪类常用于交互反馈（:hover、:active、:focus-visible）、表单校验（:valid、:invalid、:checked）、结构选择（:nth-child、:first-of-type）、逻辑否定（:not、:is、:where）
+区分条件匹配与生成或选取局部内容，说明冒号语法、特异性例外和组合选择器。
 
 **参考回答**：
 
 伪类描述元素的“状态/位置”（如 :hover、:nth-child），伪元素创建并选中元素的“虚拟子部分”（如 ::before、::first-line），前者不新增节点，后者会生成抽象元素。
 
-1) 概念：伪类（pseudo-class）用一个冒号表示，用来给处于特定状态或满足特定结构条件的已有元素加样式，例如 a:hover、input:focus、li:first-child、:not(.active)。它本质上是选择器的“条件过滤器”，不创建新元素。伪元素（pseudo-element）用两个冒号表示（CSS3 规范，兼容旧写法可一个冒号），用来选中元素中并不存在于 DOM 的抽象部分，或凭空生成一个子元素，例如 p::first-line、p::first-letter、::before、::after、::selection、::placeholder。
+1) 概念：伪类（pseudo-class）用一个冒号表示，用来给处于特定状态或满足特定结构条件的已有元素加样式，例如 a:hover、input:focus、li:first-child、:not(.active)。它本质上是选择器的“条件过滤器”，不创建新元素。伪元素（pseudo-element）用两个冒号表示（CSS3 规范，只有 before、after、first-line、first-letter 等历史写法兼容单冒号），用来选中元素中并不存在于 DOM 的抽象部分，或凭空生成一个子元素，例如 p::first-line、p::first-letter、::before、::after、::selection、::placeholder。
 2) 通俗类比：伪类像“给已经存在的演员加一个状态标签”——正在被鼠标悬停的按钮、被选中的复选框；伪元素像“给演员临时加一顶帽子或一条字幕”——它原本不在 DOM 里，是 CSS 渲染时虚构出来的部分。
-3) 作用与场景：伪类常用于交互反馈（:hover、:active、:focus-visible）、表单校验（:valid、:invalid、:checked）、结构选择（:nth-child、:first-of-type）、逻辑否定（:not、:is、:where）。伪元素常用于装饰性图标/箭头（::before/::after + content）、清除浮动、首字下沉、首行特殊排版、选中文本高亮、占位符样式。
+3) 作用与场景：伪类常用于交互反馈（:hover、:active、:focus-visible）、表单校验（:valid、:invalid、:checked）、结构选择（:nth-child、:first-of-type）、逻辑匹配与否定（:not、:is、:where）。伪元素常用于装饰性图标/箭头（::before/::after + content）、清除浮动、首字下沉、首行特殊排版、选中文本高亮、占位符样式。
 4) 关键区别：伪类不改变 DOM 树，只匹配已有节点；伪元素会生成一个“匿名盒”或选中匿名文本片段，不同伪元素可用的属性不同。::before 和 ::after 通常需指定 content 才会生成盒，默认显示类型为 inline。
 5) 优先级：伪类和伪元素都参与选择器特异性计算，普通伪类算一个类（0,1,0），伪元素算一个元素（0,0,1）。例如 .box::before 特异性为 (0,1,1)。:where() 连同参数的特异性为 (0,0,0)，:is()、:not()、:has() 取参数选择器列表中最高的特异性。
 6) 可组合：可以同时使用，如 li:hover::before 表示鼠标悬停时给 li 的伪元素加样式。
@@ -10351,7 +10071,7 @@ display:none 会让元素及其整个子树从渲染树中彻底移除，子孙�
 
 ---
 
-## 330. 如何解决IE6双倍margin的Bug？
+## 329. 如何解决IE6双倍margin的Bug？
 
 > 原题 ID：`q2382`
 
@@ -10379,106 +10099,90 @@ IE6 中块级元素同时设置 float 和同方向 margin 时，margin 会被错
 
 ---
 
-## 331. vw、vh 与 % 百分比的区别？
+## 330. 移动端全屏区域用 100%、100vh、100svh 还是 100dvh？地址栏展开时有什么区别？
 
 > 原题 ID：`q2384`
 
 **高频程度**：★★★
 
-**考察点**：视口单位的计算基准，以及百分比在不同 CSS 属性中所依赖的参考尺寸。
+**考察点**：区分包含块高度与大、小、动态视口，处理内容溢出和浏览器界面变化。
 
 **回答框架**：
 
-视口单位按视口尺寸计算，百分比的参照取决于属性，尺寸通常看包含块，字号、行高与位移各有规则。
+先找百分比参照，再比较视口变化时三类长度，按滚动稳定性和可见范围选择，并保留兼容回退。
 
 **参考回答**：
 
-vw/vh 是相对视口（viewport）的固定单位，% 的参照由具体属性决定，二者参照物不同，因此表现和适用场景不同。
+普通流元素的百分比高度通常依赖可确定的包含块高度，祖先高度由内容决定时，`height: 100%` 可能按 auto 处理。视口单位则直接参考相应的视口尺寸。
 
-1) 参照物不同：vw/vh 始终以浏览器视口为基准，1vw = 视口宽度的 1%，1vh = 视口高度的 1%；width 和 height 的百分比通常看包含块（常为父元素）的对应尺寸，padding 和 margin 的百分比看包含块的行内尺寸，水平书写时即宽度。
-2) 行为差异：普通流中，包含块高度不确定时，百分比高度常按 auto 处理。absolute 的包含块通常由最近建立绝对定位包含块的祖先提供，fixed 通常相对视口，transform 等也可能让祖先成为其包含块。font-size 百分比相对父元素字号，line-height 百分比相对自身字号，translate 百分比相对自身变换参考盒。
-3) 典型场景：
+移动端地址栏可展开或收起。`100vh` 通常等价于大视口高度 `100lvh`，在地址栏展开时，底部按钮可能被挡住。`100svh` 按浏览器界面展开时的小视口计算，较稳定，界面收起时可能留空。`100dvh` 随动态视口调整，适合要跟随可用高度的面板，但滚动时可能引起重排。
 
-  - 全屏布局：height:100vh 做首屏，width:100vw 做满宽；
-  - 响应式字号/间距：font-size:2vw 随视口缩放；
-  - 栅格/自适应容器：width:50% 做两列布局，随父容器变化；
-  - 图片/视频自适应：max-width:100% 防止溢出。
-4) 通俗类比：vw/vh 像“按整个屏幕大小切蛋糕”，不管放在哪个盒子里，切法都一样；% 像“按所在盒子大小切蛋糕”，盒子变了，蛋糕大小也变。
-5) 注意：使用经典占位滚动条且根元素 overflow 为 auto 时，vw 通常包含滚动条宽度，100vw 可能比可视内容宽，导致横向滚动；移动端 100vh 通常对应大视口，地址栏展开时内容可能被遮挡，可用 dvh/svh/lvh 或 JS 修正。
+内容页可先声明 `min-height: 100vh` 作为兼容回退，再写 `min-height: 100dvh`，允许内容较多时自然增高。还需实际验证软键盘和安全区，动态视口单位不保证覆盖所有键盘行为。宽度方面，经典占位滚动条存在时 `100vw` 可能超过可用内容宽，普通容器铺满常用 auto 或 100%。
 
-**常见追问**：移动浏览器的地址栏收起和展开时，如何为全屏区域选择合适的高度单位？
+**常见追问**：表单聚焦后软键盘遮住底部按钮时，为什么只改成 100dvh 仍未必足够？
 
 ---
 
-## 332. let、const和var的区别？
+## 331. 浏览器经典脚本与 ES 模块顶层的 var、let、const 哪些会变成全局对象属性？
 
 > 原题 ID：`q2386`
 
 **高频程度**：★★★
 
-**考察点**：var、let 和 const 的作用域、声明提升、暂时性死区与重复声明和赋值限制。
+**考察点**：区分全局对象属性、全局词法环境和模块作用域，识别块级遮蔽。
 
 **回答框架**：
 
-作用域：var 在函数内受函数作用域限制，在 if/for 等块中声明的 var 会泄漏到外层函数或全局；let/const 是块级作用域，只在最近的一对 {} 内有效。变量提升：var 声明会提升到函数顶部，并初始化为 undefined，所以声明前访问得到 undefined；let/const 也会提升，但不会初始化，声明前访问会抛 ReferenceError，这段区域叫暂时性死区（TDZ）。重复声明：同一作用域内 var 可以重复声明，单纯重复声明不会重置原值；let/const 不允许重复声明，会直接报 SyntaxError。初始化与赋值：var/let 声明时可不赋值；const 声明时必须初始化，且之后不能重新赋值。注意 const 保证的是变量绑定不可变，不是值不可变：const obj = {} 后仍可 obj.a = 1，但 obj = {} 会报错。全局对象属性：在浏览器经典脚本顶层，var 声明的变量会成为 window 的属性，let/const 不会。ES 模块（script type="module"）顶层声明属于模块作用域，var 也不挂到 window。循环中的经典差异：for (var i=0;i<3;i++) 里 setTimeout 都打印 3，因为共享同一个函数作用域变量；for (let i=0;i<3;i++) 每次迭代都会创建新的绑定，打印 0、1、2。
+在独立页面分别运行经典脚本与模块，用自有属性检查全局对象，再说明函数和块中的作用域差异。
 
 **参考回答**：
 
-var 在函数或脚本等作用域内提升并初始化为 undefined，可重复声明。let/const 是块级作用域，绑定提升但初始化前处于暂时性死区、不可重复声明，其中 const 声明后必须初始化且绑定不可重新赋值（但对象内容可改）。
+以浏览器里互不冲突的新变量名为例，将同一段代码分别放入一个经典脚本和一个 ES 模块中单独运行。
 
-三者最核心的区别在于作用域、提升行为和可变性。
+```js
+var globalVarExample = 1
+let localLetExample = 2
+const localConstExample = 3
+console.log(Object.hasOwn(globalThis, 'globalVarExample'))
+console.log(Object.hasOwn(globalThis, 'localLetExample'))
+console.log(Object.hasOwn(globalThis, 'localConstExample'))
+```
 
-1. 作用域：var 在函数内受函数作用域限制，在 if/for 等块中声明的 var 会泄漏到外层函数或脚本、模块作用域；let/const 是块级作用域，只在最近的一对 {} 内有效。
-2. 变量提升：var 声明会提升到函数顶部，并初始化为 undefined，所以声明前访问得到 undefined；let/const 也会提升，但不会初始化，声明前访问会抛 ReferenceError，这段区域叫暂时性死区（TDZ）。
-3. 重复声明：同一作用域内 var 可以重复声明，单纯重复声明不会重置原值；let/const 不允许重复声明，会直接报 SyntaxError。
-4. 初始化与赋值：var/let 声明时可不赋值；const 声明时必须初始化，且之后不能重新赋值。注意 const 保证的是变量绑定不可变，不是值不可变：const obj = {} 后仍可 obj.a = 1，但 obj = {} 会报错。
-5. 全局对象属性：在浏览器经典脚本顶层，var 声明的变量会成为 window 的属性，let/const 不会。ES 模块（script type="module"）顶层声明属于模块作用域，var 也不挂到 window。
-6. 循环中的经典差异：for (var i=0;i<3;i++) 里 setTimeout 都打印 3，因为共享同一个函数作用域变量；for (let i=0;i<3;i++) 每次迭代都会创建新的绑定，打印 0、1、2。
+经典脚本依次输出 true、false、false。顶层 var 通常建立全局对象属性，let 与 const 建立全局词法绑定，后续经典脚本仍能按变量名访问。模块中三项都是 false，三个名字都只在模块作用域内声明。
 
-通俗类比：var 像公司公共白板，谁都能写、写了就一直在，前面的人也能看到；let/const 像每人自己的便签，只在自己工位（块）有效，贴上之前不能读，const 便签一旦贴上就不能换一张，但便签上的字可以改。
+函数内的 var 不受普通 if 块限制。let 和 const 的块级绑定从进入该块就遮蔽外层同名变量，执行声明前读取会抛出 ReferenceError。const 初始化后禁止重新赋值，let 可重新赋值。
 
-适用场景：现代代码默认用 const，需要重新赋值时用 let，尽量避免 var，以减少作用域污染和提升带来的 bug。
-
-**常见追问**：在循环回调中把 var 换成 let，闭包捕获的绑定发生了什么变化？
+**常见追问**：在第二个经典脚本中可以直接访问之前顶层 let 声明的变量，为什么通过 window 却读不到？
 
 ---
 
-## 333. 如何理解和使用Promise.all和Promise.race？
+## 332. Promise.all 与 Promise.race 如何处理已经兑现的输入？用 race 实现超时时如何终止请求？
 
 > 原题 ID：`q2388`
 
 **高频程度**：★★★
 
-**考察点**：Promise.all 的结果顺序和快速失败语义，以及 Promise.race 如何采用最先成功或失败的结果。
+**考察点**：区分输入次序、历史完成顺序和回调入队顺序，明确竞速结束与底层取消的边界。
 
 **回答框架**：
 
-Promise.all 像“团队合影”：必须所有成员都到齐才能拍，只要有一个人没来（失败），这次合影就失败。Promise.race 像“赛跑”：谁先冲过终点线，就以谁的结果为准，不管其他人后面如何。行为：等待所有 Promise 都 fulfilled 后，返回一个数组，结果顺序与输入顺序一致，而不是完成顺序。只要有一个 Promise rejected，返回的 Promise 立即 rejected，原因是第一个失败的原因。适用场景：多个互不依赖的请求需要全部完成后才能继续，例如页面初始化时同时拉取用户信息、配置、权限，全部成功后再渲染。注意：如果传入的不是 Promise，会通过 Promise.resolve 包装；空数组会立即 fulfilled 为 []。行为：只要有一个 Promise 最先 settled（fulfilled 或 rejected），返回的 Promise 就以相同状态和结果 settled，其余结果被忽略。
+用两个已兑现的 Promise 推导 all 和 race 的结果，再用 AbortController 补齐超时取消和清理。
 
 **参考回答**：
 
-Promise.all 是“全部成功才成功，一个失败就失败”，Promise.race 是“第一个敲定（成功或失败）就决定结果”，二者都用于并发编排多个 Promise。
+`Promise.all` 成功时按输入顺序返回值，遇到拒绝会提前拒绝。`Promise.race` 采用最先传到聚合结果的兑现或拒绝，失败也能胜出。二者都不会主动取消其余工作。
 
-**一、概念与原理**
+```js
+const firstDone = Promise.resolve('先完成')
+const secondDone = Promise.resolve('后完成')
+const inputs = [secondDone, firstDone]
+Promise.all(inputs).then(console.log)  // ['后完成', '先完成']
+Promise.race(inputs).then(console.log) // '后完成'
+```
 
-Promise 是 JS 中表示异步操作最终完成或失败的对象，有 pending、fulfilled、rejected 三种状态。Promise.all 和 Promise.race 是 Promise 的静态组合方法，接收一个可迭代对象（通常是数组），返回一个新的 Promise，用于把多个异步任务编排成一个。
+这里两个原生 Promise 在调用组合器时都已兑现，反应任务按遍历输入的顺序入队，race 无法追溯它们过去的完成时间。若输入为空，all 返回已兑现的空数组结果，race 则保持等待。
 
-通俗类比：
-
-- Promise.all 像“团队合影”：必须所有成员都到齐才能拍，只要有一个人没来（失败），这次合影就失败。
-- Promise.race 像“赛跑”：谁先冲过终点线，就以谁的结果为准，不管其他人后面如何。
-
-**二、Promise.all(iterable)**
-
-1. 行为：等待所有 Promise 都 fulfilled 后，返回一个数组，结果顺序与输入顺序一致，而不是完成顺序。只要有一个 Promise rejected，返回的 Promise 立即 rejected，原因是第一个失败的原因。
-2. 适用场景：多个互不依赖的请求需要全部完成后才能继续，例如页面初始化时同时拉取用户信息、配置、权限，全部成功后再渲染。
-3. 例子： const [user, orders] = await Promise.all([fetch('/user'), fetch('/orders')]);
-4. 注意：如果传入的不是 Promise，会通过 Promise.resolve 包装；空数组会立即 fulfilled 为 []。
-
-**三、Promise.race(iterable)**
-
-1. 行为：只要有一个 Promise 最先 settled（fulfilled 或 rejected），返回的 Promise 就以相同状态和结果 settled，其余结果被忽略。
-2. 适用场景：超时控制、竞速取最快结果。以下示例只限制等待响应头的时间。
+给 Fetch 设置超时时，单纯竞速只结束等待。下面用 AbortController 主动终止请求，计时范围只到取得响应头。
 
 ```js
 async function fetchWithTimeout(url, ms = 3000) {
@@ -10500,27 +10204,13 @@ async function fetchWithTimeout(url, ms = 3000) {
 
 支持的环境也可直接把 AbortSignal.timeout(3000) 传给 fetch 的 signal 选项。
 
-3. 注意：race 不会取消其他 Promise，只是忽略它们的结果；如果传入空数组，会永远 pending。
+Fetch 遇到 HTTP 404 或 500 也可能兑现为 Response，需要另查 response.ok。若要求超时覆盖读取正文，应在清除定时器前把读取操作也纳入等待。
 
-**四、共同点与区别**
-
-共同点：都接收可迭代对象，返回新 Promise，不改变原 Promise。
-
-- 区别：all 关注“全部成功”，race 关注“最先敲定”；
-- all 的结果是数组，race 的结果是单个值；
-- all 在第一个失败时短路，race 在第一个 settled 时短路。
-
-**五、使用建议**
-
-- 需要全部成功才继续：用 Promise.all。
-- 需要最快结果或超时控制：用 Promise.race。
-- 如果希望“无论成功失败都拿到所有结果”，可用 Promise.allSettled；如果只想要第一个成功结果，可用 Promise.any。
-
-**常见追问**：聚合请求中有一个提前失败时，其余请求会自动被取消吗？怎样主动停止？
+**常见追问**：怎样让超时预算同时覆盖 HTTP 响应头与整个响应体的读取？
 
 ---
 
-## 334. class的原型本质怎么理解？
+## 333. class的原型本质怎么理解？
 
 > 原题 ID：`q2395`
 
@@ -10556,7 +10246,7 @@ console.log(Object.getPrototypeOf(Student) === Person) // true
 
 ---
 
-## 335. this的不同应用场景，如何取值？
+## 334. this的不同应用场景，如何取值？
 
 > 原题 ID：`q2397`
 
@@ -10593,7 +10283,7 @@ console.log(obj.x); // undefined
 
 ---
 
-## 336. 普通函数怎样用 call、apply 和 bind 指定 this、传参和延迟调用？
+## 335. 普通函数怎样用 call、apply 和 bind 指定 this、传参和延迟调用？
 
 > 原题 ID：`q2398`
 
@@ -10624,7 +10314,7 @@ addTwo(3)                                   // 15
 
 ---
 
-## 337. promise实现异步的原理？
+## 336. promise实现异步的原理？
 
 > 原题 ID：`q2403`
 
@@ -10662,7 +10352,7 @@ Node.js 的 process.nextTick 有独立队列，CommonJS 顶层结束时通常先
 
 ---
 
-## 338. 什么是事件代理？
+## 337. 什么是事件代理？
 
 > 原题 ID：`q2406`
 
@@ -10711,7 +10401,7 @@ ul?.addEventListener('click', event => {
 
 ---
 
-## 339. display的属性以及作用？
+## 338. display的属性以及作用？
 
 > 原题 ID：`q2430`
 
@@ -10721,7 +10411,7 @@ ul?.addEventListener('click', event => {
 
 **回答框架**：
 
-外部显示类型：block、inline、inline-block。block 独占一行，可设宽高，默认宽度撑满父级；非替换行内元素（inline）不主动另起一行，宽高由内容决定，设置 width/height 无效，垂直 margin 不生效；inline-block 对外像 inline 参与行内排列，对内像 block 可设宽高。内部显示类型：flow、flow-root、table、flex、grid。现代 CSS 把 display 拆成“外部显示类型 + 内部显示类型”，例如 display: inline flex 表示元素对外是 inline，内部是 flex 容器。这是 CSS Display Level 3 双值写法，等价于 inline-flex。特殊值：none 表示元素不生成盒子，从渲染树移除，不占空间、不响应事件；contents 表示元素本身不生成盒子，普通容器的子元素仍参与布局。img 等替换元素用 contents 可能如同 none，部分浏览器还可能丢失容器自身的无障碍语义；list-item 生成列表项盒子。
+区分外部参与方式与内部格式化上下文，说明组合值、特殊盒生成规则和 Flex 项上的布局约束。
 
 **参考回答**：
 
@@ -10729,11 +10419,11 @@ display 决定元素在文档流中的显示类型与布局参与方式，核心
 
 display 是 CSS 中最核心的布局属性，它决定一个元素生成什么类型的盒子，以及这个盒子如何参与父级和自身的布局。可以把它理解为“这个元素在页面里扮演什么角色”。 常见值分几类：
 
-1. 外部显示类型：block、inline、inline-block。block 独占一行，可设宽高，默认宽度撑满父级；非替换行内元素（inline）不主动另起一行，宽高由内容决定，设置 width/height 无效，垂直 margin 不生效；inline-block 对外像 inline 参与行内排列，对内像 block 可设宽高。
+1. 外部显示类型主要有 block、inline。block 独占一行，可设宽高，默认宽度撑满父级；非替换行内元素（inline）不主动另起一行，宽高由内容决定，设置 width/height 无效，垂直 margin 不生效；inline-block 对应 inline flow-root，对外参与行内排列，对内建立独立块级格式化上下文，可设宽高。
 2. 内部显示类型：flow、flow-root、table、flex、grid。现代 CSS 把 display 拆成“外部显示类型 + 内部显示类型”，例如 display: inline flex 表示元素对外是 inline，内部是 flex 容器。这是 CSS Display Level 3 双值写法，等价于 inline-flex。
-3. 特殊值：none 表示元素不生成盒子，从渲染树移除，不占空间、不响应事件；contents 表示元素本身不生成盒子，普通容器的子元素仍参与布局。img 等替换元素用 contents 可能如同 none，部分浏览器还可能丢失容器自身的无障碍语义；list-item 生成列表项盒子。 作用上，display 主要影响：是否换行、能否设置宽高、子元素如何排列、以及是否参与 BFC/格式化上下文。
+3. 特殊值：none 表示元素不生成盒子，从渲染树移除，不占空间、不能正常命中指针；contents 表示元素本身不生成盒子，普通容器的子元素仍参与布局。img 等替换元素用 contents 可能如同 none，部分浏览器还可能丢失容器自身的无障碍语义；list-item 生成列表项盒子。 作用上，display 主要影响：是否换行、能否设置宽高、子元素如何排列、以及是否参与 BFC/格式化上下文。
 
-例如父元素 display:flex 后，子元素默认变成 flex item，float/clear/vertical-align 会失效；display:grid 则开启二维网格布局。
+例如父元素 display:flex 后，普通流子盒默认变成 flex item，float/clear/vertical-align 会失效；display:grid 则开启二维网格布局。
 
 - 通俗类比：block 像一块砖，自己占一整行；
 - inline 像句子里的字，跟着文字流走；
@@ -10746,7 +10436,7 @@ display 是 CSS 中最核心的布局属性，它决定一个元素生成什么�
 
 ---
 
-## 340. 元素的层叠顺序？
+## 339. 元素的层叠顺序？
 
 > 原题 ID：`q2431`
 
@@ -10780,11 +10470,13 @@ display 是 CSS 中最核心的布局属性，它决定一个元素生成什么�
 
 例如两个兄弟层叠上下文 A、B 的等级分别为 1、2，A 内部子元素即使设置 `z-index: 9999`，也不能越过 B。
 
+以没有其他层叠上下文触发条件的相对定位元素为例，`z-index: auto` 不单独创建层叠上下文，定位后代可以参与更外层上下文的排序。改为 `z-index: 0` 会创建新的层叠上下文，内部后代与它作为整体参与外层排序。
+
 **常见追问**：为什么 `opacity: 0.9` 能创建层叠上下文，却不能让普通静态块的 `z-index` 生效？相对定位元素设置 `auto` 和 `0` 对后代排序有什么影响？
 
 ---
 
-## 341. absolute和relative分别依据什么定位？
+## 340. absolute和relative分别依据什么定位？
 
 > 原题 ID：`q2433`
 
@@ -10828,7 +10520,7 @@ display 是 CSS 中最核心的布局属性，它决定一个元素生成什么�
 
 ---
 
-## 342. 绝对定位和固定定位的元素会脱离文档流吗？
+## 341. 绝对定位和固定定位的元素会脱离文档流吗？
 
 > 原题 ID：`q2434`
 
@@ -10862,7 +10554,7 @@ display 是 CSS 中最核心的布局属性，它决定一个元素生成什么�
 
 ---
 
-## 343. 什么情况下 z-index 会失效？
+## 342. 什么情况下 z-index 会失效？
 
 > 原题 ID：`q2435`
 
@@ -10891,7 +10583,7 @@ display 是 CSS 中最核心的布局属性，它决定一个元素生成什么�
 
 ---
 
-## 344. computed实现原理？
+## 343. computed实现原理？
 
 > 原题 ID：`q2458`
 
@@ -10937,7 +10629,7 @@ getter 应尽量保持纯函数。方法每次调用都会执行，`computed` �
 
 ---
 
-## 345. patch方法：对比当前同层的虚拟节点是否为同一种类型的标签？
+## 344. Vue 的 patch 只比较标签名吗？组件类型、key 和 props 变化各会导致什么结果？
 
 > 原题 ID：`q2460`
 
@@ -10947,29 +10639,23 @@ getter 应尽量保持纯函数。方法每次调用都会执行，`computed` �
 
 **回答框架**：
 
-先比较同层节点的 key 与类型，区分 Vue 2 的 sameVnode 和 Vue 3 的 isSameVNodeType，再说明子列表的移动优化。
+先判断具体类型与 key，再比较仅改 props、替换组件类型和主动改 key 三种更新结果。
 
 **参考回答**：
 
-patch 方法在对比同层虚拟节点时，先判断两个节点是否为同一种类型的标签（如 div 对 div、组件对组件），类型和 key 等条件匹配才继续深入 diff 并尝试复用真实 DOM，否则直接销毁旧节点、创建新节点替换。
+patch 会根据节点的身份决定能否在原节点基础上更新。以 Vue 3 常规更新为例，`isSameVNodeType` 比较具体 type 与 key。元素的 type 是标签名，组件的 type 通常是具体组件定义，不能只看两个节点是否都是组件。
 
-在 Vue 的虚拟 DOM diff 中，patch 是核心入口函数，负责把新旧两棵虚拟节点树（vnode）的差异同步到真实 DOM。它采用同层比较策略，即只比较同一层级的节点，不跨层移动。 第一步就是判断新旧 vnode 是否为“同一种类型的标签”，Vue 2 通常通过 sameVnode 函数实现，核心判断包括：
+- 旧节点是 `<Editor :key="7" :title="a" />`，更新为同一 Editor、相同 key、不同 title，通常可以复用实例并更新输入。
+- 即使 key 不变，Editor 换成 Preview，组件类型也变了，通常需要卸载并挂载新实例。
+- 即使类型不变，key 从 7 改成 8，也表示另一个身份。可利用这一点重建编辑器，代价是局部状态可能丢失。
 
-1. key 是否相同（包括都未指定）；
-2. tag（标签名，如 'div'、'span'）是否相同；
-3. isComment（注释节点）是否一致；
-4. data 是否存在（都无 data 或都有 data）；
-5. input 还要通过 sameInputType，类型相同或同属可兼容的文本输入类型时可复用。组件构造器标识通常编码在组件 tag 中，异步组件还有额外判断。
+同一父级下的列表还要匹配兄弟位置。身份相同不代表内容相等，复用后仍须按需更新属性或子节点。Vue 2 的 sameVnode 对同类判断还包含输入类型等额外条件。
 
-通俗类比：搬家时整理箱子，先看两个箱子是不是同一类（都是装书的纸箱）。如果是同一类，就打开箱子逐件对比里面的东西，能留的留、该换的换；如果不是同一类（一个是纸箱、一个是铁柜），就没必要逐件比了，直接把旧箱子扔掉，换一个新箱子重新装。 如果 sameVnode 返回 true，说明类型相同，可以复用旧的真实 DOM 元素，继续 patchVnode 深入比较子节点、文本、属性等；如果返回 false，则调用 createElm 创建新节点，并用 insertBefore 插入到旧节点之前，最后销毁旧节点。
-
-Vue 3 中 isSameVNodeType(n1, n2) 常规路径比较 type 和 key。有 key 的列表更新先同步头尾，再对中段建立索引。若存在移动，使用最长递增子序列保留可不移动的节点，长度为 n 的中段计算该序列耗时 O(n log n)。
-
-**常见追问**：列表项发生重排时，key 如何影响节点和组件实例的复用？
+**常见追问**：切换编辑对象时想清空表单内部状态，改变组件 key 有何收益和代价？
 
 ---
 
-## 346. computed有什么特点，与watch有什么区别？
+## 345. 搜索框同时需要规范化输入和异步查询，computed 与 watch 怎么分工？
 
 > 原题 ID：`q2467`
 
@@ -10979,46 +10665,32 @@ Vue 3 中 isSameVNodeType(n1, n2) 常规路径比较 type 和 key。有 key 的�
 
 **回答框架**：
 
-本质：基于响应式依赖计算出的值，具有缓存。只有依赖变化时才会重新计算，否则多次访问直接返回缓存值。特点：声明式、同步、纯函数（不应有副作用），Vue 3 的 computed(getter) 默认返回只读 ComputedRef，传入 get 和 set 可创建可写计算属性。适用场景：模板中需要基于多个响应式数据派生出新值，比如全名、过滤后的列表、总价等。原理：内部维护一个dirty标志，依赖变化时将dirty置为true，下次访问时重新计算并缓存；依赖不变则直接返回缓存。本质：观察一个或多个响应式数据源，在变化时执行回调函数，可以执行副作用（如异步请求、操作DOM、修改其他状态）。特点：命令式、可异步、可获取新旧值、可配置deep/immediate/flush等。
+用 computed 派生去空白后的词，用 watch 观察结果并执行副作用，清理旧计时器并处理在途请求。
 
 **参考回答**：
 
-computed是带缓存的派生状态，watch是响应式副作用，用于观察变化执行异步或开销大的操作。
+一个筛选页面既要展示本地搜索词，又要请求远端建议。由状态推导出的可读值适合 computed，请求等外部操作适合 watch。
 
-computed（计算属性）和watch（侦听器）都是Vue响应式系统的核心API，但设计目标不同。
+```js
+const keyword = ref('')
+const normalized = computed(() => keyword.value.trim())
 
-## computed
+watch(normalized, (query, previous, onCleanup) => {
+  if (!query) return
+  const timer = setTimeout(() => console.log('搜索', query), 300)
+  onCleanup(() => clearTimeout(timer))
+})
+```
 
-- 本质：基于响应式依赖计算出的值，具有缓存。只有依赖变化时才会重新计算，否则多次访问直接返回缓存值。
-- 特点：声明式、同步、纯函数（不应有副作用），Vue 3 的 computed(getter) 默认返回只读 ComputedRef，传入 get 和 set 可创建可写计算属性。
-- 适用场景：模板中需要基于多个响应式数据派生出新值，比如全名、过滤后的列表、总价等。
-- 原理：内部维护一个dirty标志，依赖变化时将dirty置为true，下次访问时重新计算并缓存；依赖不变则直接返回缓存。
+这里以打印代表触发搜索。computed 在读取时按需计算并缓存，getter 应同步且无副作用。若只增加首尾空格，规范化后的字符串不变，watch 无需重新搜索。watch 默认懒执行，能接收新旧值和清理函数，按需可用 immediate 处理初始值。
 
-## watch
+清除定时器只能阻止尚未发起的工作。已经开始的请求还应在清理时取消或标记过期，避免旧结果覆盖新输入。
 
-- 本质：观察一个或多个响应式数据源，在变化时执行回调函数，可以执行副作用（如异步请求、操作DOM、修改其他状态）。
-- 特点：命令式、可异步、可获取新旧值、可配置deep/immediate/flush等。
-- 适用场景：数据变化时需要执行异步操作或开销较大的操作，比如搜索框输入后发请求、路由参数变化后重新获取数据。
-
-## 通俗类比
-
-- computed像Excel公式，单元格值由其他单元格计算得出，其他单元格不变时公式结果不会重算。
-- watch像监控摄像头，一旦目标发生变化就触发报警（执行回调），可以记录变化前后并做后续处理。
-
-## 区别总结
-
-| 对比 | computed | watch |
-|---|---|---|
-| 目的 | 声明式派生值 | 执行副作用 |
-| 执行时机 | 惰性读取，依赖未变时复用缓存 | 默认源变化后调度，可批处理或配置立即执行 |
-| Vue 3 返回值 | 计算属性 ref | 可停止监听的句柄 |
-| 异步 | getter 宜同步且纯粹 | 回调可异步，需清理过期任务 |
-
-**常见追问**：对同一组响应式数据，派生展示值和发起异步请求为什么适合不同的 API？
+**常见追问**：用户只多输入几个首尾空格时，怎样避免重复查询同一个关键词？
 
 ---
 
-## 347. route和router都是与路由相关的对象，但是它们扮演的角色不同，有以下区别？
+## 346. Vue Router 4 中 route 与 router 如何分工？如何读取参数与发起导航？
 
 > 原题 ID：`q2475`
 
@@ -11032,17 +10704,17 @@ router 管理导航与守卫，route 反映匹配状态。客户端按应用共�
 
 **参考回答**：
 
-router 是应用使用的路由实例（管理者，负责导航与守卫），route 是当前激活的路由信息对象（被管理者，只读快照）。
+router 是应用使用的路由实例（管理者，负责导航与守卫），route 是当前激活的路由信息对象（响应式状态）。
 
-在 Vue Router 中，router 是通过 createRouter() 创建的实例，代表整个路由系统，提供 push/replace/go/back 等导航方法，以及 beforeEach 等全局守卫的注册能力，还持有 routes 配置表、currentRoute、history 模式等。
+在 Vue Router 4 中，router 是通过 createRouter() 创建的实例，代表整个路由系统，提供 push/replace/go/back 等导航方法，以及 beforeEach 等全局守卫的注册能力，还持有 routes 配置表、currentRoute、history 模式等。
 
-route 则是当前匹配到的路由状态对象，通常通过 useRoute() 或在组件内 this.$route 获取，包含 path、params、query、hash、name、meta、matched、fullPath 等字段，是一个只读的响应式快照。
+route 则是当前匹配到的路由状态对象，通常通过 useRoute() 或在组件内 this.$route 获取，包含 path、params、query、hash、name、meta、matched、fullPath 等字段，是应当只读使用的响应式对象，useRoute() 返回的对象会反映后续导航。
 
 通俗类比：router 像“导航仪/司机”，负责决定怎么走、能不能走；route 像“当前所在位置的坐标牌”，告诉你现在在哪。司机可以改变位置，但坐标牌本身不能自己改。 关键区别：
 
 1) 数量：客户端 SPA 通常共享一个 router，SSR 应按请求创建，避免请求之间共享导航状态；route 随每次导航变化，每个组件看到的都是当前激活的那一份。
 2) 职责：router 管“跳转与拦截”，route 管“描述当前状态”。
-3) 可变性：router 提供命令式 API；route 是只读的，不能直接 route.path = '/x'，必须 router.push('/x')。
+3) 可变性：router 提供命令式 API；不要直接写入 route.path，修改字段不会发起合法导航。应使用 router.push 或 router.replace。
 4) 响应式：route 是响应式的，watch(() => route.params.id) 可监听变化；router.currentRoute 也是 ref，但通常直接用 useRoute 更简洁。
 
 ```js
@@ -11070,7 +10742,7 @@ function openUser() {
 
 ---
 
-## 348. Vue scoped 样式有哪些作用范围限制？Teleport 和 v-html 有什么区别？
+## 347. Vue scoped 样式有哪些作用范围限制？Teleport 和 v-html 有什么区别？
 
 > 原题 ID：`q2483`
 
@@ -11102,7 +10774,7 @@ scoped 通过编译后的属性选择器限定匹配范围，例如 `.box[data-v
 
 ---
 
-## 349. React 组件中的 Ajax 请求适合放在哪个生命周期？
+## 348. React 组件中的 Ajax 请求适合放在哪个生命周期？
 
 > 原题 ID：`q2484`
 
@@ -11126,7 +10798,7 @@ scoped 通过编译后的属性选择器限定匹配范围，例如 `.box[data-v
 
 ---
 
-## 350. 何时使用 Vue 2 的 beforeDestroy 或 Vue 3 的 beforeUnmount？
+## 349. 何时使用 Vue 2 的 beforeDestroy 或 Vue 3 的 beforeUnmount？
 
 > 原题 ID：`q2486`
 
@@ -11174,7 +10846,7 @@ Vue 会管理模板事件和组件作用域内同步创建的响应式副作用�
 
 ---
 
-## 351. 监听data变化的核心API是什么？
+## 350. 监听data变化的核心API是什么？
 
 > 原题 ID：`q2489`
 
@@ -11225,7 +10897,7 @@ get 中调用 track 收集依赖，set 中调用 trigger 触发更新。Reflect.
 
 ---
 
-## 352. 如何实现一个call方法？
+## 351. 如何实现一个call方法？
 
 > 原题 ID：`q2529`
 
@@ -11290,7 +10962,7 @@ add.myCall({ x: 2 }, 3); // 5
 
 ---
 
-## 353. 需要在本地实现一个聊天室，多个tab页相互通信，不能用websocket，你会怎么做？
+## 352. 需要在本地实现一个聊天室，多个tab页相互通信，不能用websocket，你会怎么做？
 
 > 原题 ID：`q2530`
 
@@ -11348,7 +11020,7 @@ function dispose() {
 
 ---
 
-## 354. 如何让proxy去监听基本数据类型？
+## 353. 如何让proxy去监听基本数据类型？
 
 > 原题 ID：`q2531`
 
@@ -11364,9 +11036,9 @@ Proxy 的目标必须是对象。可把基本值放在对象属性里拦截读�
 
 Proxy 无法直接监听基本类型，因为它的 target 必须是对象；要监听基本类型，需用对象包装（如 {value: x}）或类/闭包把基本类型作为属性，再对包装对象做代理。
 
-Proxy 的构造函数要求 target 是对象（包括数组、函数等），如果传入 number、string、boolean、symbol、bigint、null、undefined 会直接抛 TypeError。基本类型本身没有属性/引用，无法被代理拦截。 原理：Proxy 的拦截发生在属性访问、赋值、删除、函数调用等“对象操作”上。
+Proxy 的构造函数要求 target 是对象（包括数组、函数等），如果传入 number、string、boolean、symbol、bigint、null、undefined 会直接抛 TypeError。非空基本值可以通过临时装箱读取方法或属性，但这不会使变量绑定成为代理目标。 原理：Proxy 的拦截发生在属性访问、赋值、删除、函数调用等“对象操作”上。
 
-基本类型是不可变值，没有可拦截的操作入口。 常见做法：
+给变量重新赋另一个基本值是替换绑定，不会经过某个对象的 set 陷阱。 常见做法：
 
 1) 包装成对象，拦截的是属性写入。
 
@@ -11405,54 +11077,40 @@ state.value = 2
 
 ---
 
-## 355. tree-shaking了解吗？
+## 354. Tree shaking 发现某个导出无人使用，能把它的初始化代码也删掉吗？
 
 > 原题 ID：`q2533`
 
 **高频程度**：★★★
 
-**考察点**：基于 ES 模块静态依赖分析移除未使用代码的条件，以及模块副作用对优化的限制。
+**考察点**：区分 ESM 导出的使用情况、模块求值时的可观察行为和压缩器能证明的事实。
 
 **回答框架**：
 
-从 ESM 的静态导入导出关系建立模块图，标记入口可达且实际使用的绑定。结合副作用分析和压缩器消除无用代码，保留样式和 polyfill 等必须执行的模块。
+列出入口用到的绑定，逐条判断函数声明和顶层初始化表达式能否删除，再检查生产产物与运行结果。
 
 **参考回答**：
 
-tree-shaking 是基于 ES Module 静态结构的死代码消除（DCE）优化，打包时把没有被引用的导出代码摇掉，从而减小产物体积。
-
-tree-shaking 的核心前提是 ES Module 的静态性：import/export 语句只能出现在顶层，模块路径和导出名在编译期就能确定，因此打包器（Rollup、Webpack、esbuild、Vite 等）可以在不执行代码的情况下构建出模块依赖图，判断某个导出是否被使用。
-
-通俗类比：把项目想成一棵树，每个 export 是树上的枝叶。打包器先画出整棵树的枝干连接图（依赖图），然后从入口出发做可达性分析，凡是没有任何路径能到达的枝叶就剪掉，这就是“摇树”。 流程大致是：
-
-1. 解析每个模块，收集 import/export 绑定关系，建立模块图；
-2. 从入口开始标记被真正使用的绑定（mark）；
-3. 对未被标记的导出做消除（sweep），并进一步做副作用分析；
-4. 配合压缩器（Terser/SWC）删除无用的变量、函数和分支。
+假设生产入口只导入并使用 `add`，且没有其他消费者读取本模块的导出。
 
 ```js
 // utils.js
 export function add(a, b) { return a + b }
 export function sub(a, b) { return a - b }
+export const marker = console.log('utils loaded')
 ```
 
-```js
-// main.js
-import { add } from './utils.js'
-console.log(add(1, 2))
-```
+Webpack 的 `usedExports` 可以把 `sub` 和 `marker` 标记为未使用。后续优化通常可以移除 `sub`，因为声明它不会执行函数体。即使 `marker` 的值从未被读取，模块求值时仍会调用日志函数。若保留正常日志语义，优化器可以删除接收结果的绑定，必须保留调用效果。
 
-如果 utils.js 没有副作用，sub 就会被摇掉。
+包的 `sideEffects` 声明作用于是否可以跳过整个模块。这里 `add` 仍然要用，不能据此推断其余顶层调用都能被删除。若入口把模块命名空间交给外部代码按未知键取值，优化器还可能需要保留更多导出。
 
-适用场景：库开发（提供 ESM 产物、sideEffects 标记）、应用打包、按需引入组件库。对 CommonJS 效果差，因为 require 是运行时行为，导出对象是动态的，打包器无法静态确定哪些属性被使用。
+验证时用生产配置检查构建统计里的导出使用情况，再运行产物核对计算结果和日志次数。变量名可能被压缩改写，直接搜索函数名并不足以证明代码已移除。
 
-具名导出通常比 export default { add, sub } 更易按成员消除。webpack 中 package.json 的 "sideEffects": false 声明模块没有导入副作用，样式和 polyfill 若必须执行，可使用 "sideEffects": ["*.css", "./src/polyfill.js"] 保留。仅当调用本身确实无副作用时才添加 /*#__PURE__*/，以便压缩器在结果未用时删除调用。
-
-**常见追问**：导出函数未被引用时，模块里的顶层副作用会如何影响最终打包结果？
+**常见追问**：如果入口改成只执行 import './utils.js'，错误声明 sideEffects 为 false 会影响什么？
 
 ---
 
-## 356. es5怎么实现继承？
+## 355. es5怎么实现继承？
 
 > 原题 ID：`q2554`
 
@@ -11516,7 +11174,7 @@ console.log(a instanceof Parent); // true
 
 ---
 
-## 357. proxy能够监听到对象中的对象的引用吗？
+## 356. proxy能够监听到对象中的对象的引用吗？
 
 > 原题 ID：`q2569`
 
@@ -11570,7 +11228,7 @@ Proxy 不是深层的响应式系统，它只是对单个对象操作做拦截�
 
 ---
 
-## 358. new一个对象的时候会做些什么？
+## 357. new一个对象的时候会做些什么？
 
 > 原题 ID：`q2585`
 
@@ -11604,7 +11262,7 @@ function myNew(Ctor, ...args) {
 
 ---
 
-## 359. Vue 的 beforeCreate 和 created 中，通过 this 能否访问 methods、data 和 $refs？
+## 358. Vue 的 beforeCreate 和 created 中，通过 this 能否访问 methods、data 和 $refs？
 
 > 原题 ID：`q2594`
 
@@ -11628,7 +11286,7 @@ Vue 3 中 setup 早于选项式 beforeCreate，内部 this 为 undefined。组�
 
 ---
 
-## 360. 为什么不建议用index作为key？
+## 359. 为什么不建议用index作为key？
 
 > 原题 ID：`q2607`
 
@@ -11638,7 +11296,7 @@ Vue 3 中 setup 早于选项式 beforeCreate，内部 this 为 undefined。组�
 
 **回答框架**：
 
-列表 key 描述同一父节点下的逻辑身份，影响节点复用和状态归属。
+对照插入或排序前后的键与数据身份，追踪组件状态如何被复用，再给出稳定键及例外条件。
 
 **参考回答**：
 
@@ -11652,7 +11310,7 @@ Vue 3 中 setup 早于选项式 beforeCreate，内部 this 为 undefined。组�
 
 ---
 
-## 361. slot是什么？有什么作用？原理是什么？
+## 360. slot是什么？有什么作用？原理是什么？
 
 > 原题 ID：`q2614`
 
@@ -11662,17 +11320,13 @@ Vue 3 中 setup 早于选项式 beforeCreate，内部 this 为 undefined。组�
 
 **回答框架**：
 
-通俗类比：子组件像一套“带预留插槽的家具”，slot 就是家具上的预留孔位；父组件在使用子组件时，把想放进去的抽屉/隔板（模板内容）塞进对应孔位，子组件只负责决定孔位在哪、怎么排布；作用：1) 内容分发：父组件控制子组件内部某块区域显示什么，子组件保持布局和逻辑封装；2) 提高复用性：同一个子组件可在不同场景渲染不同内容；3) 支持默认内容、具名插槽、作用域插槽，满足复杂组合；原理（以 Vue 3 为例）：编译阶段，父组件模板中的 <template #xxx> 或直接写在子组件标签内的内容，会被编译成插槽函数（slot function），通常挂在子组件 vnode 的 children 上，Vue 内部用 shapeFlag 标记为 SLOTS_CHILDREN
+说明内容由谁编写、位置由谁决定，区分默认和具名插槽，以及子级如何用参数显式暴露数据。
 
 **参考回答**：
 
-slot 是 Vue 中父组件向子组件传递“带内容的模板片段”的机制，让子组件在指定位置渲染父组件提供的内容，实现内容分发与组件复用。
+插槽允许父组件传入模板片段，由子组件决定渲染位置。插槽内容通常在父组件的词法作用域中编写，能读取父级绑定，不能直接访问子组件内部变量。子组件可通过插槽属性显式传出数据，形成作用域插槽。
 
-通俗类比：子组件像一套“带预留插槽的家具”，slot 就是家具上的预留孔位；父组件在使用子组件时，把想放进去的抽屉/隔板（模板内容）塞进对应孔位，子组件只负责决定孔位在哪、怎么排布。 作用：
-
-1) 内容分发：父组件控制子组件内部某块区域显示什么，子组件保持布局和逻辑封装；
-2) 提高复用性：同一个子组件可在不同场景渲染不同内容；
-3) 支持默认内容、具名插槽、作用域插槽，满足复杂组合。 原理（以 Vue 3 为例）：编译阶段，父组件模板中的 <template #xxx> 或直接写在子组件标签内的内容，会被编译成插槽函数（slot function），通常挂在子组件 vnode 的 children 上，Vue 内部用 shapeFlag 标记为 SLOTS_CHILDREN。子组件模板中的 <slot name="xxx"> 会被编译成 renderSlot 调用，运行时从当前实例的 $slots 中按 name 取出对应插槽函数并执行，把返回的 vnode 渲染到该位置。作用域插槽则是子组件调用插槽函数时传入 props，父组件插槽函数接收这些参数，从而让父组件内容能访问子组件内部数据。Vue 2 中类似，父组件编译时生成 scopedSlots/normalSlots，子组件通过 this.$slots 和 this.$scopedSlots 访问，渲染时由 _t/_u 等辅助函数处理。
+在 Vue 3 中，插槽通常以函数形式传给子组件。子组件按名称取出相应函数，在渲染时传入插槽属性并使用其返回的虚拟节点。没有传入对应内容时，可展示插槽出口中写好的默认内容。
 
 子组件 Card（假定已定义 user）
 
@@ -11704,7 +11358,7 @@ Vue 3 将插槽作为函数按需调用。子组件在渲染时执行插槽，�
 
 ---
 
-## 362. 闭包是什么，应用场景，怎么操作会产生内存泄漏？
+## 361. 闭包是什么，应用场景，怎么操作会产生内存泄漏？
 
 > 原题 ID：`q2621`
 
@@ -11714,13 +11368,13 @@ Vue 3 将插槽作为函数按需调用。子组件在渲染时执行插槽，�
 
 **回答框架**：
 
-封装私有变量/模块模式：用 IIFE 或闭包暴露有限接口，隐藏内部状态。回调与事件处理：保存创建时的上下文，如循环中绑定索引。函数工厂/柯里化：预设部分参数。防抖节流：闭包保存 timer 和上次执行时间。React Hooks 中 useState/useEffect 依赖闭包捕获渲染时的 props/state。全局变量引用闭包，闭包又引用大 DOM/大数组。
+以计数器演示局部绑定的保留，再沿全局对象、监听器、定时器和缓存分析可达性与清理。
 
 **参考回答**：
 
 - 闭包是函数与其定义时词法环境的组合，让函数能访问外部变量；
 - 常用于封装私有状态、回调、柯里化等；
-- 当闭包长期持有大对象且无法被回收时会造成内存泄漏。
+- 当长寿命闭包继续持有已不需要的对象时，可能导致内存泄漏。
 
 闭包（Closure）本质是一个函数加上它被创建时所处的词法环境（Lexical Environment）。
 
@@ -11748,122 +11402,112 @@ c() // 2
 2. 回调与事件处理：保存创建时的上下文，如循环中绑定索引。
 3. 函数工厂/柯里化：预设部分参数。
 4. 防抖节流：闭包保存 timer 和上次执行时间。
-5. React Hooks 中 useState/useEffect 依赖闭包捕获渲染时的 props/state。 内存泄漏产生方式：闭包本身不是泄漏，而是闭包长期持有不再需要的大对象，且闭包自身被全局或长生命周期对象引用，导致这些对象无法被 GC。常见操作： - 全局变量引用闭包，闭包又引用大 DOM/大数组。 - 事件监听器未移除，回调闭包持有组件或 DOM。 - 定时器 setInterval 未 clear，回调闭包一直存活。 - 循环中创建闭包并挂到 DOM 或全局，导致整条作用域链无法释放。 - 缓存未设上限，闭包持有缓存对象不断增长。 避免：及时移除监听、清除定时器、避免不必要的全局引用、按需使用 WeakMap（只弱引用键，键仍可达时不能指望值自动释放）、将大对象置 null 断开引用。
+5. React Hooks 中 useState/useEffect 依赖闭包捕获渲染时的 props/state。 内存泄漏产生方式：闭包本身不是泄漏，而是闭包长期持有不再需要的大对象，且闭包自身被全局或长生命周期对象引用，导致这些对象无法被 GC。常见操作： - 全局变量引用闭包，闭包又引用大 DOM/大数组。 - 事件监听器未移除，回调闭包持有组件或 DOM。 - 定时器 setInterval 未 clear，回调闭包一直存活。 - 循环中创建闭包并挂到仍可达的 DOM 或全局，可能持续保留实际用到的外部数据。 - 缓存未设上限，闭包持有缓存对象不断增长。 避免：及时移除监听、清除定时器、避免不必要的全局引用、按需使用 WeakMap（只弱引用键，键仍可达时不能指望值自动释放）、将大对象置 null 断开引用。
 
 **常见追问**：某个闭包长期持有大对象时，如何从堆快照判断是正常引用还是泄漏？
 
 ---
 
-## 363. 不同屏幕的大小适配是怎么做的？
+## 362. 页面布局尺寸一样，为什么高密度屏上的图片和 Canvas 仍可能模糊？
 
 > 原题 ID：`q2629`
 
 **高频程度**：★★★
 
-**考察点**：CSS px 与物理像素的关系、DPR、相对长度单位、响应式布局和高密度资源适配。
+**考察点**：分离 CSS 布局尺寸、位图候选资源和 Canvas 绘图缓冲区的像素密度。
 
 **回答框架**：
 
-先区分布局空间、CSS 像素与设备像素，再介绍弹性布局、断点、容器查询、字体和图片适配，最后验证安全区及无障碍场景。
+固定同一 CSS 尺寸，比较不同 DPR 所需的资源分辨率，说明画布坐标缩放和重绘成本。
 
 **参考回答**：
 
-屏幕适配要分别处理可用布局空间、像素密度和用户字体设置。Web 页面通常采用弹性布局、响应式断点和分辨率适配相结合的方式。
+先固定布局尺寸。一个宽 100 CSS px 的图标，在设备像素比为 2 时通常需要约 200 个横向设备像素来显示。把一张 100 像素宽的位图放大填充这块区域，可能丢失细节。
 
-**先区分单位**
+固定展示宽度可以给 img 提供 1x、2x 等不同密度的 srcset 候选。展示宽度随布局变化时，可用宽度描述符和 sizes 告诉浏览器预期显示宽度，由浏览器选择资源。简单矢量图形还可用 SVG。
 
-- CSS `px` 是 CSS 像素，与设备物理像素不一定一一对应。`devicePixelRatio` 表示物理像素分辨率与 CSS 像素分辨率的比值，页面缩放也可能改变它。
-- `rem` 相对根元素字号，`em` 通常相对当前元素字号，用于设置自身 `font-size` 时参照父级继承字号。`1vw` 对应视口宽度的 1%。
-- 原生 Android 常用 `dp` 表示布局尺寸、`sp` 表示字号，iOS 使用点（pt）作为逻辑坐标单位，由系统映射到设备像素。
+Canvas 的 CSS 展示大小和绘图缓冲尺寸要分别设置。下面假定画布无边框，宽高是正数，绘图坐标以 CSS 像素为单位。
 
-**Web 实现思路**
-
-1. 移动端配置 `<meta name="viewport" content="width=device-width, initial-scale=1">`，保留用户缩放能力。
-2. 使用 Flexbox、Grid、百分比和最大宽度实现弹性布局，按内容所需空间设置媒体查询断点。
-3. 组件依赖所在容器宽度时使用容器查询。字号可用 `clamp()` 设置上下限。
-4. 图片通过 `srcset`、`sizes` 或 SVG 适配不同显示尺寸与密度。Canvas 可按 DPR 调整绘图缓冲区分辨率。
-5. 使用 `env(safe-area-inset-*)` 为安全区留出空间，并测试横竖屏、窄窗口和大字号场景。
-
-```css
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
-  gap: 1rem;
+```js
+function resize(canvas, w, h) {
+  const ratio = window.devicePixelRatio || 1
+  canvas.style.width = w + 'px'
+  canvas.style.height = h + 'px'
+  canvas.width = Math.max(1, Math.round(w * ratio))
+  canvas.height = Math.max(1, Math.round(h * ratio))
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0)
+  return ctx
 }
-.title { font-size: clamp(1.25rem, 1rem + 1vw, 2rem); }
-.footer { padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px)); }
 ```
 
-一般交互页面应允许内容换行和布局重排，避免仅按设计稿宽度整体缩放，导致文字过小或操作区域难以使用。
+当布局大小或像素比改变时重新设置并重绘。改写缓冲尺寸会清空画布和绘图状态。像素比从 1 增至 2 时，同样展示面积需要约四倍像素，需评估大画布的内存与绘制开销。
 
-**常见追问**：DPR 为 2 时，为什么宽度为 100 CSS px 的元素仍按 100px 参与布局？媒体查询和容器查询分别适合解决什么问题？
+**常见追问**：窗口移到另一台显示器后，元素的 CSS 宽度没变，哪些绘图参数仍可能需要更新？
 
 ---
 
-## 364. rem font-size 是怎么算出来的？
+## 363. 把根字号设为 62.5% 后，1rem 一定等于 10px 吗？修改浏览器默认字号会怎样？
 
 > 原题 ID：`q2630`
 
 **高频程度**：★★★
 
-**考察点**：区分普通 rem 长度和根元素自身 font-size 的计算基准。
+**考察点**：根字号百分比的计算基准和浏览器默认字号对整套排版比例的影响。
 
 **回答框架**：
 
-区分普通 rem 长度和根元素自身 font-size 的计算基准。
+区分初始字号和根元素计算字号，用两组默认值换算同样的 rem，再与写死像素值比较。
 
 **参考回答**：
 
-一般元素的 1rem 等于文档根元素的计算字号。假设 html 的计算字号为 20px，那么 1.5rem 等于 30px，中间父元素字号不会造成连乘。
+`rem` 取决于根元素的计算字号。根元素自身的 font-size 若以百分比或 rem 表示，则在没有父级字号时按初始字号计算，避免自引用。
 
-根元素自身的 font-size 若使用 rem，按初始字号计算，避免自引用。假设初始字号 16px，html 设置 font-size:1.25rem 后计算为 20px，其他元素再以 20px 为 1rem。声明有效。
+- 初始字号 16px 时，`html { font-size: 62.5%; }` 得到根字号 10px，`1.6rem` 等于 16px。
+- 初始字号 20px 时，同一规则得到根字号 12.5px，`1.6rem` 等于 20px。
+- 若把根字号直接写成 10px，就失去了这层随初始字号调整的比例关系。页面整体缩放是另一种机制。
 
-根字号取 62.5% 是为了在初始字号 16px 时让 1rem 约为 10px。用户可以改变默认字号，不能写死这一换算。响应式页面可保留默认字号，用 rem 表达文字与间距，结合媒体查询或带上下限的 clamp() 做调整，并验证放大文本时仍可阅读。
+排查时可先看浏览器的默认字号设置，再读 `getComputedStyle(document.documentElement).fontSize` 和最终元素字号。不要把 1rem 固定换算成 10px。
 
 **常见追问**：若用户把初始字号改为 20px，根元素 font-size:1.2rem 和子元素 1.5rem 分别是多少？
 
 ---
 
-## 365. PC页面的重绘和回流的区别？
+## 364. 循环里反复写入宽度再读 offsetWidth 为什么会慢？如何改写并验证？
 
 > 原题 ID：`q2631`
 
 **高频程度**：★★★
 
-**考察点**：布局失效与实际执行布局的区别、重绘与合成的关系、强制同步布局和布局抖动的形成条件。
+**考察点**：区分布局失效、同步布局和绘制，判断批量读写是否会改变测量结果。
 
 **回答框架**：
 
-对照渲染流水线解释布局、绘制和合成，列举触发场景，再分析强制同步布局、读写分离及图层优化的成本。
+说明浏览器何时必须返回最新几何值，按测量目标改写循环，最后比较两次性能记录。
 
 **参考回答**：
 
-回流（Layout/Reflow）负责重新计算盒子的位置和尺寸，重绘（Paint/Repaint）负责更新需要绘制的视觉内容。两者属于浏览器渲染流程中的不同阶段。
+改变宽度可能使布局失效。浏览器通常能合并多次修改，但脚本紧接着读取 `offsetWidth` 时，浏览器可能必须先更新样式和布局，才能返回最新宽度。反复写入再读取会打断合并，导致同一帧内多次同步布局。连续读取而布局未变时可以复用已有结果，读取也不要求先把像素画到屏幕上。
 
-常见渲染流程可概括为样式计算、布局、绘制与栅格化、合成。浏览器会根据变化范围跳过不必要的阶段。
-
-- **回流**：修改宽高、边距、字体大小，增删影响布局的节点，或切换 `display: none` 等，都可能使布局失效，并影响邻近元素。
-- **重绘**：修改文字颜色、背景色、阴影等通常只需要更新绘制内容，不必重新计算几何布局。
-- **合成**：在满足合成条件时，`transform`、`opacity` 动画可能直接复用已有图层，跳过布局和重绘。
-
-布局变化通常会伴随后续绘制，但浏览器可能复用已有绘制结果或发现几何结果未变，因此不宜断言每次布局都必然重新绘制全部内容。
-
-**强制同步布局**
+假设各盒子互不影响，要记录它们改宽后的实际宽度，可把交替读写改成两批操作。
 
 ```js
-box.style.width = '300px';
-const width = box.offsetWidth;
+function measure(boxes) {
+  const nodes = Array.from(boxes)
+  for (const box of nodes) box.style.width = '300px'
+  return nodes.map(box => box.offsetWidth)
+}
 ```
 
-如果前面的写入使布局失效，浏览器为了返回最新宽度，可能被迫立即计算布局。布局仍有效时，读取 `offsetWidth`、`scrollHeight` 等通常可使用已有结果。`getComputedStyle()` 是否触发布局还取决于读取的属性和页面状态。
+批量写后的首次读取仍可能触发布局。若需要修改前的值，就先批量读取。若盒子在同一弹性容器中相互挤压，全部改完后量到的宽度可能与逐步修改时不同，需先确认业务要哪一组值。
 
-优化时尽量集中读取、集中写入，避免循环内反复交替读写。动画优先考虑合成友好的属性，并用开发者工具验证。滥用 `will-change` 或强制提升图层会增加内存和合成开销。
+在相同初始尺寸、节点数和页面状态下，分别录制原循环和改写后的 Performance 轨迹。对比脚本中 Layout 的次数、总耗时和调用位置，同时核对返回值。把原循环整体放进一次动画帧回调，仍可能保留同样的读写交替。
 
-**常见追问**：为什么连续读取多次 `offsetWidth` 不一定发生多次回流，而循环中交替修改宽度和读取宽度可能很慢？如何验证动画是否只经过合成？
+**常见追问**：写入 width 为 300px 后，为什么 offsetWidth 有时并不等于 300？
 
 ---
 
-## 366. 父元素设置 opacity 后，为什么子元素不能通过 opacity: 1 恢复不透明？
+## 365. 父元素设置 opacity 后，为什么子元素不能通过 opacity: 1 恢复不透明？
 
 > 原题 ID：`q2632`
 
@@ -11909,7 +11553,7 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 ---
 
-## 367. 路由 的懒加载原理？
+## 366. 路由 的懒加载原理？
 
 > 原题 ID：`q2671`
 
@@ -11923,13 +11567,13 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 **参考回答**：
 
-路由懒加载的本质是把路由组件从主包中拆出，通过动态 import() 返回 Promise，在路由真正被访问时才异步加载并执行该模块，从而减小首屏体积、加快首屏渲染。
+路由懒加载的本质是把路由组件从主包中拆出，通过动态 import() 返回 Promise，到需要路由组件时按需加载并执行该模块，有机会减小首屏体积。
 
 原理可以拆成三层：
 
 1) 打包层：Webpack/Vite/Rollup 遇到 import('./views/Home.vue') 这种动态导入语法，通常会建立异步分包边界，是否独立成文件受共享依赖和构建配置影响。Webpack 浏览器构建常通过 script 加载并以 JSONP 风格注册 chunk，与跨域 API 取数的 JSONP 用途不同。Vite 开发时按需转换 ESM，生产构建后通常由动态 import 加载分包。
 2) 路由层：以 Vue Router 为例，路由配置里 component 可以是一个返回 Promise 的函数： { path: '/home', component: () => import('./views/Home.vue') } 路由匹配到该路径时，Router 调用这个函数拿到 Promise，等 resolve 出组件定义后再渲染。React.lazy 可搭配 Suspense，加载函数需返回解析为含 default 组件的模块对象的 Promise。
-3) 运行时层：首次访问会触发网络请求，因此需要 loading 态（Suspense fallback、路由守卫里 NProgress）和失败重试；加载完成后模块被缓存，再次访问不再请求。
+3) 运行时层：首次访问未预取或缓存的分包通常会触发网络请求，因此需要 loading 态（Suspense fallback、路由守卫里 NProgress）和失败重试；同一文档内再次访问通常可复用已加载的模块。整页刷新后还要看 HTTP 缓存和资源 URL。
 
 通俗类比：主包像一家总店，把所有商品都摆在门口；懒加载像把冷门商品放到仓库，顾客点单（访问路由）时才去仓库取，门口就宽敞了，进店（首屏）更快。
 
@@ -11941,7 +11585,7 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 ---
 
-## 368. 文字的大小，基础的能力都有了，那业务方希望说我希望边框是曲线的边框，这时候你应该怎么办？
+## 367. 文字组件需要曲线边框时，怎样区分描边、沿路径排字和异形区域内换行？
 
 > 原题 ID：`q2683`
 
@@ -11951,37 +11595,23 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 **回答框架**：
 
-纯展示、静态：SVG 最省事，path + textPath + stroke，还能被 CSS 控制。动态、大量、需要像素级控制：Canvas Path2D，注意 devicePixelRatio 缩放避免模糊。原生 App：直接用平台 API（iOS CAShapeLayer + UIBezierPath，Android Path + Canvas.drawTextOnPath）。只是圆角卡片：CSS border-radius 足够，别过度设计。
+先确认文字与边界的关系，再分别选择圆角、路径描边、曲线基线或逐行求交方案。
 
 **参考回答**：
 
-文字渲染能力已具备后，业务要圆角/曲线边框，本质是把「矩形裁剪+绘制」升级为「任意路径裁剪+描边」，用 Canvas 的 Path/Path2D、CSS border-radius、或 SVG path 实现，核心是路径（Path）而非矩形。
+先确认产品要求是边框弯曲、文字基线弯曲，还是文字在异形容器内分行。
 
-先明确问题：原来的文字能力通常基于「矩形区域」做排版和绘制，比如 Canvas 的 fillText 配合矩形 clip，或 DOM 里一个 div 加 border。业务要「曲线边框」，其实是两个诉求：
+1. 仅圆角边框可用 CSS 的 `border-radius`，内容保持普通排版。任意轮廓可在 SVG 中绘制 path 并设置 stroke，或在 Canvas 中用 Path2D 描边。
+2. 需要文字沿曲线排列时，SVG 的 `<textPath>` 可以引用基线路径。Canvas 需按弧长定位文字并沿切线方向旋转，注意连字、字距和复杂文字的塑形，不能简单拆成单个 UTF-16 单元。
+3. 需要正文在异形边界内分行时，按各行所占的垂直范围计算轮廓内的可用横向区间，扣除内边距和描边后测宽、断行。凹形轮廓一行可能有多个区间。单纯 clip 会截掉超出的部分，无法自动换行。
 
-1) 边框本身是曲线（圆角、椭圆、贝塞尔曲线、异形）；
-2) 内容（文字）要贴合这个曲线区域，不能溢出。
-
-通俗类比：原来是在一张方形纸上写字并画方框；现在业务要一张「圆形/花瓣形」的卡片，字要写在里面，边也要沿着曲线画。 实现分三层：
-
-1) 简单圆角：CSS 的 border-radius 就能做，DOM 场景直接加 border-radius: 20px 或 50%，后者在边框盒等宽高时才是圆形，否则为椭圆。Canvas 场景用 ctx.roundRect(x,y,w,h,r)，旧版 WebView 缺少 roundRect 时用 arcTo 画圆角矩形，再 clip 后 fillText。
-2) 任意曲线：用路径描述。Canvas 用 Path2D + moveTo/lineTo/quadraticCurveTo/bezierCurveTo/arc 构造路径，ctx.clip(path) 做裁剪，ctx.stroke(path) 描边；SVG 用 <path d="M... C..."> 配合 stroke；WebGL/原生渲染则把路径转成三角形或 SDF。
-3) 文字贴合曲线：如果只是裁剪，文字会被切掉，体验差。更好的是沿路径排版（text on path），Canvas 没有原生 API，需要自己算：把路径离散成点，按弧长逐字定位并旋转每个字的角度；SVG 有 <textPath> 原生支持；iOS/Android 原生也有沿路径绘制文字的 API。
-
-选型建议：
-
-- 纯展示、静态：SVG 最省事，path + textPath + stroke，还能被 CSS 控制。
-- 动态、大量、需要像素级控制：Canvas Path2D，注意 devicePixelRatio 缩放避免模糊。
-- 原生 App：直接用平台 API（iOS CAShapeLayer + UIBezierPath，Android Path + Canvas.drawTextOnPath）。
-- 只是圆角卡片：CSS border-radius 足够，别过度设计。 关键点：边框曲线和文字区域要共用同一条路径，保证描边和裁剪一致，否则会出现边框和内容错位。
-
-沿曲线路径排字时，路径是文字基线。若要在异形区域内分行排版，需按每行高度求轮廓交点，扣除内边距后在可用区间里测宽、断行。textPath 和 clip 都不会自动完成这项布局。
+边框、裁剪路径和文字基线可以从相同几何参数推导，通常要留出不同的间距，不能强制让三者完全重合。
 
 **常见追问**：组件允许配置圆角时，怎样区分容器边框、文字描边和圆形裁剪？
 
 ---
 
-## 369. 如何实现前端列表项的上下拖拽排序，并保持视图与数据顺序一致？
+## 368. 如何实现前端列表项的上下拖拽排序，并保持视图与数据顺序一致？
 
 > 原题 ID：`q2697`
 
@@ -12013,7 +11643,7 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 ---
 
-## 370. 什么业务场景下，会用到错误边界，它用在哪个地方会比较好？
+## 369. 什么业务场景下，会用到错误边界，它用在哪个地方会比较好？
 
 > 原题 ID：`q2714`
 
@@ -12023,13 +11653,13 @@ opacity 不是“给元素刷一层透明漆”，而是对元素及其所有后
 
 **回答框架**：
 
-路由级/页面级兜底：每个路由页面外包一层错误边界，某个页面代码出错时只显示该页面的错误 UI，导航和其他页面仍可用。独立功能模块：如仪表盘中的某个图表、推荐位、评论区、广告位，单个模块崩溃不影响主内容。第三方/低可信组件：嵌入外部 SDK、富文本渲染、插件化组件时，隔离不可控错误。微前端或动态加载模块：子应用加载或渲染失败时，主应用可降级展示。
+按路由或独立功能划定降级范围，分别说明子树渲染错误、普通异步错误和过渡动作错误，再配置上报与重试。
 
 **参考回答**：
 
 错误边界用于捕获 React 组件树渲染、生命周期和构造函数中的 JS 错误，防止整棵组件树崩溃，适合放在路由级、页面级或独立功能模块外层做兜底。
 
-错误边界（Error Boundary）是 React 16 引入的组件，本质是一个实现了 static getDerivedStateFromError 或 componentDidCatch 的类组件。它只能捕获其子组件树在渲染阶段、生命周期方法以及构造函数中抛出的错误，不能捕获事件处理、异步代码（setTimeout/Promise）、服务端渲染、错误边界自身抛出的错误。
+错误边界（Error Boundary）是 React 16 引入的组件，本质是一个实现了 static getDerivedStateFromError 或 componentDidCatch 的类组件。它只能捕获其子组件树在渲染阶段、生命周期方法以及构造函数中抛出的错误，通常不能直接捕获事件处理器、独立定时器或 Promise 回调、服务端渲染以及边界自身抛出的错误。React 19 中由 useTransition 返回的 startTransition 启动的 Action 抛错时，可交给最近的错误边界。
 
 通俗类比：错误边界像一栋楼里的“防火分区”。某个房间着火（子组件报错），防火门把火挡在局部，不让整栋楼塌掉；同时可以展示一个“该区域暂时不可用”的提示，而不是白屏。 典型业务场景：
 
@@ -12074,7 +11704,7 @@ getDerivedStateFromError 纯粹地计算回退状态，componentDidCatch 用于�
 
 ---
 
-## 371. 自定义的hooks多吗？平时常用 hooks？
+## 370. 自定义的hooks多吗？平时常用 hooks？
 
 > 原题 ID：`q2718`
 
@@ -12090,7 +11720,7 @@ getDerivedStateFromError 纯粹地计算回退状态，componentDidCatch 用于�
 
 自定义 Hook 是把可复用状态逻辑抽成 useXxx 函数，常用如 useRequest/useLocalStorage/useDebounce/useToggle/usePagination 等，数量按项目复杂度而定，核心是逻辑复用而非 UI 复用。
 
-自定义 Hook 本质是一个以 use 开头、内部调用其他 Hook 的普通函数，它把组件里的状态逻辑（state + effect + 副作用）抽离出来，让多个组件共享同一套逻辑，但不共享状态实例——每次调用都会创建独立的状态。 为什么需要：React 官方推崇 Hooks 的初衷之一就是替代 HOC/render props 做逻辑复用。
+自定义 Hook 本质是一个以 use 开头、内部调用其他 Hook 的普通函数，它把组件里的状态逻辑（state + effect + 副作用）抽离出来，让多个组件共享同一套逻辑，不同组件或不同调用位置的本地状态彼此独立。同一实例同一调用位置在重新渲染时会保留自己的状态。订阅同一外部存储仍可共享数据。 为什么需要：React 官方推崇 Hooks 的初衷之一就是替代 HOC/render props 做逻辑复用。
 
 HOC 会造成 props 命名冲突和嵌套地狱，render props 会造成回调嵌套，而自定义 Hook 是普通函数的组合，没有额外组件层级，类型推导也更好。 常用场景举例：
 
@@ -12106,11 +11736,24 @@ HOC 会造成 props 命名冲突和嵌套地狱，render props 会造成回调�
 
 优先按职责和复用需求拆分。请求缓存和重试可先评估 TanStack Query 或 ahooks 的 useRequest，再用业务 Hook 封装项目的参数、权限和错误展示规则。
 
+例如下面的 Hook 接收输入值和延迟，返回防抖后的当前值。输入变化或组件卸载时会清理旧定时器。
+
+```js
+function useDebouncedValue(value, ms) {
+  const [result, setResult] = useState(() => value)
+  useEffect(() => {
+    const timer = setTimeout(() => setResult(() => value), ms)
+    return () => clearTimeout(timer)
+  }, [value, ms])
+  return result
+}
+```
+
 **常见追问**：两个组件调用同一个自定义 Hook 时，它们默认共享哪些逻辑和状态？
 
 ---
 
-## 372. 定义 多个 reducers ， reducers是一个什么概念？
+## 371. Redux 中多个 reducer 如何拆分状态？如何在更新一个切片时保留其他切片的引用？
 
 > 原题 ID：`q2769`
 
@@ -12120,23 +11763,32 @@ HOC 会造成 props 命名冲突和嵌套地狱，render props 会造成回调�
 
 **回答框架**：
 
-在 Redux 等状态管理库中，reducer 是一个形如 (state, action) => newState 的纯函数；它根据 action 的类型决定如何更新 state，变化时返回更新后的状态，不直接修改原对象，未变化时通常返回原引用；当应用复杂时，通常按功能模块拆分多个 reducer，每个 reducer 独立管理 state 树的一部分，最后通过 combineReducers 合并成一个根 reducer；例如，一个 Todo 应用可以有 todosReducer 管理列表，filterReducer 管理过滤条件；每个 reducer 只关心自己那部分状态，action 会被广播到所有 reducer，但只有匹配的 reducer 会响应；这种设计遵循单一职责原则，便于维护和测试
+明确初始状态、未知 action 与纯函数约束，用两个切片演示引用复用，再说明 Immer 草稿。
 
 **参考回答**：
 
-Reducers 是纯函数，接收当前状态和 action，返回新状态，用于描述状态如何根据 action 变化。
+Reducer 描述从当前状态和 action 到下一状态的纯函数。它应为 undefined 状态提供初始值，不直接修改原状态，不在计算中发请求。处理不相关的 action 时通常返回原引用。
 
-在 Redux 等状态管理库中，reducer 是一个形如 (state, action) => newState 的纯函数。它根据 action 的类型决定如何更新 state，变化时返回更新后的状态，不直接修改原对象，未变化时通常返回原引用。当应用复杂时，通常按功能模块拆分多个 reducer，每个 reducer 独立管理 state 树的一部分，最后通过 combineReducers 合并成一个根 reducer。
+```js
+function todos(state = [], action) {
+  if (action.type !== 'todo/added') return state
+  return [...state, action.payload]
+}
 
-例如，一个 Todo 应用可以有 todosReducer 管理列表，filterReducer 管理过滤条件。每个 reducer 只关心自己那部分状态，action 会被广播到所有 reducer，但只有匹配的 reducer 会响应。这种设计遵循单一职责原则，便于维护和测试。
+function filter(state = 'all', action) {
+  return action.type === 'filter/set' ? action.payload : state
+}
+```
 
-Redux Toolkit 的 createSlice 内部使用 Immer，允许在 case reducer 中写 draft.count++。修改针对草稿，Immer 据此生成不可变更新，不能把这种写法直接搬到普通 reducer 的原始 state 上。
+用 `combineReducers({ todos, filter })` 组织后，两个切片都接收同一个 action。新增待办时，todos 返回新数组，filter 可保持原值。若键集合和切片引用均不变，根状态可以沿用原对象。同一业务事件也可以由多个切片同时处理。
 
-**常见追问**：为什么 combineReducers 可以复用原状态引用？多个切片如何响应同一个 action？createSlice 中修改草稿与直接修改原 state 有什么区别？
+Redux Toolkit 的 createSlice 允许在 case reducer 里修改 Immer 草稿，由 Immer 计算不可变更新。把同样的写法直接用于普通 reducer 的原始 state 会破坏引用比较。
+
+**常见追问**：如果某个 reducer 对无关 action 也返回浅拷贝，根状态引用和组件的选择结果会发生什么变化？
 
 ---
 
-## 373. formdata 的格式？
+## 372. formdata 的格式？
 
 > 原题 ID：`q2772`
 
@@ -12187,57 +11839,46 @@ OK
 
 发送 `FormData` 时不要手动设置缺少 boundary 的 `Content-Type`，否则浏览器无法自动补齐匹配的请求头，服务端可能无法解析。
 
+浏览器可将 File 交给 FormData.append，再作为请求体发送，让浏览器生成 multipart 的边界。服务端在读取时限制总字节与单文件大小，校验真实类型并隔离存储。大文件按上传会话、分片编号和校验值实现幂等续传，提交前核对所有分片并清理过期会话。
+
 **常见追问**：为什么手动设置 `Content-Type: multipart/form-data` 可能导致上传失败？`append` 与 `set` 在处理同名字段时有什么区别？
 
 ---
 
-## 374. Promise 为什么要区分 pending、fulfilled 和 rejected 状态？
+## 373. 对同一个 Promise 连续调用三次 then，第一次回调抛错会影响其余两次的分支和执行顺序吗？
 
 > 原题 ID：`q2776`
 
 **高频程度**：★★★
 
-**考察点**：Promise 状态的单向转换规则，以及状态如何决定 then 回调的登记和执行分支。
+**考察点**：区分源 Promise 的状态、多个独立反应及各自派生的拒绝传播。
 
 **回答框架**：
 
-Promise 是一个状态机，内部状态只有三种：pending（待定）、fulfilled（成功）、rejected（失败）；pending 时 then 注册的回调不会执行，只是被挂起；一旦状态变成 fulfilled 或 rejected，就会分别触发 onFulfilled 或 onRejected；为什么要区分？因为异步操作的结果天然有两种：正常返回值和抛出的错误；如果不区分，调用方就没法知道这次异步到底成功了还是失败了，只能自己判断返回值，容易把错误当数据；区分状态后，then 的第二个参数或 catch 就能专门处理失败，形成“成功走一条路、失败走另一条路”的分支
+标出敲定前后的订阅与微任务顺序，区分源 Promise 和 then 返回值，追踪异常进入哪条链。
 
 **参考回答**：
 
-Promise 的 then 里区分状态，是为了让回调只在 Promise 真正敲定（fulfilled 或 rejected）后执行，并保证同一个 Promise 的后续 then 能按状态走成功或失败分支，从而把异步结果和错误处理解耦。
-
-Promise 是一个状态机，内部状态只有三种：pending（待定）、fulfilled（成功）、rejected（失败）。pending 时 then 注册的回调不会执行，只是被挂起；一旦状态变成 fulfilled 或 rejected，就会分别触发 onFulfilled 或 onRejected。
-
-为什么要区分？因为异步操作的结果天然有两种：正常返回值和抛出的错误。如果不区分，调用方就没法知道这次异步到底成功了还是失败了，只能自己判断返回值，容易把错误当数据。区分状态后，then 的第二个参数或 catch 就能专门处理失败，形成“成功走一条路、失败走另一条路”的分支。
-
-通俗类比：Promise 像外卖订单。
-
-- 下单后是 pending；
-- 骑手送到是 fulfilled，你可以开心吃饭；
-- 商家做不了/骑手摔了是 rejected，你就得走退款或投诉流程。
-
-then 里的两个回调就像“收到餐怎么办”和“出问题怎么办”，状态决定了走哪个。 另外，状态一旦从 pending 变成 fulfilled 或 rejected，就不可逆，后续再调用 resolve/reject 都会被忽略。对一次 then 注册的两个回调，只有匹配状态的分支可能执行，且最多一次。不同的 then 注册可以分别响应同一结果。
+对同一个 Promise 可以注册多个 then。等待期间，各次订阅先保存反应记录。敲定后只为匹配状态的一侧安排反应。已经敲定后再订阅也会异步运行。每个 then 返回独立的新 Promise。
 
 ```js
-const p = new Promise((resolve, reject) => {
-  setTimeout(() => resolve(1), 1000)
-})
-p.then(
-  value => console.log('成功', value),
-  error => console.log('失败', error)
-)
+let finish
+const p = new Promise(resolve => { finish = resolve })
+const a = p.then(() => { throw new Error('A') })
+p.then(value => console.log('B', value), () => console.log('失败'))
+finish(7)
+p.then(value => console.log('C', value))
+a.catch(error => console.log(error.message))
+console.log('同步')
 ```
 
-定时器执行后走成功分支。若改成 reject(new Error('x'))，则走失败分支。fetch 收到 HTTP 404 仍可能 fulfilled，业务代码需要检查 res.ok。
+浏览器中的输出依次为“同步”、B 7、C 7、A。finish 时先给前两次订阅安排成功反应，随后第三次订阅排到队尾。第一条回调抛错时拒绝的是 a，处理它的 catch 此时才入队。p 已兑现，其他订阅仍接收 7，第二条订阅的失败回调不会执行。
 
-这也说明状态区分的是 Promise 本身的敲定，不是业务成功失败。
-
-**常见追问**：调用 resolve 传入一个尚未完成的 thenable，为什么回调不会立即执行？
+**常见追问**：若将后两次 p.then 改成在 a 上串联的两个 then，异常将如何传播？
 
 ---
 
-## 375. 假设我的 promise 里面全部都是同步代码，promise里面没有做任何异步，不写 pending 是不是也可以？
+## 374. 假设我的 promise 里面全部都是同步代码，promise里面没有做任何异步，不写 pending 是不是也可以？
 
 > 原题 ID：`q2777`
 
@@ -12285,7 +11926,7 @@ console.log('D');
 
 ---
 
-## 376. 750px 设计稿如何配置 rem 自动换算，并限制大屏与小屏字号？
+## 375. 750px 设计稿如何配置 rem 自动换算，并限制大屏与小屏字号？
 
 > 原题 ID：`q2795`
 
@@ -12322,7 +11963,7 @@ rem（root em）是 CSS 中相对于根元素 <html> 的 font-size 计算的长�
 
 ---
 
-## 377. 对服务端渲染原理了解吗，比如是怎么实现服务端渲染的？
+## 376. 对服务端渲染原理了解吗，比如是怎么实现服务端渲染的？
 
 > 原题 ID：`q2798`
 
@@ -12332,11 +11973,11 @@ rem（root em）是 CSS 中相对于根元素 <html> 的 font-size 计算的长�
 
 **回答框架**：
 
-服务端按请求创建独立的应用、路由与状态容器，避免跨请求污染，再匹配页面组件。服务端执行组件渲染逻辑，可能先请求数据（如调用 API、查数据库），把数据注入组件。使用框架的服务端渲染 API 把组件树渲染为 HTML 字符串或流，例如 React 的 renderToString/renderToPipeableStream，Vue 的 renderToString。把 HTML 字符串、页面初始数据（如 window.__INITIAL_STATE__）和客户端 bundle 的 script 标签组合成响应返回。只序列化可公开的数据，嵌入 script 时使用适配该上下文的安全序列化器，至少把 JSON 中的 < 转义为字面量 `\u003c`，防止提前闭合标签。浏览器解析 HTML，立即展示首屏；同时下载并执行 JS。客户端框架用同一份组件树和初始数据执行 hydration，复用服务端 DOM，绑定事件，接管后续路由和交互。React 18+ 在 Node 上可用 renderToPipeableStream 配合客户端 hydrateRoot，Vue 3 客户端用 createSSRApp 创建应用并挂载水合。
+说明按请求隔离、取数、HTML 字符串或流、状态安全传递与客户端水合。对照首屏渲染收益和服务器响应成本。
 
 **参考回答**：
 
-服务端渲染（SSR）是在服务器上把页面渲染成完整 HTML 返回给浏览器，浏览器先展示内容再 hydration 接管交互，核心是让首屏更快、更利于 SEO。
+服务端渲染（SSR）是在服务器上把页面渲染成 HTML 字符串或流返回给浏览器。首屏可能更早出现，也需权衡服务端计算、传输和客户端水合成本。
 
 服务端渲染（Server-Side Rendering，SSR）指的是：用户请求页面时，由服务端执行页面渲染逻辑，生成包含真实内容的 HTML 字符串，直接返回给浏览器。浏览器收到后可以立刻解析并展示首屏内容，同时下载 JS，等 JS 加载并执行后，再通过 hydration（注水/激活）把服务端生成的静态 DOM 与前端框架的虚拟 DOM 关联起来，绑定事件、恢复状态，使页面变成可交互的 SPA。
 
@@ -12346,16 +11987,18 @@ rem（root em）是 CSS 中相对于根元素 <html> 的 font-size 计算的长�
 2. 服务端执行组件渲染逻辑，可能先请求数据（如调用 API、查数据库），把数据注入组件。
 3. 使用框架的服务端渲染 API 把组件树渲染为 HTML 字符串或流，例如 React 的 renderToString/renderToPipeableStream，Vue 的 renderToString。
 4. 把 HTML 字符串、页面初始数据（如 window.__INITIAL_STATE__）和客户端 bundle 的 script 标签组合成响应返回。只序列化可公开的数据，嵌入 script 时使用适配该上下文的安全序列化器，至少把 JSON 中的 < 转义为字面量 `\u003c`，防止提前闭合标签。
-5. 浏览器解析 HTML，立即展示首屏；同时下载并执行 JS。
+5. 浏览器解析 HTML，当关键样式等渲染条件就绪后展示首屏；同时下载并执行 JS。
 6. 客户端框架用同一份组件树和初始数据执行 hydration，复用服务端 DOM，绑定事件，接管后续路由和交互。React 18+ 在 Node 上可用 renderToPipeableStream 配合客户端 hydrateRoot，Vue 3 客户端用 createSSRApp 创建应用并挂载水合。 关键点：服务端和客户端必须渲染出结构一致的 DOM，否则会出现 hydration mismatch。数据获取通常要在服务端完成，并序列化给客户端，避免客户端二次请求导致闪烁。
 
-适用场景：首屏性能要求高、SEO 要求高、内容型页面（电商、新闻、官网、营销页）。不适用场景：后台管理系统、强交互且不关心 SEO 的应用，SSR 会增加服务器成本和复杂度。 现代方案还有 SSG（构建时生成静态 HTML）、ISR（增量静态再生）、流式 SSR（边渲染边返回，如 React 18 的 renderToPipeableStream、Vue 的流式渲染），以及 RSC（React Server Components）等，本质都是在“首屏速度、SEO、交互性、服务器成本”之间做权衡。
+适用场景：首屏性能要求高、SEO 要求高、内容型页面（电商、新闻、官网、营销页）。对于后台管理系统、强交互且不关心 SEO 的应用，SSR 会增加服务器成本和复杂度。 现代方案还有 SSG（构建时生成静态 HTML）、ISR（增量静态再生）、流式 SSR（边渲染边返回，如 React 18 的 renderToPipeableStream、Vue 的流式渲染），以及 RSC（React Server Components）等，本质都是在“首屏速度、SEO、交互性、服务器成本”之间做权衡。
+
+用 React 时可以由 Node 服务接入 React 的服务端渲染接口，浏览器再用 hydrateRoot 接管。需要路由、数据加载、缓存和构建约定时可选择 Next.js 等框架。首屏渲染要共享一致的数据快照，时区、随机值或浏览器专属 API 造成的首帧差异可能触发水合错误。
 
 **常见追问**：服务端生成的 HTML 与客户端首次渲染不一致时，如何排查水合异常？
 
 ---
 
-## 378. V8 是用什么语言写的，为什么要用？
+## 377. V8 是用什么语言写的，为什么要用？
 
 > 原题 ID：`q2802`
 
@@ -12389,7 +12032,7 @@ Chrome 和 Node.js 都使用 V8。Node.js 自身包含 JavaScript、C++ 等多�
 
 ---
 
-## 379. 如果有一个外部函数内部返回一个内部函数，内部函数引用了外部函数的变量，产生闭包，如果这个外部函数被调用 10 次，会产生多少个闭包呢？
+## 378. 如果有一个外部函数内部返回一个内部函数，内部函数引用了外部函数的变量，产生闭包，如果这个外部函数被调用 10 次，会产生多少个闭包呢？
 
 > 原题 ID：`q2806`
 
@@ -12422,7 +12065,7 @@ console.log(counters[0](), counters[0](), counters[1]()) // 1 2 1
 
 ---
 
-## 380. 说一下 useLayoutEffect 和 useEffect 的区别是什么？
+## 379. 说一下 useLayoutEffect 和 useEffect 的区别是什么？
 
 > 原题 ID：`q2808`
 
@@ -12432,7 +12075,7 @@ console.log(counters[0](), counters[0](), counters[1]()) // 1 2 1
 
 **回答框架**：
 
-useLayoutEffect：需要“先测量、后修改”以避免闪烁。例如根据元素尺寸动态调整位置/样式、tooltip 定位、滚动位置恢复、在渲染前同步更新 DOM。useEffect：绝大多数副作用，如数据请求、事件订阅、日志上报、定时器、与外部系统同步等，不需要阻塞绘制。
+两者均在客户端提交相关的 DOM 变更后运行。布局副作用适合必须在浏览器绘制前完成的测量和定位，普通副作用处理订阅等工作，不依赖固定的绘制先后。
 
 **参考回答**：
 
@@ -12447,7 +12090,7 @@ useLayoutEffect：需要“先测量、后修改”以避免闪烁。例如根�
 
 ---
 
-## 381. 对 useCallback、useMemo 这两个 hook 的理解，有什么样的区别，适合在什么场景下使用？
+## 380. 对 useCallback、useMemo 这两个 hook 的理解，有什么样的区别，适合在什么场景下使用？
 
 > 原题 ID：`q2815`
 
@@ -12509,7 +12152,7 @@ React 每次渲染都会重新执行函数组件，函数体内定义的变量�
 
 ---
 
-## 382. 在useEffect里想使用async/await怎么用？
+## 381. 在useEffect里想使用async/await怎么用？
 
 > 原题 ID：`q2826`
 
@@ -12554,7 +12197,7 @@ url 变化或卸载时，清理函数中止请求并使过期结果失效。也�
 
 ---
 
-## 383. 为什么静态内容要排在最前面？
+## 382. 静态资源要全部优先发送吗？缓存命中、首字节与首屏绘制分别受什么影响？
 
 > 原题 ID：`q2926`
 
@@ -12564,27 +12207,23 @@ url 变化或卸载时，清理函数中止请求并使过期结果失效。也�
 
 **回答框架**：
 
-CDN 与路由：公开静态文件可在进入动态业务链路前由边缘缓存处理。命中新鲜缓存可省去回源，协商缓存仍可能需要网络验证。关键渲染路径优先：匹配当前媒体的关键 CSS 通常阻塞渲染，宜尽早发现。同步经典脚本会阻塞 HTML 解析，可按依赖选择 defer 或 async。首图不阻塞 HTML 解析，但可能决定 LCP，应优先加载。HTTP 流式响应：权限等条件确认后可先发送稳定页面外壳和关键资源引用，再逐段输出动态区域。动态内容往往要查数据库、调 RPC、做鉴权、拼模板，耗时且不稳定。如果先等动态内容，静态资源也要排队，首字节和首屏都会被拖慢。
+拆分边缘缓存、HTML 首字节和浏览器关键资源发现时机，区分公共静态资源与个性化数据。
 
 **参考回答**：
 
-静态内容排在最前面，是为了让请求尽早命中缓存、尽早开始传输，避免被动态逻辑阻塞，从而降低首字节时间并提升整体加载速度。
-
-这里的“静态内容”通常指 HTML、CSS、JS、图片、字体等不依赖用户身份和实时数据、可被 CDN 或浏览器缓存的内容；“排在最前面”一般指在页面资源加载顺序、HTTP 响应生成顺序或服务端处理链路中，优先处理静态资源。 原理有三层：
+静态内容并非必须排在所有动态内容之前。要看优化的是请求处理、首字节时间还是首屏呈现。
 
 1. CDN 与路由：公开静态文件可在进入动态业务链路前由边缘缓存处理。命中新鲜缓存可省去回源，协商缓存仍可能需要网络验证。
 2. 关键渲染路径优先：匹配当前媒体的关键 CSS 通常阻塞渲染，宜尽早发现。同步经典脚本会阻塞 HTML 解析，可按依赖选择 defer 或 async。首图不阻塞 HTML 解析，但可能决定 LCP，应优先加载。
 3. HTTP 流式响应：权限等条件确认后可先发送稳定页面外壳和关键资源引用，再逐段输出动态区域。动态内容往往要查数据库、调 RPC、做鉴权、拼模板，耗时且不稳定。如果先等动态内容，静态资源也要排队，首字节和首屏都会被拖慢。
 
-通俗类比：去餐厅吃饭，先上凉菜和餐具（静态内容），再等现炒的热菜（动态内容）。如果非要等热菜做好才给餐具，顾客会干等很久。
-
-适用场景：SSR/同构渲染、CDN 边缘缓存、网关路由、Nginx 配置、前端资源加载优化。典型做法是静态资源走 CDN 并设长缓存，HTML 走短缓存或协商缓存，动态接口按需异步加载。
+版本化公共资源适合长期缓存。用户专属数据要按身份隔离，不能随公共页面外壳放入共享缓存。非首屏大图和脚本即便是静态文件，也应避免挤占关键资源带宽。
 
 **常见追问**：如果首屏包含用户专属数据，哪些内容仍能提前发送，哪些不能共享缓存？
 
 ---
 
-## 384. ReadableStream 的 reader 是怎么处理半截 JSON 的？
+## 383. ReadableStream 的 reader 是怎么处理半截 JSON 的？
 
 > 原题 ID：`q3124`
 
@@ -12594,7 +12233,7 @@ CDN 与路由：公开静态文件可在进入动态业务链路前由边缘缓�
 
 **回答框架**：
 
-分清字节解码、协议分帧和完整 JSON 的语法校验。
+按网络块、字符解码和应用消息三层说明残片如何保留，举例验证拆包、粘包和结束冲刷。
 
 **参考回答**：
 
@@ -12635,7 +12274,7 @@ async function readNDJSON(stream, onValue) {
 
 ---
 
-## 385. 什么是 SSE？
+## 384. 什么是 SSE？
 
 > 原题 ID：`q3128`
 
@@ -12685,7 +12324,7 @@ SSE 适合任务进度、通知、日志和文本流。原生 `EventSource` 不�
 
 ---
 
-## 386. buffer 管理：为什么要手动拼？
+## 385. buffer 管理：为什么要手动拼？
 
 > 原题 ID：`q3130`
 
@@ -12735,7 +12374,7 @@ const message = Buffer.concat(chunks, total);
 
 ---
 
-## 387. ReadableStream 怎么用？
+## 386. ReadableStream 怎么用？
 
 > 原题 ID：`q3132`
 
@@ -12796,7 +12435,7 @@ async function readTextStream(url, onText, signal) {
 
 ---
 
-## 388. 如何按页面组显示不同侧边栏，并在每个侧边栏内分组？
+## 387. 如何按页面组显示不同侧边栏，并在每个侧边栏内分组？
 
 > 原题 ID：`q3147`
 
@@ -12845,7 +12484,7 @@ const sidebarMap = {
 
 ---
 
-## 389. 性能优化后为什么还要再跑一次 Lighthouse 对比数据？
+## 388. 性能优化后为什么还要再跑一次 Lighthouse 对比数据？
 
 > 原题 ID：`q3153`
 
@@ -12884,7 +12523,7 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 ---
 
-## 390. 资源很大，如何尽快显示第一屏页面？
+## 389. 资源很大，如何尽快显示第一屏页面？
 
 > 原题 ID：`q3235`
 
@@ -12894,30 +12533,22 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 **回答框架**：
 
-减少关键资源数量与体积：首屏 HTML 内联关键 CSS（Critical CSS），其余 CSS 用 media/onload 异步加载；JS 加 defer/async 或放 body 末尾，避免阻塞解析；用 gzip/brotli 压缩。提前建立连接与预加载：只对少量确需提前连接的关键跨源域名做 preconnect，按瀑布图验证，其他可考虑 dns-prefetch，对关键字体、首图用 preload，对下一步路由用 prefetch。图片优化：首屏图用合适尺寸和 WebP/AVIF，加 width/height 防抖动，懒加载非首屏图（loading=lazy），LCP 首图不要设 loading="lazy"，可设置 fetchpriority="high"。base64 内联仅考虑很小的图标或低清占位图（LQIP）。服务端与网络：SSR/同构直出首屏 HTML，避免白屏；CDN 边缘缓存；HTTP/2、HTTP/3 多路复用；开启 Brotli。渲染策略：骨架屏（Skeleton）先占位，让用户感知“已响应”；流式 SSR（React 18 renderToPipeableStream）边生成边发送，浏览器边解析边渲染。度量：用 FCP/LCP 衡量，Lighthouse、WebPageTest、Chrome Performance 面板定位阻塞点。
+从瀑布图和主线程记录定位瓶颈，区分响应、资源发现、传输和脚本执行，再按同样条件复测首屏和稳定性。
 
 **参考回答**：
 
-首屏优化的核心是让关键渲染路径最短：优先加载并渲染首屏必需的 HTML/CSS/字体/图片，把非关键资源全部延后或异步化。
+先用网络瀑布图和性能记录找到第一屏的瓶颈。HTML 等待、关键资源发现过晚、大文件传输、脚本执行与主线程布局要分别分析。资源可以并行下载，首屏无需等所有图片和脚本完成。
 
-这道题本质是问“关键渲染路径（Critical Rendering Path）优化”。浏览器要把页面画到屏幕上，必须依次完成：拿到 HTML → 解析出 DOM → 拿到 CSS 解析出 CSSOM → 合成渲染树 → 布局 → 绘制。任何阻塞这一步的资源都会推迟第一屏。
-
-通俗类比：开餐厅时，客人坐下后先上一杯水和凉菜（首屏），后厨再慢慢做硬菜（非首屏资源）。不能等所有菜都做好才让客人进门。 具体手段分几层：
-
-1. 减少关键资源数量与体积：首屏 HTML 内联关键 CSS（Critical CSS），其余 CSS 用 media/onload 异步加载；JS 加 defer/async 或放 body 末尾，避免阻塞解析；用 gzip/brotli 压缩。
-2. 提前建立连接与预加载：只对少量确需提前连接的关键跨源域名做 preconnect，按瀑布图验证，其他可考虑 dns-prefetch，对关键字体、首图用 preload，对下一步路由用 prefetch。
-3. 图片优化：首屏图用合适尺寸和 WebP/AVIF，加 width/height 防抖动，懒加载非首屏图（loading=lazy），LCP 首图不要设 loading="lazy"，可设置 fetchpriority="high"。base64 内联仅考虑很小的图标或低清占位图（LQIP）。
-4. 服务端与网络：SSR/同构直出首屏 HTML，避免白屏；CDN 边缘缓存；HTTP/2、HTTP/3 多路复用；开启 Brotli。
-5. 渲染策略：骨架屏（Skeleton）先占位，让用户感知“已响应”；流式 SSR（React 18 renderToPipeableStream）边生成边发送，浏览器边解析边渲染。
-6. 度量：用 FCP/LCP 衡量，Lighthouse、WebPageTest、Chrome Performance 面板定位阻塞点。
-
-例子：一个电商首页，把首屏 banner 图 preload、关键 CSS 内联、商品列表接口 SSR 直出、下方推荐模块 JS 用 defer，再用相同设备和网络条件对照 LCP，并验证真实用户分位数。
+1. 服务端响应慢时，检查缓存命中、接口串行依赖和首字节时间。可将首屏 HTML 预渲染或流式输出，避免关键内容只能在客户端脚本和后续请求完成后出现。
+2. 若最大内容绘制（LCP）元素是大图，在 HTML 中尽早暴露真实地址，提供合适的尺寸和编码，显式预留宽高。首图避免懒加载，需要时设置较高获取优先级。只有发现延迟明显时才考虑额外预加载，避免重复下载。
+3. 若瓶颈是脚本解析或执行，按路由和交互拆分代码，推迟非首屏初始化。给外部经典脚本加 defer 可避免下载阻塞解析，但脚本执行本身仍会消耗主线程。
+4. 缩减首屏必需样式，延迟非关键资源。按同样的数据与网络条件比较首字节、FCP、LCP、主线程耗时和 CLS，再核对真实用户体验。
 
 **常见追问**：大资源既影响下载又占用主线程时，如何分别优化首屏传输和执行？
 
 ---
 
-## 391. 虚拟列表 item height 不定怎么办？
+## 390. 虚拟列表行高不固定时，如何估计、测量并在图片加载后保持滚动位置？
 
 > 原题 ID：`q3236`
 
@@ -12927,30 +12558,23 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 **回答框架**：
 
-预估高度：先给每个 item 一个估计高度（如 50px），据此算出初始总高度和滚动条。测量并缓存：item 渲染到 DOM 后，用 ref 读取真实高度（getBoundingClientRect / offsetHeight），写入 heights[index] 缓存，并更新该 item 之后所有 item 的累计偏移。按累计偏移定位：维护一个前缀和数组 offsets，offsets[i] = offsets[i-1] + heights[i-1]。滚动时用二分查找（binary search）找到 startIndex，再根据可视高度找到 endIndex，只渲染 [startIndex, endIndex]。测量时机：React 的 useLayoutEffect 在 DOM 提交后、浏览器绘制前同步运行，可测量并在绘制前修正偏移。过多同步读写会延迟绘制。Vue 可在 nextTick 后测量更新的 DOM。缓存复用：已测量过的 item 不再重复测量，滚动时直接查表。动态变化：item 内容可能异步变化（图片加载、展开收起），需用 ResizeObserver 监听高度变化并更新缓存。
+估计未测项并按前缀和定位，以稳定 ID 缓存实测高度，按首个可见项与项内偏移恢复滚动位置。
 
 **参考回答**：
 
-虚拟列表遇到不定高 item，核心是“先测量、后缓存、再按累计偏移定位”，常用动态高度虚拟列表（如 react-window v1 的 VariableSizeList，v2 的 List 配合 useDynamicRowHeight、vue-virtual-scroller 的 DynamicScroller）或基于 ResizeObserver 的测量方案。
+项高未知时先给未测项估算高度，维护每项的起始偏移和总高度。令 offsets[0]=0，offsets[i+1]=offsets[i]+height[i]。把列表间距也计入相应项的占用高度。用二分查找定位与可见区间相交的项，上下各额外渲染少量内容。
 
-虚拟列表的原理是只渲染可视区域内的 item，因此必须知道每个 item 的位置（offset）和总高度。定高时 offset = index * itemHeight，O(1) 可算；不定高时无法直接算，常见做法分三步：
+**测量与失效。** 渲染后读取真实尺寸，使用 ResizeObserver 监听图片加载、折叠或换行带来的高度变化。缓存应关联稳定业务 ID。重排会改变下标，容器宽度、字体和内容版本变化也可能令旧高度失效。集中测量再更新，避免循环读写布局。
 
-1. 预估高度：先给每个 item 一个估计高度（如 50px），据此算出初始总高度和滚动条。
-2. 测量并缓存：item 渲染到 DOM 后，用 ref 读取真实高度（getBoundingClientRect / offsetHeight），写入 heights[index] 缓存，并更新该 item 之后所有 item 的累计偏移。
-3. 按累计偏移定位：维护一个前缀和数组 offsets，offsets[i] = offsets[i-1] + heights[i-1]。滚动时用二分查找（binary search）找到 startIndex，再根据可视高度找到 endIndex，只渲染 [startIndex, endIndex]。 关键点：
+**保持滚动位置。** 更新高度前记录首个可见项的 ID 和项内偏移 `delta = scrollTop - oldOffset`。更新后按相同 ID 查找新起点，并将 `scrollTop` 修正为 `newOffset + delta`，限制在合法范围内。例如视口上方的图片长高 40px，锚点起点也增加 40px，滚动位置相应补偿 40px。若浏览器或组件库已经自动锚定，避免重复补偿。锚点被删除时选择邻近仍存在的项。
 
-- 测量时机：React 的 useLayoutEffect 在 DOM 提交后、浏览器绘制前同步运行，可测量并在绘制前修正偏移。过多同步读写会延迟绘制。Vue 可在 nextTick 后测量更新的 DOM。
-- 缓存复用：已测量过的 item 不再重复测量，滚动时直接查表。
-- 动态变化：item 内容可能异步变化（图片加载、展开收起），需用 ResizeObserver 监听高度变化并更新缓存。
-- 滚动锚定：测量导致上方 item 高度变化时，要补偿 scrollTop，避免可视区域跳动。 通俗类比：就像图书馆书架，每本书厚度不一。你不知道每本书多厚，就先按平均厚度摆，摆上去后量出真实厚度并记录，之后找第 N 本书时用累计厚度表定位，而不是一本本数。
+普通前缀和数组单项变化可能需要更新整个后缀。高频变化时可用树状数组维护高度，使单点更新和前缀和查询为 O(log n)。
 
-普通前缀和数组修改一项后可能要更新整个后缀。可记录 lastMeasuredIndex 按需向后计算，或用树状数组维护高度，使单点更新和前缀和查询都为 O(log n)。
-
-**常见追问**：列表项高度尚未测量时怎样估计滚动位置，并在尺寸更新后保持锚点稳定？
+**常见追问**：若在列表顶部插入多条消息，为什么按数组下标复用旧高度可能出错？
 
 ---
 
-## 392. 小程序为什么有平面检测的能力？
+## 391. 小程序为什么有平面检测的能力？
 
 > 原题 ID：`q3241`
 
@@ -12960,16 +12584,16 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 **回答框架**：
 
-小程序通过 wx.createVKSession（微信 VisionKit）等接口，请求开启 AR/视觉会话。宿主 App 拿到摄像头视频流和陀螺仪/加速度计数据，交给底层 AR 引擎。一种常见实现是 AR 引擎做 SLAM（同步定位与建图）：提取图像特征点、跟踪相机位姿、三角化出三维点云，再用 RANSAC 等算法拟合出水平/垂直平面，输出平面位置、大小、朝向。结果通过 JSAPI 回调给小程序，小程序用这些平面数据做放置虚拟物体、测量、游戏等。
+区分小程序和宿主视觉引擎，说明设备能力、相机授权、平面锚点更新及失败回退。
 
 **参考回答**：
 
-小程序本身没有平面检测能力，它只是通过调用宿主 App（如微信）暴露的 AR/视觉 API，把设备摄像头与 IMU 数据交给底层 AR 引擎（如 ARKit/ARCore/自研 SLAM）做平面检测，再把结果回传给小程序。
+以微信小程序为例，平面检测来自宿主提供的视觉能力。业务层发起会话并处理检测结果，底层引擎及具体算法随平台和设备而异。
 
 先澄清一个常见误解：平面检测不是小程序框架（逻辑层/渲染层）自带的能力，而是宿主环境提供的原生能力。 原理链路可以这样理解：
 
 1. 小程序通过 wx.createVKSession（微信 VisionKit）等接口，请求开启 AR/视觉会话。
-2. 宿主 App 拿到摄像头视频流和陀螺仪/加速度计数据，交给底层 AR 引擎。
+2. 取得必要授权后，底层视觉引擎可结合相机图像和惯性传感器数据估计运动。
 3. 一种常见实现是 AR 引擎做 SLAM（同步定位与建图）：提取图像特征点、跟踪相机位姿、三角化出三维点云，再用 RANSAC 等算法拟合出水平/垂直平面，输出平面位置、大小、朝向。
 4. 结果通过 JSAPI 回调给小程序，小程序用这些平面数据做放置虚拟物体、测量、游戏等。
 
@@ -12977,13 +12601,13 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 适用场景：AR 试穿/试摆、AR 测量、AR 游戏、空间识别等。
 
-微信 VisionKit 可先检测 wx.isVKSupport 接口并调用 wx.isVKSupport("v2") 判断设备能力。v1 的 session.hitTest(x, y) 基于单平面，换平面需按接口要求重置，不宜直接当作物理测距。v2 可在开启平面跟踪后监听 addAnchors、updateAnchors、removeAnchors 维护平面锚点，再结合归一化触点的 hitTest 结果放置模型。精度受设备和环境影响，能力不满足时应提供普通展示。
+微信 VisionKit 可先检测 wx.isVKSupport 接口并调用 wx.isVKSupport("v2") 判断设备能力。v1 的 session.hitTest(x, y) 基于单平面，换平面需按接口要求重置，不宜直接当作物理测距。v2 可在开启平面跟踪后监听 addAnchors、updateAnchors、removeAnchors 维护平面锚点，再结合归一化触点的 hitTest 结果放置模型。精度受设备和环境影响，设备不支持、授权被拒或初始化失败时，应提供普通展示或手动定位。退出时停止会话并释放相机等资源。
 
 **常见追问**：用户设备不支持所需的平面跟踪能力时，如何检测并提供替代交互？
 
 ---
 
-## 393. mouseEnter 和 mouseOver 有什么区别？
+## 392. 原生 mouseenter 和 mouseover 有何区别？直接移入后代元素时会发生什么？
 
 > 原题 ID：`q3246`
 
@@ -12993,26 +12617,25 @@ TTI 已不参与当前默认性能评分，PWA 也不再是默认审计类别。
 
 **回答框架**：
 
-mouseOver 会冒泡。当鼠标从父元素移动到其子元素上时，父元素上绑定的 mouseOver 会再次触发，因为鼠标“进入”了子元素，而子元素的事件冒泡到了父元素。mouseEnter 不冒泡。它只在鼠标进入绑定该事件的元素本身（不包含其子元素）时触发一次，进入子元素不会触发父元素的 mouseEnter。需要给整个容器做悬停高亮、显示下拉菜单时，用 mouseEnter 更合适，避免鼠标在子元素间移动导致菜单闪烁。需要知道鼠标具体进入了哪个子元素（如列表项高亮）时，用 mouseOver 配合 event.target 判断。
+比较冒泡行为，再从外到内、从父到子、在兄弟间移动三条路径分析父监听器的响应。
 
 **参考回答**：
 
-mouseOver 会因事件冒泡在子元素间反复触发，mouseEnter 不冒泡，只在进入绑定元素自身边界时触发一次。
+原生 DOM 事件名是小写的 `mouseenter` 和 `mouseover`。前者不冒泡，后者冒泡。判断是否进入某个元素要考虑该元素的 DOM 子树。
 
-两者都是鼠标进入元素时触发，但触发机制不同：
+假设父容器里有两个按钮，父容器分别监听这两类事件。
 
-1. mouseOver 会冒泡。当鼠标从父元素移动到其子元素上时，父元素上绑定的 mouseOver 会再次触发，因为鼠标“进入”了子元素，而子元素的事件冒泡到了父元素。
-2. mouseEnter 不冒泡。它只在鼠标进入绑定该事件的元素本身（不包含其子元素）时触发一次，进入子元素不会触发父元素的 mouseEnter。
+- 从容器外直接进入第一个按钮，父容器能收到一次以自己为目标的 mouseenter，也能收到从按钮冒泡上来的 mouseover。
+- 从第一个按钮移到第二个按钮，指针仍在同一个父容器内，父容器不会再次收到自己的 mouseenter，但会收到第二个按钮冒泡上来的 mouseover。
+- 从父容器的空白处进入按钮，同样不会重新进入父容器。
 
-通俗类比：把父元素想象成一个房间，子元素是房间里的桌子。mouseOver 像“有人踏进房间任何区域都报告”，你从地板走到桌子上，也会报告“进入”；mouseEnter 像“只报告有人从门外跨进房间”，在房间里从地板走到桌子上不会再次报告。
-
-适用场景： - 需要给整个容器做悬停高亮、显示下拉菜单时，用 mouseEnter 更合适，避免鼠标在子元素间移动导致菜单闪烁。 - 需要知道鼠标具体进入了哪个子元素（如列表项高亮）时，用 mouseOver 配合 event.target 判断。 对应还有 mouseleave（不冒泡）和 mouseout（冒泡），区别同理。
+整块区域悬停可选 mouseenter。对动态列表做事件委托可选 mouseover，并用 relatedTarget 判断指针此前是否已经在同一列表项内部。
 
 **常见追问**：指针在父元素与其子元素之间移动时，两种事件的触发次数有何差别？
 
 ---
 
-## 394. 跨标签页通信的方式有哪些？
+## 393. 跨标签页同步状态有哪些通信方式？怎样应对漏通知和版本冲突？
 
 > 原题 ID：`q3256`
 
@@ -13022,30 +12645,24 @@ mouseOver 会因事件冒泡在子元素间反复触发，mouseEnter 不冒泡�
 
 **回答框架**：
 
-同一浏览器下不同标签页有独立的浏览上下文，不一定分属不同进程，通常也没有可直接操作对方的窗口引用，所以要么借助同源共享的存储介质，要么借助浏览器提供的跨上下文消息通道，要么绕到服务端；1) BroadcastChannel：最现代、最推荐；同源页面 new BroadcastChannel('name') 后 postMessage，同源、同存储分区且打开同名频道的其他实例可收到消息。发送实例自身不会收到自己的 message 事件；原理是浏览器维护一个同源广播总线，消息结构化克隆，不落盘、不触发存储；适合登录态同步、主题切换、数据刷新通知；缺点：IE 不支持，Safari 从 15.4 起支持
+检查同源和分区条件，比较广播、共享存储、Worker 与窗口引用的约束，再设计状态恢复机制。
 
 **参考回答**：
 
-跨标签页通信主要靠浏览器提供的共享存储与事件机制：BroadcastChannel、localStorage 的 storage 事件、SharedWorker、Service Worker、postMessage + window.open/iframe，以及 WebSocket/SSE 经服务端中转。
+先看页面能否互相取得窗口引用、是否同源且处在同一存储分区，以及是否需要恢复历史状态。
 
-同一浏览器下不同标签页有独立的浏览上下文，不一定分属不同进程，通常也没有可直接操作对方的窗口引用，所以要么借助同源共享的存储介质，要么借助浏览器提供的跨上下文消息通道，要么绕到服务端。
+- 同源、同分区的多个页面可用 BroadcastChannel。使用相同频道名的其他实例接收广播，发送对象本身不会收到自己发出的消息。频道不保留历史，离线或尚未加入的页面不会收到旧通知。
+- 共享 localStorage 的其他文档可监听 storage 事件，包括符合条件的 iframe。写入文档自身不收到该事件，写入与原值相同的字符串通常也不触发。访问存储失败时要提供降级。
+- 需要单个协调者时可评估 SharedWorker，通过各页面的端口维护状态。已有 Service Worker 的应用也可以给受控客户端转发消息。注册通常要求安全上下文，不能把其内存当永久存储。
+- 有打开关系且能取得窗口引用时可用 postMessage，跨源时限制目标来源并检查发送窗口和消息内容。跨设备或跨浏览器同步常经服务端中转。
 
-1) BroadcastChannel：最现代、最推荐。同源页面 new BroadcastChannel('name') 后 postMessage，同源、同存储分区且打开同名频道的其他实例可收到消息。发送实例自身不会收到自己的 message 事件。原理是浏览器维护一个同源广播总线，消息结构化克隆，不落盘、不触发存储。适合登录态同步、主题切换、数据刷新通知。缺点：IE 不支持，Safari 从 15.4 起支持。
-2) localStorage + storage 事件：A 页写入 localStorage，B 页监听 window.onstorage 拿到 key/newValue/oldValue。注意 storage 事件只在“其他”标签页触发，发起写入的文档不触发，同一个 key 写入相同字符串也不会触发事件；且是同步 API、有容量限制、只能传字符串。适合兼容性要求高的场景，常配合 JSON 序列化。
-3) SharedWorker：多个同源标签页共享同一个 Worker 实例，通过 port.postMessage 互相转发消息，Worker 里可维护共享状态。适合需要中心化状态或长连接的场景。缺点是兼容性和调试体验一般，移动端支持差。
-4) Service Worker：本质是页面与 SW 之间 postMessage，SW 再广播给所有受控客户端 clients.matchAll()。适合 PWA、离线与推送场景，但生命周期复杂、必须 HTTPS。
-5) window.postMessage：通过 window.open 或 iframe 拿到对方 window 引用后 postMessage，需校验 origin。适合有打开关系的页面，无法覆盖任意两个独立标签页。
-6) 服务端中转：WebSocket/SSE/轮询，由后端广播。跨浏览器、跨设备都能用，但有延迟和服务器成本。
-
-- 选型：现代项目优先 BroadcastChannel，需要兼容旧浏览器降级到 storage 事件；
-- 需要共享状态用 SharedWorker；
-- 跨设备只能走服务端。
+通知不保证最终一致。例如同步用户资料时，可发送“版本发生变化”的事件，接收方按版本判断是否重取。标签页恢复可见时再核对权威状态，避免漏掉更新后长期停留在旧版本。
 
 **常见追问**：两个标签页几乎同时修改同一数据时，跨页通知能否保证最终一致？
 
 ---
 
-## 395. W3C 冒泡顺序？
+## 394. W3C 冒泡顺序？
 
 > 原题 ID：`q3259`
 
@@ -13055,7 +12672,7 @@ mouseOver 会因事件冒泡在子元素间反复触发，mouseEnter 不冒泡�
 
 **回答框架**：
 
-按捕获、目标和冒泡阶段解释注册顺序与停止传播。
+画出父子节点路径，标记捕获、目标和冒泡阶段，说明监听选项与停止传播对执行顺序的影响。
 
 **参考回答**：
 
@@ -13076,7 +12693,7 @@ outer.addEventListener('click', () => console.log('outer bubble'))
 
 ---
 
-## 396. 不会冒泡的事件有哪些？
+## 395. 不会冒泡的事件有哪些？
 
 > 原题 ID：`q3260`
 
@@ -13086,7 +12703,7 @@ outer.addEventListener('click', () => console.log('outer bubble'))
 
 **回答框架**：
 
-区分不冒泡、可以捕获以及是否穿过 Shadow DOM 边界。
+举例说明哪些事件默认不冒泡，再针对委托需求比较捕获监听、替代事件和直接绑定。
 
 **参考回答**：
 
@@ -13100,7 +12717,7 @@ submit、reset、DOMContentLoaded、slotchange 本身会冒泡。能否跨越影
 
 ---
 
-## 397. 怎样用 After Effects 和 Lottie 制作、预览动画模板，再用 Puppeteer 与 FFmpeg 导出视频？
+## 396. 怎样用 After Effects 和 Lottie 制作、预览动画模板，再用 Puppeteer 与 FFmpeg 导出视频？
 
 > 原题 ID：`q3262`
 
@@ -13110,7 +12727,7 @@ submit、reset、DOMContentLoaded、slotchange 本身会冒泡。能否跨越影
 
 **回答框架**：
 
-分清模板制作、可控预览、逐帧导出和编码验收。
+先检查动画特性与导出兼容性，再说明资源加载和播放控制，最后核对设备性能及销毁流程。
 
 **参考回答**：
 
@@ -13126,7 +12743,7 @@ Puppeteer 打开受控的渲染页，固定视口和设备像素比。按相同�
 
 ---
 
-## 398. 如何清除float？
+## 397. 浮动图片超出父容器背景、页脚又绕到图片旁边，分别应该怎样处理？
 
 > 原题 ID：`q3276`
 
@@ -13136,28 +12753,23 @@ Puppeteer 打开受控的渲染页，固定视口和设备像素比。按相同�
 
 **回答框架**：
 
-区分让后续元素避开浮动和让父容器包裹浮动。可用 clear: both 清除前面的浮动，用伪元素 clearfix 或在父容器设置 display: flow-root 包裹浮动子元素。
+拆开页脚避让和背景包裹两种需求，比较 clear、flow-root 和 overflow 的效果与代价。
 
 **参考回答**：
 
-清除浮动是为了让父容器重新包裹浮动子元素、避免后续布局错乱，常用 clearfix（伪元素 + clear:both）或 BFC（如 overflow:hidden/auto、display:flow-root）。
+有两个容易混淆的布局目标。假设一张图片向左浮动，旁边是几行说明，下面还有页脚。
 
-浮动（float）会让元素脱离普通文档流、向左/右移动并允许文字环绕，但它仍占据一定空间且不撑开父元素高度，所以父容器可能出现高度塌陷，后续元素也可能被浮动元素覆盖或环绕。清除浮动本质是让某个元素或父容器重新把浮动元素纳入布局计算。 常见方案：
+- 若只要求页脚不再与前面的浮动并排，且两者在同一块级格式化上下文中，可给页脚设 `clear: both`。页脚移到浮动下方后，原来包装图片的容器背景仍可能没有包住整张图片。
+- 若要求包装容器的背景也覆盖图片底部，可在容器上设 `display: flow-root`。此时容器建立独立的块级格式化上下文，自动高度会计入内部相关浮动。旧页面也可在容器末尾用清除浮动的伪元素。
+- `overflow: hidden` 也能让普通块容器建立新的格式化上下文，但会裁剪溢出内容。单纯改成 `overflow: clip` 不会达到同样效果。
 
-1. 额外标签法：在浮动元素后加一个空元素并设置 clear:both。原理是 clear 会让该元素的顶部低于前面所有浮动元素，从而撑开父容器。缺点是增加无意义 DOM。
-2. 父元素伪元素 clearfix： .clearfix::after { content:''; display:block; clear:both; } 这是现代最常用写法，不污染 HTML。
-3. 触发父元素 BFC：如 overflow:hidden/auto、display:flow-root、float:left、position:absolute、display:inline-block 等。BFC 会独立计算内部浮动高度，因此父容器能包住浮动子元素。其中 display:flow-root 是专门为创建 BFC 设计的，语义最干净。
-4. 给父元素也设置浮动或绝对定位：也能包住，但会影响父元素自身布局，一般不推荐。
+若真正目标是规整的多列排列，Flex 或 Grid 往往更合适。文字绕图仍适合浮动。
 
-通俗类比：浮动元素像从教室里跑出去站到走廊上的学生，父容器这个班主任点名时发现教室里没人，身高（高度）就塌了。clear 相当于在走廊学生后面放一个“必须站在他们下面”的排队牌；BFC 相当于把教室改成封闭房间，班主任能重新统计到走廊上的学生。
-
-适用场景：传统 float 布局、图文环绕、旧项目兼容；现代布局优先用 flex/grid，但理解清除浮动仍是 CSS 基础。
-
-**常见追问**：为什么父元素建立 BFC 可以包含浮动子元素，而相邻元素上的 clear 解决的是另一件事？
+**常见追问**：浮动容器内还要显示溢出的提示框，为什么用 overflow: hidden 解决高度问题可能引入新缺陷？
 
 ---
 
-## 399. 连续 bind 后再用 call 或 new 调用，this 和预设参数分别如何确定？
+## 398. 连续 bind 后再用 call 或 new 调用，this 和预设参数分别如何确定？
 
 > 原题 ID：`q3279`
 
@@ -13194,7 +12806,7 @@ console.log(item instanceof Item) // true
 
 ---
 
-## 400. 如何让Promise.all在抛出异常后依然有效？
+## 399. 如何让Promise.all在抛出异常后依然有效？
 
 > 原题 ID：`q3282`
 
@@ -13232,7 +12844,7 @@ Promise.all([]) 和 Promise.allSettled([]) 均以空数组兑现。Promise 本�
 
 ---
 
-## 401. h5字体如何自适应屏幕？
+## 400. H5 正文和标题怎样适配窄屏与宽屏，并保留用户放大字号的能力？
 
 > 原题 ID：`q3287`
 
@@ -13242,67 +12854,51 @@ Promise.all([]) 和 Promise.allSettled([]) 均以空数组兑现。Promise 本�
 
 **回答框架**：
 
-rem + 动态根字号：rem 是相对于根元素 html 的 font-size。用 JS 监听 resize，根据 document.documentElement.clientWidth 计算 html.style.fontSize = clientWidth / 设计稿份数。例如设计稿 750px，把屏幕分成 10 份，则 html 字号 = clientWidth / 10，设计稿中 32px 的字写成 32 / 75 = 0.4267rem。可给根字号设置上下限，例如 html { font-size: clamp(32px, 10vw, 54px); }。按上述稿件录入时，可用 postcss-pxtorem 配置 rootValue: 75 自动换算。vw 方案：1vw = 视口宽度的 1%。设计稿 750px 时，1px = 100 / 750 vw = 0.1333vw，所以 32px 字 = 32 * 0.1333 = 4.2667vw。纯 CSS 即可，无需 JS，但Android 4.4 之前的旧浏览器尤其需要核实兼容性并准备固定字号回退。clamp()/min()/max()：如 font-size: clamp(14px, 4vw, 20px)，让字号在最小和最大之间随视口平滑变化，避免极端屏幕下字过大或过小。媒体查询：针对不同断点设置不同字号，简单但不够连续。移动端还可配合 viewport meta 的 width=device-width, initial-scale=1，让布局视口等于理想视口。
+正文沿用根字号，标题用带上下限的混合长度。计算三个视口下的结果，检查缩放、换行和截断。
 
 **参考回答**：
 
-H5 字体自适应屏幕的核心是让字号随视口宽度和阅读需求动态缩放，常用方案有 rem + 动态根字号、vw/vh、clamp() 与媒体查询，其中 rem 配合 JS 动态设置 html 字号最经典。
+内容页的目标是窄屏可读、宽屏不过分放大，并允许用户调整字号。正文通常可以使用稳定的 rem，标题再按需要加入视口变化量。没有必要让所有文字和整张设计稿一起等比缩放。
 
-在 H5 中，字体自适应屏幕的本质是：设计稿通常基于固定宽度（如 375px 或 750px），但用户设备宽度千差万别，如果直接用 px，小屏会显得字太大、大屏字太小。
+```css
+html { font-size: 100%; }
+.article { font-size: 1rem; line-height: 1.6; }
+.article h1 { font-size: clamp(1.25rem, 1rem + 1vw, 2rem); }
+```
 
-因此需要把字号与视口宽度建立比例关系。 常见方案：
+假定根字号为 16px，标题范围是 20 至 32px。视口宽 375px 时中间值为 19.75px，取下限 20px。视口宽 1000px 时中间值为 26px，视口宽 2000px 时取上限 32px。
 
-1. rem + 动态根字号：rem 是相对于根元素 html 的 font-size。用 JS 监听 resize，根据 document.documentElement.clientWidth 计算 html.style.fontSize = clientWidth / 设计稿份数。例如设计稿 750px，把屏幕分成 10 份，则 html 字号 = clientWidth / 10，设计稿中 32px 的字写成 32 / 75 = 0.4267rem。可给根字号设置上下限，例如 html { font-size: clamp(32px, 10vw, 54px); }。按上述稿件录入时，可用 postcss-pxtorem 配置 rootValue: 75 自动换算。
-2. vw 方案：1vw = 视口宽度的 1%。设计稿 750px 时，1px = 100 / 750 vw = 0.1333vw，所以 32px 字 = 32 * 0.1333 = 4.2667vw。纯 CSS 即可，无需 JS，但Android 4.4 之前的旧浏览器尤其需要核实兼容性并准备固定字号回退。
-3. clamp()/min()/max()：如 font-size: clamp(14px, 4vw, 20px)，让字号在最小和最大之间随视口平滑变化，避免极端屏幕下字过大或过小。
-4. 媒体查询：针对不同断点设置不同字号，简单但不够连续。
-5. 移动端还可配合 viewport meta 的 width=device-width, initial-scale=1，让布局视口等于理想视口。
+保留用户缩放，测试放大文字、横竖屏切换、长标题及窄容器。即便使用 clamp，也要检查是否会截断内容或使按钮无法操作。
 
-通俗类比：px 像固定尺寸的砖块，rem 像按比例缩放的橡皮泥，vw 像按屏幕宽度切蛋糕，clamp 像给橡皮泥加了上下限，防止捏得太离谱。
-
-- 适用场景：rem 适合需要整体等比缩放的营销页、活动页；
-- vw 适合纯 CSS 轻量方案；
-- clamp 适合正文阅读类页面，保证可读性。
-
-**常见追问**：屏幕越来越宽时，怎样限制流式字号的上下界并保留用户缩放能力？
+**常见追问**：用户把默认字号从 16px 调到 20px 时，标题字号上下限怎样变化？
 
 ---
 
-## 402. vw是什么？
+## 401. 为什么页面使用 100vw 后反而出现横向滚动条？怎样定位和修正？
 
 > 原题 ID：`q3289`
 
 **高频程度**：★★★
 
-**考察点**：vw 与视口宽度的换算关系，以及按视口比例设置尺寸时的适用范围。
+**考察点**：区分视口单位、根元素可用宽度和容器宽度，判断溢出是否来自滚动条占位。
 
 **回答框架**：
 
-vw、vh 分别按视口宽高的百分比取值，可用于首屏高度和流式字号。结合 clamp 限制极端尺寸，并考虑移动端浏览器界面变化。
+先用视口和文档宽度算出差额，再排查父容器和盒模型，按元素真正需要占满的范围修改。
 
 **参考回答**：
 
-vw 是 CSS 视口宽度单位，1vw 等于视口宽度的 1%，随视口变化而动态计算。
+1vw 是相应视口宽度的 1%。在标准模式、根元素滚动按需出现且没有额外预留滚动条空间时，100vw 通常按假定滚动条不存在的宽度计算。传统纵向滚动条占据布局空间，就可能让一个 100vw 的元素超过可用区域。覆盖式滚动条通常不会造成这部分差额。
 
-vw（viewport width）是 CSS 相对长度单位之一，基准是“视口宽度”。1vw = 当前视口宽度的 1%。
+例如 `window.innerWidth` 为 1200，`document.documentElement.clientWidth` 为 1185。若元素从页面最左侧开始且没有额外边距，宽 1200px 就可能溢出 15px。对比根元素的 `scrollWidth` 和 `clientWidth`，再临时取消该元素的宽度声明，观察溢出是否消失。还应检查 body 默认边距、父容器宽度、边框和内边距。
 
-例如视口宽 1000px 时，1vw = 10px；视口缩到 500px 时，1vw = 5px。
+普通块元素若只需铺满父容器，通常可用自动宽度。明确需要 100% 时，可搭配 `box-sizing: border-box` 并单独核算外边距。直接隐藏横向溢出可能让内容无法访问。
 
-通俗类比：把浏览器可视区域想象成一根可伸缩的橡皮筋，vw 就是把这根橡皮筋等分成 100 份，取其中若干份。橡皮筋变长，每份也变长，所以用 vw 写的尺寸会“跟着屏幕一起缩放”。 同族单位还有：vh（视口高度 1%）、vmin（视口宽高中较小者的 1%）、vmax（较大者的 1%）。
-
-典型用途：
-
-1. 全屏布局：height: 100vh 做首屏；
-2. 流式字号/间距：font-size: 4vw，让标题随屏幕缩放；
-3. 与 clamp()/min()/max() 配合做响应式：font-size: clamp(16px, 4vw, 32px)，避免极端屏幕下过大或过小。
-
-注意：vw 的“视口”通常指布局视口（layout viewport），不是视觉视口（visual viewport）。在移动端，vw 一般不受页面缩放影响，但会受滚动条影响：桌面端若出现纵向滚动条，100vw 可能略大于可用内容宽度，导致横向滚动。
-
-**常见追问**：为什么宽度设置为 100vw 的元素有时会引起横向滚动？
+**常见追问**：内嵌在 600px 侧栏中的元素即使没有纵向滚动条，为什么设置 100vw 仍可能越界？
 
 ---
 
-## 403. vw 和 rem 在视口变化、滚动条与用户调整字号时有何区别？
+## 402. vw 和 rem 在视口变化、滚动条与用户调整字号时有何区别？
 
 > 原题 ID：`q3290`
 
@@ -13312,59 +12908,62 @@ vw（viewport width）是 CSS 相对长度单位之一，基准是“视口宽�
 
 **回答框架**：
 
-1) 定义：vw（viewport width）表示视口宽度的 1%，100vw 等于整个视口宽度（含滚动条时可能略大于内容区）；rem（root em）表示根元素 html 的 font-size 的倍数，1rem = html 当前 font-size；2) 换算机制：vw 的参照物是浏览器视口宽度，屏幕一变，所有 vw 值等比缩放，无需额外计算；rem 的参照物是 html 的 font-size，默认浏览器通常 16px，但可被用户或脚本修改，因此 1rem 的实际像素值取决于根字号；3) 典型用法：vw 常用于全屏宽度布局、字体随屏幕缩放（如 font-size: 4vw）；rem 常用于移动端适配，通过 JS 设置 document.documentElement.style.fontSize = clientWidth / 设计稿宽度 * 基准值，或配合媒体查询分段设置根字号，让页面整体等比缩放
+固定根字号和视口中的一个量，分别计算另一个量改变时的尺寸，说明作者样式与滚动条对结果的影响。
 
 **参考回答**：
 
-vw 是视口宽度的百分比单位，随视口宽度线性变化；rem 是根元素 font-size 的倍数，换算比例由根字号决定，可通过 JS 或媒体查询动态控制。
+`vw` 按视口宽度计算，`rem` 按文档根元素的计算字号换算。改变一个量不必然使另一个量也变化。
 
-1) 定义：vw（viewport width）表示视口宽度的 1%，100vw 等于整个视口宽度（含滚动条时可能略大于内容区）；rem（root em）表示根元素 html 的 font-size 的倍数，1rem = html 当前 font-size。
-2) 换算机制：vw 的参照物是浏览器视口宽度，屏幕一变，所有 vw 值等比缩放，无需额外计算；rem 的参照物是 html 的 font-size，默认浏览器通常 16px，但可被用户或脚本修改，因此 1rem 的实际像素值取决于根字号。
-3) 典型用法：vw 常用于全屏宽度布局、字体随屏幕缩放（如 font-size: 4vw）；rem 常用于移动端适配，通过 JS 设置 document.documentElement.style.fontSize = clientWidth / 设计稿宽度 * 基准值，或配合媒体查询分段设置根字号，让页面整体等比缩放。
-4) 通俗类比：vw 像“按屏幕宽度切蛋糕”，屏幕多宽，每份就多大；rem 像“按家里统一尺子量东西”，尺子（根字号）先定好，所有尺寸都按这把尺子换算。
-5) 适用场景：vw 适合需要严格跟随视口宽高比的元素（如全屏 banner、宽高比盒子）；rem 适合需要整体缩放且便于统一调整的移动端页面，尤其当设计稿以固定宽度给出时。
-6) 注意：100vw 可能包含经典滚动条宽度。移动端地址栏伸缩主要影响可见高度，100vh 通常按大视口计算。需要当前动态高度用 dvh，按最小或最大视口预留空间分别用 svh、lvh；rem 依赖根字号，若用户调整浏览器默认字体大小，rem 布局会整体变化，需考虑可访问性。
+| 条件 | 10vw | 5rem |
+| --- | --- | --- |
+| 视口 800px，根字号 16px | 80px | 80px |
+| 视口增到 1200px，根字号仍为 16px | 120px | 80px |
+| 视口保持 1200px，根字号改为 20px | 120px | 100px |
 
-**常见追问**：根字号保持不变但视口宽度变化时，vw 和 rem 如何响应？移动端页面应如何选择 dvh、svh 或 lvh？
+当根字号取 100% 时，用户修改浏览器默认字号通常也会改变 rem。如果作者把根字号固定为 16px，就不能假设这一联动仍存在。若根字号本身写成 vw，rem 又会随视口变化。
+
+有占位滚动条且根元素 overflow 为 auto 时，100vw 可能比可用内容区宽。普通容器铺满可优先考虑自动宽度，字号和全局间距则通常适合以 rem 为基准。
+
+**常见追问**：根字号若设为 2vw，视口从 800px 变为 1200px 时，5rem 能否保持原来的 CSS 像素值？
 
 ---
 
-## 404. 网页如何去适配不同宽度？
+## 403. 网页适配不同宽度时，怎样根据卡片内容和间距推导换列断点？
 
 > 原题 ID：`q3291`
 
 **高频程度**：★★★
 
-**考察点**：通过弹性布局、相对单位、宽度上下限和媒体查询适配不同视口。
+**考察点**：根据最小内容宽度、列间距和外部留白推导断点，并处理容器窄于单列的情况。
 
 **回答框架**：
 
-视口声明：移动端必须加 <meta name="viewport" content="width=device-width, initial-scale=1">，否则浏览器会按约 980px 的虚拟视口渲染再缩放，导致字体过小、布局错乱。流式布局：用百分比、fr、flex、grid 替代固定 px 宽度，让容器随父级伸缩。例如 .container { width: 90%; max-width: 1200px; margin: 0 auto; }。媒体查询：@media (max-width: 768px) { ... } 在断点处切换布局，比如桌面三栏变移动端单栏。断点应依据内容而非具体设备。相对单位：rem/em 随根字号或父字号缩放，vw/vh 随视口，% 随父级；配合 clamp() 实现流体字号，如 font-size: clamp(16px, 2.5vw, 24px)。图片与媒体：img { max-width: 100%; height: auto; }，或用 srcset/sizes 按需加载不同分辨率图片。现代布局：Flexbox 适合一维排列，Grid 适合二维网格，配合 minmax()、auto-fit 可自动换行。
+算出一列、两列和三列所需宽度，用 Grid 控制可用宽度，再检查容器变化与大字号。
 
 **参考回答**：
 
-网页适配不同宽度本质是让布局与内容随视口尺寸弹性变化，核心手段是响应式设计：视口 meta、流式布局、媒体查询、弹性/网格布局与相对单位。
+以最多两列的内容卡片为例。假设每列至少需要 18rem 才能正常排版，两列之间留 1rem，容器内容区至少要有 37rem。若页面两侧各有 1rem 内边距且没有其他占位，则页面宽度至少需要 39rem。还要考虑侧栏、缩放及更长的真实内容。
 
-网页适配不同宽度，就是让同一份 HTML/CSS 在手机、平板、桌面等不同视口宽度下都能正常显示、不溢出、可读可用。原理可以类比成‘水与容器’：内容像水，容器像屏幕，好的设计让水自动适应容器形状，而不是给每种容器单独造一套水。 主要技术手段：
+```css
+.cards {
+  display: grid;
+  max-width: 54rem;
+  margin-inline: auto;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+.cards img { max-width: 100%; height: auto; }
+```
 
-1. 视口声明：移动端必须加 <meta name="viewport" content="width=device-width, initial-scale=1">，否则浏览器会按约 980px 的虚拟视口渲染再缩放，导致字体过小、布局错乱。
-2. 流式布局：用百分比、fr、flex、grid 替代固定 px 宽度，让容器随父级伸缩。例如 .container { width: 90%; max-width: 1200px; margin: 0 auto; }。
-3. 媒体查询：@media (max-width: 768px) { ... } 在断点处切换布局，比如桌面三栏变移动端单栏。断点应依据内容而非具体设备。
-4. 相对单位：rem/em 随根字号或父字号缩放，vw/vh 随视口，% 随父级；配合 clamp() 实现流体字号，如 font-size: clamp(16px, 2.5vw, 24px)。
-5. 图片与媒体：img { max-width: 100%; height: auto; }，或用 srcset/sizes 按需加载不同分辨率图片。
-6. 现代布局：Flexbox 适合一维排列，Grid 适合二维网格，配合 minmax()、auto-fit 可自动换行。
+这段代码会随容器宽度自动换列。三列至少需要 56rem，这里最大宽度为 54rem，所以不会出现第三列。页面结构变化可用媒体查询，组件实际可用宽度取决于所在栏位时更适合容器查询。
 
-- 适用场景：响应式设计适合内容型网站、后台系统、营销页；
-- 若追求移动端极致体验，可做移动优先（mobile-first）或独立 m 站；
-- 桌面应用式复杂交互可考虑自适应布局或按设备分流。
+测试断点前后、极窄窗口、用户大字号和长网址。必要时允许换行，避免最小内容宽度撑出横向滚动。
 
-一句话：适配不是‘为每个宽度写一套’，而是用弹性规则让布局在任意宽度下自然过渡。
-
-**常见追问**：如何根据内容何时开始挤压选择断点，而不为每个设备单独设断点？
+**常见追问**：相同卡片在带侧栏和不带侧栏的页面上复用时，为什么只按视口宽度切换列数可能不准？
 
 ---
 
-## 405. 如何高效地从1000个div中删除10个div？
+## 404. 如何高效地从1000个div中删除10个div？
 
 > 原题 ID：`q3294`
 
@@ -13374,7 +12973,7 @@ vw 是视口宽度的百分比单位，随视口宽度线性变化；rem 是根�
 
 **回答框架**：
 
-按删除比例、节点身份和渲染成本选择 DOM 更新策略。
+先定位要删除的十个节点，避免遍历期间索引变化与反复读写布局，再评估是否需要批处理。
 
 **参考回答**：
 
@@ -13393,7 +12992,7 @@ for (const node of doomed) node.remove()
 
 ---
 
-## 406. 如何监听img加载完成？
+## 405. 如何监听img加载完成？
 
 > 原题 ID：`q3295`
 
@@ -13403,7 +13002,7 @@ for (const node of doomed) node.remove()
 
 **回答框架**：
 
-区分图片请求结束、加载成功、可解码和已经绘制。
+先注册成功和失败处理，再考虑已缓存、加载失败及需要等待解码的情况。
 
 **参考回答**：
 
@@ -13431,7 +13030,7 @@ function waitImage(img) {
 
 ---
 
-## 407. 怎么设计页面布局（开放题目）？
+## 406. 怎么设计页面布局（开放题目）？
 
 > 原题 ID：`q3307`
 
@@ -13462,7 +13061,7 @@ function waitImage(img) {
 
 ---
 
-## 408. 移动端和pc端click事件为什么差了300毫秒？
+## 407. 早期移动端 click 为什么会有约 300 毫秒延迟？现代页面怎样排查点击响应慢？
 
 > 原题 ID：`q3313`
 
@@ -13472,32 +13071,21 @@ function waitImage(img) {
 
 **回答框架**：
 
-设置 viewport meta：<meta name="viewport" content="width=device-width, initial-scale=1">，让页面按设备宽度布局，浏览器可认为不需要双击缩放，从而去掉延迟。CSS touch-action：给元素设置 touch-action: manipulation，告诉浏览器只允许滚动和连续缩放，不允许双击缩放，click 可立即触发。FastClick 等历史方案在 touchend 时模拟 click。现代页面优先采用标准 viewport 与 touch-action: manipulation，避免额外派发导致重复触发。现代浏览器（Chrome 32+、iOS 9.3+ 等）在满足 viewport 条件时默认移除 300ms 延迟。
+解释双击缩放识别，应用视口与触摸行为声明，再定位输入排队、脚本执行和绘制。
 
 **参考回答**：
 
-早期移动浏览器的 click 延迟约 300ms，是浏览器为区分“单击”和“双击缩放”而等待判断造成的；PC 端没有双击缩放语义，所以 click 立即触发。
+早期触屏浏览器会在第一次轻触后保留一段时间，判断用户是否要双击缩放。这段等待常被称作约 300 毫秒延迟，具体时长和触发条件取决于浏览器。传统鼠标点击通常没有这一层触摸手势判定。
 
-在早期 iPhone Safari 中，为了在窄屏上保留桌面网页的可用性，浏览器引入了双击缩放（double-tap to zoom）手势：用户快速点两下屏幕，页面会放大到对应区域。问题在于，浏览器收到第一次 tap 时，无法立刻判断用户是想“单击”还是“双击”的第一下，于是只能等待一个时间窗口（约 300ms），看是否会有第二次 tap。
+移动页面可配置 `<meta name="viewport" content="width=device-width, initial-scale=1">`。适合的交互控件可用 `touch-action: manipulation`，让浏览器处理平移与连续缩放，同时排除双击缩放手势。不应为减少延迟禁用用户缩放，也应避免在 touchend 中额外模拟 click 导致重复触发。
 
-如果 300ms 内没有第二次点击，才把第一次 tap 派发为 click 事件；如果有第二次，就触发缩放，不派发 click。PC 端鼠标没有这种“双击缩放页面”的默认行为，单击就是单击，所以 click 可以立即触发。
-
-通俗类比：你按门铃，门卫不确定你是“按一下叫人”还是“按两下表示暗号”，于是先等 300ms，确认没有第二下，才开门。PC 端相当于门卫知道按一下就是叫人，所以立刻开门。 这个延迟主要影响移动端 Web 的点击响应，表现为按钮点下去要等约 300ms 才有反馈，在快速连续点击、游戏、表单提交等场景下体验很差。
-
-现代浏览器已经大幅缓解：
-
-1. 设置 viewport meta：<meta name="viewport" content="width=device-width, initial-scale=1">，让页面按设备宽度布局，浏览器可认为不需要双击缩放，从而去掉延迟。
-2. CSS touch-action：给元素设置 touch-action: manipulation，告诉浏览器只允许滚动和连续缩放，不允许双击缩放，click 可立即触发。
-3. FastClick 等历史方案在 touchend 时模拟 click。现代页面优先采用标准 viewport 与 touch-action: manipulation，避免额外派发导致重复触发。
-4. 现代浏览器（Chrome 32+、iOS 9.3+ 等）在满足 viewport 条件时默认移除 300ms 延迟。
-
-注意：300ms 不是所有移动端都固定存在，它取决于浏览器是否启用了双击缩放判定；不应为了减少延迟盲目设置 user-scalable=no，否则可能妨碍用户放大阅读。
+现代页面点击仍慢时，用性能记录区分手指抬起至事件派发、主线程排队、处理器执行和渲染下一帧的时间。若延迟来自长任务或布局计算，调整触摸策略无法消除它。
 
 **常见追问**：现代浏览器上点击仍有明显延迟时，怎样区分历史触摸策略与主线程阻塞？
 
 ---
 
-## 409. 如何实现一个swiper？
+## 408. 如何实现一个swiper？
 
 > 原题 ID：`q3315`
 
@@ -13507,7 +13095,7 @@ function waitImage(img) {
 
 **回答框架**：
 
-触摸/鼠标：容器设置 touch-action: pan-y 保留页面纵向滚动，pointerdown 记录 startX 并用 setPointerCapture 捕获指针，pointermove 计算 delta，实时设置 translateX(baseOffset + delta)，此时去掉 transition 保证跟手；pointerup 时根据 delta 阈值（如容器宽度的 1/4）或速度判断翻页，加上 transition 吸附到目标页。pointercancel 或意外丢失捕获时清理拖拽状态并复位。自动播放：setInterval 定时 index+1，监听 visibilitychange，切后台清除定时器，回到前台重新计时，不追补错过的轮次。卸载时移除监听与定时器。循环：常见做法是首尾各克隆一张，监听轨道 transform 的 transitionend，到达克隆页时临时关闭 transition，调整索引和位移到真实页，读取 offsetWidth 提交复位样式后恢复过渡。无动画时直接复位，不等待 transitionend。指示器/箭头：点击更新 index 并触发同样的位移逻辑。
+确定等宽轨道与索引位移，区分拖拽、取消和过渡状态，处理无缝循环、自动播放、焦点与清理。
 
 **参考回答**：
 
@@ -13516,20 +13104,22 @@ Swiper 的核心是「容器裁剪 + 轨道位移 + 手势/自动切换 + 惯性
 实现一个轮播（swiper）可以拆成四层：结构、样式、状态、交互。
 
 1) 结构：外层容器 .swiper 设置 overflow:hidden 作为可视窗口；内层轨道 .track 横向排列所有 slide，采用 flex 布局且轨道本身与视口容器等宽，每个 .slide 设置 flex: 0 0 100%。
-2) 样式：轨道用 transform: translateX(-index*100%) 移动，而不是改 left，因为 transform 走合成层、性能更好且不触发重排。切换时加 transition: transform .3s ease 实现动画。
+2) 样式：令位移百分数为 −100 × index，例如 index=2 时用 `transform: translateX(-200%)`。变换通常不改变普通流布局，能否只经合成要用性能工具检查。切换时加 transition: transform .3s ease 实现动画。
 3) 状态：维护 currentIndex、是否拖拽中 isDragging、拖拽起始坐标 startX、当前位移 offset。渲染时根据 index 计算目标位移。
 4) 交互：
 
-- 触摸/鼠标：容器设置 touch-action: pan-y 保留页面纵向滚动，pointerdown 记录 startX 并用 setPointerCapture 捕获指针，pointermove 计算 delta，实时设置 translateX(baseOffset + delta)，此时去掉 transition 保证跟手；pointerup 时根据 delta 阈值（如容器宽度的 1/4）或速度判断翻页，加上 transition 吸附到目标页。pointercancel 或意外丢失捕获时清理拖拽状态并复位。
+- 触摸/鼠标：容器设置 touch-action: pan-y 保留页面纵向滚动，pointerdown 暂停自动播放、记录 startX 并用 setPointerCapture 捕获指针，pointermove 计算 delta，实时设置 translateX(baseOffset + delta)，此时去掉 transition 保证跟手；pointerup 时根据 delta 阈值（如容器宽度的 1/4）或速度判断翻页，加上 transition 吸附到目标页。pointercancel 或意外丢失捕获时清理拖拽状态并恢复到已确认页，结束后仅在页面可见、未主动暂停且允许自动播放时重新计时。
 - 自动播放：setInterval 定时 index+1，监听 visibilitychange，切后台清除定时器，回到前台重新计时，不追补错过的轮次。卸载时移除监听与定时器。
-- 循环：常见做法是首尾各克隆一张，监听轨道 transform 的 transitionend，到达克隆页时临时关闭 transition，调整索引和位移到真实页，读取 offsetWidth 提交复位样式后恢复过渡。无动画时直接复位，不等待 transitionend。
+- 循环：常见做法是首尾各克隆一张，监听轨道 transform 的 transitionend，到达克隆页时临时关闭 transition，调整索引和位移到真实页，读取 offsetWidth 提交复位样式后恢复过渡。无动画时直接复位，过渡被取消时也需清理状态，不能只等待 transitionend。
 - 指示器/箭头：点击更新 index 并触发同样的位移逻辑。 通俗类比：像一列火车（轨道）在窗口后面平移，窗口只露出当前车厢；手指拖动就是手动推火车，松手后根据推的距离决定停在哪节车厢。 适用场景：移动端图片/卡片轮播、引导页、商品展示。若只需简单切换也可用 CSS scroll-snap 实现，无需 JS 计算。
+
+克隆项避免重复 DOM ID 与重复焦点，提供可用键盘操作的切换和暂停按钮，尊重用户减少动效的偏好。
 
 **常见追问**：手势滑动一半被取消时，如何恢复轮播位置与自动播放计时？
 
 ---
 
-## 410. vw em rem的区别和使用场景？
+## 409. 工具栏的图标、按钮间距和页面留白怎样组合使用 em、rem、vw，才能分别缩放？
 
 > 原题 ID：`q3322`
 
@@ -13539,33 +13129,31 @@ Swiper 的核心是「容器裁剪 + 轨道位移 + 手势/自动切换 + 惯性
 
 **回答框架**：
 
-vw/vh：全屏背景、弹窗遮罩、随视口变化的字体或间距、宽高比盒子。em：组件内部相对缩放，如按钮 padding、border-radius、图标大小随 font-size 变化；也可用于媒体查询（但媒体查询中 em 相对浏览器默认字号，不是父元素）。rem：移动端整体适配、全局字号与间距体系、需要统一缩放的设计系统。
+先指定局部、全局和视口三种缩放需求，再以按钮工具栏计算尺寸，检查局部字号变化的影响。
 
 **参考回答**：
 
-vw 是视口宽度的 1%，em 相对当前元素（或父元素）font-size，rem 相对根元素 html 的 font-size；vw 适合视口自适应布局，em 适合组件内相对缩放，rem 适合全局统一缩放与移动端适配。
+把长度和它应该跟随的变化量对应起来。以一组工具按钮为例，图标和内边距随按钮文字放大，按钮之间的间距由整套页面排版控制，页面边缘留白再随视口变化。
 
-三者都是 CSS 相对长度单位，但参照物不同。
+```css
+.toolbar {
+  display: flex;
+  gap: 1rem;
+  padding-inline: clamp(1rem, 4vw, 3rem);
+}
+.toolbar button { font-size: 1.25rem; padding: 0.5em 1em; }
+.toolbar button svg { width: 1em; height: 1em; }
+```
 
-1) vw（viewport width）：1vw = 视口宽度的 1%。例如视口宽 375px，则 1vw = 3.75px，100vw 就是整个视口宽度。类似还有 vh、vmin、vmax。它直接跟屏幕/窗口尺寸挂钩，适合做全屏、宽高比、随窗口变化的布局。注意 100vw 在桌面端可能包含滚动条宽度，导致横向溢出。
-2) em：相对当前元素的 font-size；如果当前元素自身 font-size 也用 em 声明，则相对父元素的 font-size。例如父元素 font-size:16px，子元素 font-size:2em 即 32px；子元素 width:2em 则等于 64px（因为此时子元素 font-size 已是 32px）。所以 em 有“继承+复合”特性，容易层层放大或缩小，适合组件内部按字号成比例缩放，比如按钮 padding、图标尺寸随文字大小变化。
-3) rem（root em）：始终相对根元素 html 的 font-size，不受父级影响。默认 html font-size 为 16px，则 1rem=16px。它适合全局统一缩放，移动端常用“动态 rem”方案：用 JS 根据屏幕宽度设置 html 的 font-size，例如设计稿 750px，则 html font-size = 100 * (clientWidth / 750) px，之后所有尺寸按设计稿 px/100 写成 rem，实现整体等比适配。
+若视口宽度 1000px、根字号 16px，则页边留白为 40px，按钮之间相距 16px，按钮文字和图标大小为 20px。单独把一个按钮字号调为 24px 后，它的图标也变为 24px，水平内边距随之增大，按钮之间的 gap 保持 16px。
 
-- 通俗类比：vw 像“按窗户大小裁布”，窗户变宽布就变宽；
-- em 像“按当前字号量尺寸”，字号变所有相关尺寸跟着变；
-- rem 像“全公司统一按总部规定的尺子量”，不管在哪个部门都用同一把尺子。
+em 用在元素自身字号上时参照继承字号，在这里用于内边距时参照本元素的计算字号。vw 不关心工具栏所在父容器的宽度，窄侧栏里复用时应另行检查。
 
-使用场景：
-
-- vw/vh：全屏背景、弹窗遮罩、随视口变化的字体或间距、宽高比盒子。
-- em：组件内部相对缩放，如按钮 padding、border-radius、图标大小随 font-size 变化；也可用于媒体查询（但媒体查询中 em 相对浏览器默认字号，不是父元素）。
-- rem：移动端整体适配、全局字号与间距体系、需要统一缩放的设计系统。 现代实践中，常配合 clamp()、min()、max() 使用，例如 font-size: clamp(1rem, 2.5vw, 2rem)，兼顾可访问性与视口自适应。
-
-**常见追问**：嵌套组件既要跟随局部字号，又要保持页面级间距一致，如何选择 em 和 rem？
+**常见追问**：把同一工具栏放进宽度固定的侧栏后，4vw 留白会自动随侧栏变窄吗？
 
 ---
 
-## 411. 小程序的分包原理是什么？
+## 410. 小程序的分包原理是什么？
 
 > 原题 ID：`q3352`
 
@@ -13575,7 +13163,7 @@ vw 是视口宽度的 1%，em 相对当前元素（或父元素）font-size，re
 
 **回答框架**：
 
-说明主包、普通分包、独立分包和异步加载的依赖边界。
+对照主包和分包的资源边界，沿首次启动与跳转页面说明加载时机、依赖约束和预下载。
 
 **参考回答**：
 
@@ -13583,13 +13171,13 @@ vw 是视口宽度的 1%，em 相对当前元素（或父元素）font-size，re
 
 普通分包可使用主包允许共享的能力，一般不能直接同步依赖另一个分包的任意文件。独立分包可在主包尚未加载时作为入口启动，因此不能假定主包代码、全局状态和样式已经可用。分包预下载可以利用空闲时段，分包异步化则按基础库支持的方式处理特定跨包依赖。
 
-公开支持材料列出的常见限制为主包和单个分包分别不超过 2 MB，所有包合计一般不超过 30 MB，服务商代开发场景为 20 MB。平台规则会变化，发布时按对应项目类型、开发者工具和上传校验确认。
+分包只改变下载时机，不保证总体积下降。把各分包的低复用依赖都提到主包，反而会拉长冷启动。构建后按当前项目类型检查主包、各分包和整包体积，以对应平台的现行限制与上传校验为准。分别测试普通首页冷启动、首次跨包跳转和独立分包直达，核对实际下载量及缺失依赖。
 
 **常见追问**：哪些公共依赖放进主包会使分包失去收益，独立分包又需要哪些自包含资源？
 
 ---
 
-## 412. 哪些静态资源会阻塞页面渲染？解析阻塞与渲染阻塞有什么区别，如何优化？
+## 411. 哪些静态资源会阻塞页面渲染？解析阻塞与渲染阻塞有什么区别，如何优化？
 
 > 原题 ID：`q3355`
 
@@ -13599,46 +13187,26 @@ vw 是视口宽度的 1%，em 相对当前元素（或父元素）font-size，re
 
 **回答框架**：
 
-区分同步经典脚本、async、defer 与匹配媒体的样式表，优先关键 CSS，延迟非关键样式。
+沿先样式表后同步脚本的文档顺序推演阻塞关系，再比较 defer、async、模块、图片和字体。
 
 **参考回答**：
 
-浏览器解析 HTML 时，同步经典脚本阻塞 HTML 解析，可能推迟绘制，匹配当前媒体条件的头部样式表通常阻塞渲染；解决办法是 defer/async、把脚本放底部、CSS 内联关键样式/异步加载非关键 CSS。
+解析阻塞意味着 HTML 解析器暂时不能继续向后构建 DOM。渲染阻塞意味着浏览器需要等待某项条件才能绘制页面。二者会相互影响，但并不等同。
 
-先讲原理：浏览器渲染流程是 解析 HTML 构建 DOM → 构建 CSSOM → 合成渲染树 → 布局 → 绘制。CSS 是渲染阻塞资源（render-blocking），因为渲染树必须等 CSSOM 完成，否则会出现无样式闪烁（FOUC）；JS 是解析阻塞资源（parser-blocking），因为脚本可能用 document.write 或读取/修改 DOM，浏览器必须暂停 HTML 解析、等脚本下载并执行完再继续，同时脚本执行前还要等它前面的 CSS 加载完（因为脚本可能读取样式）。
+假设 head 中先有一个匹配当前媒体的外链样式表，随后是一个由解析器插入、没有 async 或 defer 的外部经典脚本。
 
-阻塞情况分类：
+1. 浏览器发现样式表后可以继续解析 HTML，但该样式表通常会延迟首次渲染。
+2. 解析器遇到同步脚本时停下，等待脚本可执行。脚本即使先下载好，也可能需要等待之前阻塞脚本的样式表。因此 CSS 在这里间接延迟了后续 DOM 构建。预加载扫描器仍可能提前发现后面的资源。
+3. 外部经典脚本改用 defer 后，可并行下载，通常在解析完成后按文档顺序执行，并推迟 DOMContentLoaded。async 不保证文档顺序，准备就绪时执行，若此时解析尚未结束，执行仍会占用主线程。模块脚本默认延迟执行。
+4. 普通图片下载不会因为正在传输就暂停 HTML 解析，但首图可能决定 LCP。字体策略影响文字的显示与替换。
 
-1) 普通 <script src>：阻塞 DOM 解析，可能延迟渲染，且会等待前面 CSS。
-2) <script async>：下载与解析并行，下载完立即执行，执行时仍阻塞解析，执行顺序不确定，适合独立无依赖脚本（如统计）。
-3) <script defer>：下载与解析并行，等 HTML 解析完、DOMContentLoaded 之前按顺序执行，不阻塞解析，适合有依赖的脚本。
-4) <link rel=stylesheet>：匹配当前媒体时通常阻塞渲染，也间接阻塞其后脚本执行。
-5) 图片、字体、iframe、video 等：不阻塞 DOM 解析，图片不阻塞渲染树构建但影响布局/绘制；字体可能造成 FOIT/FOUT。
-
-- 通俗类比：HTML 解析像流水线装配，遇到同步脚本就像工人被叫停去处理一个必须先完成的任务，整条线停住；
-- async 像叫了个外包，干完随时插进来打断；
-- defer 像预约好等主体装配完再按顺序处理。
-
-CSS 像设计图纸，没有图纸就没法上色（渲染），所以必须先拿到。 解决方案：
-
-- 脚本：加 defer（保序）或 async（不保序）；或把脚本放 </body> 前；用动态 import()/type=module（默认 defer 语义）。
-- CSS：关键 CSS 内联到 <head>，非关键 CSS 用 media 属性（如 media=print onload 切换）、preload + onload 异步加载，避免 @import（串行阻塞）。
-- 资源提示：preload/prefetch/preconnect/dns-prefetch 提前建立连接与下载。
-- 服务端：HTTP/2 多路复用、压缩、CDN、缓存。 区别核心：async 不保证顺序、下载完即执行、仍阻塞解析；defer 保证顺序、解析完执行、不阻塞解析；同步经典脚本阻塞解析并可能延迟绘制。CSS 阻塞渲染但不阻塞 DOM 解析（除非后面有脚本）。
-
-例如在允许此内联处理器的部署环境里，可预加载非关键样式并在加载完成后应用。若 CSP 禁止内联处理器，应使用合规脚本绑定加载事件。
-
-```html
-<link rel="preload" href="/extra.css" as="style"
-      onload="this.onload=null;this.rel='stylesheet'">
-<noscript><link rel="stylesheet" href="/extra.css"></noscript>
-```
+可优先缩减首屏样式与同步脚本，把只在交互后需要的代码按需加载。预留图片与文本空间，复测首屏绘制、布局偏移和脚本执行时间。
 
 **常见追问**：延迟加载非关键样式时，怎样避免首次绘制后出现明显的布局偏移？
 
 ---
 
-## 413. 如何实现事件监听？
+## 412. 怎样实现支持 on、off、once 和嵌套 emit 的同步事件总线？
 
 > 原题 ID：`q3360`
 
@@ -13648,19 +13216,11 @@ CSS 像设计图纸，没有图纸就没法上色（渲染），所以必须先�
 
 **回答框架**：
 
-事件监听本质是“发布-订阅”或“观察者模式”的一种实现：事件源维护一个回调列表，外部通过注册接口把 callback 放进去；当事件发生时，事件源遍历列表并调用回调，同时把事件对象作为参数传入；通俗类比：你给快递站留了电话（注册 callback），快递到了（事件触发）快递站就按你留的号码通知你（调用 callback）；你可以留多个号码，也可以随时取消；浏览器 DOM 中，addEventListener(type, listener, options) 会把 listener 注册到当前元素对应事件类型的监听器列表里；事件触发时，浏览器会经历捕获、目标、冒泡三个阶段，默认在冒泡阶段调用监听器
+用 Map 和有序监听列表管理订阅，按快照派发，以提前注销和 fired 标志处理递归触发。
 
 **参考回答**：
 
-事件监听就是先把回调函数注册到事件源上，事件触发时由事件源按注册顺序调用回调，浏览器 DOM 用 addEventListener 实现，Node.js 用 EventEmitter 实现。
-
-事件监听本质是“发布-订阅”或“观察者模式”的一种实现：事件源维护一个回调列表，外部通过注册接口把 callback 放进去；当事件发生时，事件源遍历列表并调用回调，同时把事件对象作为参数传入。
-
-通俗类比：你给快递站留了电话（注册 callback），快递到了（事件触发）快递站就按你留的号码通知你（调用 callback）。你可以留多个号码，也可以随时取消。 浏览器 DOM 中，addEventListener(type, listener, options) 会把 listener 注册到当前元素对应事件类型的监听器列表里。
-
-事件触发时，浏览器会经历捕获、目标、冒泡三个阶段，默认在冒泡阶段调用监听器；options 可传 capture、once、passive、signal。同一个 listener 对同一 type 和 capture 值只会注册一次，重复注册会被忽略。 Node.js 中对应的是 EventEmitter：on/once/addListener 注册，emit 触发，removeListener/off 移除。
-
-emit 时同步按注册顺序调用监听器，返回是否有监听器。
+下面实现一个同步事件总线。每种事件用一个数组保存回调，emit 按本次开始时的快照调用。它不模拟 DOM 的传播路径，也不实现 Node.js EventEmitter 对 error 事件等特殊情况的语义。
 
 ```js
 class EventBus {
@@ -13702,15 +13262,15 @@ class EventBus {
 }
 ```
 
-适用场景：UI 交互、组件通信、异步任务完成通知、解耦模块。
+本次派发期间新增或移除监听器不会改写已复制的回调列表，嵌套派发则读取最新列表。once 要在调用用户回调前移除自身。仅移除仍可能不够，例如前一个普通监听器先发起嵌套 emit，内层已经触发 once，但外层快照还保存旧包装器。fired 标志会阻止外层再次调用它。
 
-选择 callback 还是 addEventListener，取决于事件源是否原生支持事件模型；自定义对象通常自己实现 on/emit。
+示例允许重复注册，off 每次移除首个匹配项，回调抛错会打断当前派发。原生 DOM 则还要考虑捕获、目标和冒泡阶段，同一个目标上相同 type、监听器引用与 capture 的重复注册会被忽略。
 
-**常见追问**：emit 遍历快照时增删监听器会怎样？once 如何避免嵌套 emit 重复触发？原生 DOM 事件为什么需要在监听器内同步保存 event.currentTarget 才能交给异步处理？
+**常见追问**：如果前一个普通监听器先发起一次嵌套 emit，once 仅靠执行前 off 足够吗？为什么？
 
 ---
 
-## 414. position: fixed 元素宽度异常、被遮挡或随页面滚动时如何排查？
+## 413. position: fixed 元素宽度异常、被遮挡或随页面滚动时如何排查？
 
 > 原题 ID：`q3385`
 
@@ -13720,7 +13280,7 @@ class EventBus {
 
 **回答框架**：
 
-从包含块、宽度计算、层叠上下文和遮挡排查固定定位。
+先定位固定元素的包含块，再检查祖先变换、裁剪和层叠上下文，分别验证尺寸与滚动行为。
 
 **参考回答**：
 
@@ -13734,7 +13294,7 @@ fixed 自身会形成层叠上下文。子元素的 z-index 再大也不能跨�
 
 ---
 
-## 415. CORS 为什么需要预检请求（Preflight）？
+## 414. CORS 为什么需要预检请求（Preflight）？
 
 > 原题 ID：`q2557`
 
@@ -13744,7 +13304,7 @@ fixed 自身会形成层叠上下文。子元素的 z-index 再大也不能跨�
 
 **回答框架**：
 
-从跨源请求能力、预检触发条件、凭据和缓存解释预检。
+先判断请求方法、请求头和内容类型是否满足免预检条件，再追踪浏览器如何根据响应决定后续请求。
 
 **参考回答**：
 
@@ -13758,7 +13318,7 @@ fixed 自身会形成层叠上下文。子元素的 z-index 再大也不能跨�
 
 ---
 
-## 416. 如果emit的时候需要传入参数，怎么处理？
+## 415. 如果emit的时候需要传入参数，怎么处理？
 
 > 原题 ID：`q2564`
 
@@ -13800,7 +13360,7 @@ function save() {
 
 ---
 
-## 417. 前端组件如何在不破坏宿主对象语义的前提下进行包装与扩展？
+## 416. 前端组件如何在不破坏宿主对象语义的前提下进行包装与扩展？
 
 > 原题 ID：`q2816`
 
@@ -13810,7 +13370,7 @@ function save() {
 
 **回答框架**：
 
-保持宿主元素的原生语义，明确属性、事件、引用和类型的组合方式。
+列出需要保留的属性、方法接收者和对象身份，比较组合、代理和直接修改的影响，再做兼容性测试。
 
 **参考回答**：
 
@@ -13828,7 +13388,7 @@ React 18 常用 forwardRef，React 19 的函数组件可以直接接收 ref 属�
 
 ---
 
-## 418. 怎么取消一个正在进行的流式请求？
+## 417. 怎么取消一个正在进行的流式请求？
 
 > 原题 ID：`q3133`
 
@@ -13838,7 +13398,7 @@ React 18 常用 forwardRef，React 19 的函数组件可以直接接收 ref 属�
 
 **回答框架**：
 
-让客户端取消、HTTP 连接和服务端下游处理共享同一取消链。
+沿请求、读取循环与组件生命周期安排取消信号，区分主动中止与异常，最后释放读锁并清理状态。
 
 **参考回答**：
 
@@ -13873,7 +13433,7 @@ func stream(w http.ResponseWriter, r *http.Request) {
 
 ---
 
-## 419. 流式响应中 message 与 delta 等事件字段通常如何区分和处理？
+## 418. 流式响应中 message 与 delta 等事件字段通常如何区分和处理？
 
 > 原题 ID：`q3138`
 
@@ -13883,7 +13443,7 @@ func stream(w http.ResponseWriter, r *http.Request) {
 
 **回答框架**：
 
-先识别流式协议，再按消息、内容片段和结束语义组装结果。
+以一次流式返回为例，先按协议恢复事件，再按事件类型拼接增量、处理完成信号和错误。
 
 **参考回答**：
 
@@ -13893,11 +13453,15 @@ func stream(w http.ResponseWriter, r *http.Request) {
 
 Responses API 使用有类型的事件，例如 response.output_text.delta。其他协议可能按内容块开始、增量和结束划分。先按 UTF-8 与传输协议分帧，再按各自的事件契约解释，避免把网络字节块等同于一条消息。
 
+若同一条流还传输进度与正文，应按公开的事件类型分别更新状态栏和正文缓冲。按请求标识与序号处理重放和迟到帧，任务结束后只持久化已确认的正文。不要把工具参数、内部日志或未公开字段混入聊天记录。
+
+**首段结果迟到时** 点击提交后立即显示已接收状态并保留取消入口，超过体验阈值后展示真实可得的排队或处理阶段。只有已经收到可交付的输出才更新答案区，不能把动画或心跳算成首字。超时重试复用请求标识，停止旧连接并忽略迟到片段。将提交到确认、确认到首段正文、首段到完成分别埋点，定位耗时来自排队、推理还是代理缓冲。
+
 **常见追问**：多路工具参数交错返回时，用哪些索引或标识恢复各自的调用？
 
 ---
 
-## 420. 前端如何统一捕获未处理异常并建立监控闭环？
+## 419. 前端如何统一捕获未处理异常并建立监控闭环？
 
 > 原题 ID：`q3375`
 
@@ -13907,7 +13471,7 @@ Responses API 使用有类型的事件，例如 response.output_text.delta。其
 
 **回答框架**：
 
-分开采集运行时异常、资源错误和 Promise 拒绝，建立定位与修复验证流程。
+区分脚本、资源和异步错误入口，补充版本与现场信息，经过脱敏聚合后跟进告警与修复验证。
 
 **参考回答**：
 
@@ -13921,7 +13485,7 @@ Responses API 使用有类型的事件，例如 response.output_text.delta。其
 
 ---
 
-## 421. JavaScript/V8 如何判断对象可回收并执行垃圾回收？
+## 420. JavaScript/V8 如何判断对象可回收并执行垃圾回收？
 
 > 原题 ID：`q2448`
 
@@ -13931,7 +13495,7 @@ Responses API 使用有类型的事件，例如 response.output_text.delta。其
 
 **回答框架**：
 
-用从根可达性解释回收资格，再区分 V8 分代策略与应用持有。
+从根对象追踪可达性，说明不同代际的回收工作，再用意外保留引用解释仍然增长的堆。
 
 **参考回答**：
 
@@ -13945,7 +13509,7 @@ V8 使用分代管理。新生代针对短命对象优化，存活对象可能�
 
 ---
 
-## 422. Vue 2 双端 diff 怎样比较新旧子节点？首尾节点的 key 相同就能复用吗？
+## 421. Vue 2 双端 diff 怎样比较新旧子节点？首尾节点的 key 相同就能复用吗？
 
 > 原题 ID：`q2617`
 
@@ -13976,7 +13540,7 @@ V8 使用分代管理。新生代针对短命对象优化，存活对象可能�
 
 ---
 
-## 423. JS是单线程的，如何开启多进程？
+## 422. JavaScript 的单线程执行与多进程有什么关系？浏览器和 Node.js 分别能启动哪些工作者？
 
 > 原题 ID：`q2401`
 
@@ -13986,62 +13550,37 @@ V8 使用分代管理。新生代针对短命对象优化，存活对象可能�
 
 **回答框架**：
 
-1) JS 单线程指同一执行上下文只有一段代码在执行，为了避免 DOM 与共享内存竞态；2) 浏览器：Web Worker/SharedWorker/ServiceWorker，但不能操作 DOM；3) Node.js：child_process（fork/exec/spawn）、cluster（多进程共享端口）、worker_threads（真线程）；4) 按 CPU 密集程度选进程或线程。
+区分单个执行代理、进程与线程，再比较浏览器 Worker、Node 子进程和工作线程的隔离与通信成本。
 
 **参考回答**：
 
-JS 单线程指主线程执行 JS 代码是单线程的，但可以通过浏览器提供的 Web Worker、Node.js 的 child_process/cluster/worker_threads 等机制开启多进程或多线程，从而利用多核 CPU。
+同一 JavaScript 执行代理上的一段同步任务通常执行到让出控制权为止。宿主可以安排多个代理并行运行。异步 I/O、并行计算和创建操作系统进程是不同能力。
 
-首先明确：JS 语言本身是单线程的，指的是在同一个执行上下文中，同一时刻只有一段 JS 代码在执行。这是为了避免多线程同时操作 DOM 或共享内存带来的竞态问题。但 JS 的运行环境（浏览器、Node.js）并不是单线程的，它们提供了创建额外进程或线程的能力。
+浏览器可用 Dedicated Worker 做计算，通过 postMessage 收发结果，不能直接操作页面 DOM。SharedWorker 可服务符合共享条件的多个页面。Service Worker 用于网络代理和离线等事件处理，空闲时可能终止，不适合依赖常驻状态。网页一般不能指定操作系统进程的创建方式。
 
-在浏览器中：
-- Web Worker：可以创建一个独立的后台线程，运行 JS 代码，但不能操作 DOM，通过 postMessage 与主线程通信。
-- SharedWorker：多个页面共享一个 Worker。
-- ServiceWorker：主要用于网络代理和离线缓存，本质也是独立线程。
-注意：浏览器中通常不能直接创建多进程，但每个标签页可能对应一个渲染进程（由浏览器管理）。
+Node.js 可使用以下机制。
 
-在 Node.js 中：
-- child_process 模块：可以创建子进程，执行系统命令或运行另一个 Node.js 脚本。例如 fork() 会创建一个新的 Node.js 进程，并通过 IPC 通信。
-- cluster 模块：基于 child_process.fork，可以创建多个工作进程，共享同一个服务器端口，实现多核负载均衡。
-- worker_threads 模块：在同一进程内创建线程，各有独立的 V8 Isolate 和事件循环。通常用 MessagePort 和 postMessage 通信，可用 SharedArrayBuffer 显式共享二进制内存。适合 CPU 密集计算。
+- `child_process.fork` 启动独立的 Node.js 子进程，提供 IPC 通道。
+- `cluster` 可让多个工作进程共享服务端口，进程之间不会自动共享 JavaScript 堆。
+- `worker_threads` 在同一进程中创建工作线程，适合可拆分的计算任务。通常通过消息传值，也可转移缓冲区或显式共享内存。显式共享仍要考虑同步。
 
-通俗类比：JS 主线程就像一个餐厅里唯一的前台服务员，他一次只能服务一个顾客（单线程）。但餐厅可以雇佣更多服务员（多进程/多线程），他们各自服务不同的顾客，只是不能同时修改同一张订单（共享状态需要通信）。
-
-适用场景：CPU 密集型任务（如图像处理、大数据计算）用多进程/多线程；I/O 密集型任务用异步即可。
-
-浏览器 Worker 没有 window 或 document。以下假定 compute.js 是已实现的 Worker 入口。
-
-```js
-const worker = new Worker('./compute.js')
-worker.onmessage = event => console.log(event.data)
-worker.postMessage([1, 2, 3])
-```
-
-浏览器要使用 SharedArrayBuffer 一般需满足安全上下文和跨源隔离要求，例如主文档配置 Cross-Origin-Opener-Policy: same-origin（COOP）与 Cross-Origin-Embedder-Policy: require-corp（COEP），并确保子资源符合策略。
-
-Node.js 中以下方式按需选用，入口脚本分别负责进程、线程或 HTTP 服务。
+例如以下 Node.js CommonJS 入口按需启动一个子进程，假定 child.cjs 是已准备好的子进程入口。
 
 ```js
 const { fork } = require('node:child_process')
-const { Worker } = require('node:worker_threads')
-const cluster = require('node:cluster')
-
-if (cluster.isPrimary) {
-  fork('./child.js')
-  new Worker('./compute.cjs')
-  cluster.fork()
-} else {
-  require('./server.cjs')
-}
+const child = fork('./child.cjs')
+child.on('message', result => console.log(result))
+child.on('error', error => console.error(error))
+child.send({ type: 'compute', values: [1, 2, 3] })
 ```
 
-Node.js 16 起使用 cluster.isPrimary 判断主进程。多个工作进程共享监听端口时，Linux/macOS 默认由主进程轮询分发连接，Windows 默认由操作系统调度工作进程接收连接。
+重复执行计算时应限制并发并复用工作者，核对启动、通信和序列化成本。一般网络 I/O 可优先使用异步接口。
 
 **常见追问**：Node 的 cluster 和 worker_threads 分别适合什么场景？
 
 ---
 
-## 424. AJAX的原理，如何实现(手写), http状态码都有哪些，代表什么意思？
+## 423. 如何手写一个 AJAX 请求？怎样根据 HTTP 状态码与网络错误处理结果？
 
 > 原题 ID：`q2837`
 
@@ -14051,7 +13590,7 @@ Node.js 16 起使用 cluster.isPrimary 判断主进程。多个工作进程共�
 
 **回答框架**：
 
-用 XHR 实现异步 JSON 请求并区分 HTTP、网络与解析错误。
+用最小请求说明创建、发送和响应回调，分别处理 HTTP 状态、网络失败及超时。
 
 **参考回答**：
 
@@ -14088,7 +13627,7 @@ function ajax(url, method = 'GET', data = {}) {
 
 ---
 
-## 425. 小程序为什么是双线程，这样的优点和缺点？
+## 424. 微信小程序传统 WebView 模式为什么分为逻辑层和视图层？这种架构有何代价？
 
 > 原题 ID：`q3243`
 
@@ -14098,32 +13637,319 @@ function ajax(url, method = 'GET', data = {}) {
 
 **回答框架**：
 
-逻辑层与渲染层分别调度，通过宿主桥同步。权衡隔离、更新延迟与多页面开销，用小范围 setData、WXS 或 Worklet 优化高频交互。
+沿事件上报和 setData 更新说明两层职责，权衡权限管理、调度隔离与跨层通信成本。
 
 **参考回答**：
 
-小程序采用逻辑层与渲染层分离的双线程架构，核心是为了安全管控与流畅体验，代价是通信开销和部分能力受限。
+以微信小程序传统 WebView 渲染模式为例，所谓“双线程”强调逻辑层和视图层分离，不能把它理解为宿主进程始终只有两个操作系统线程。
 
-小程序运行在宿主App（微信/支付宝等）内，宿主既要保证第三方代码不能乱来，又要保证页面不卡。于是把运行环境拆成两个线程：
-1）逻辑层（AppService）：跑开发者的JS，负责业务逻辑、数据、调用API。它没有DOM/BOM，不能直接操作页面。
-2）渲染层（WebView/原生渲染）：负责把WXML+WXSS渲染成界面，处理用户交互事件。
-两层通过宿主提供的Native层（微信里是WeixinJSBridge，底层走JSCore/V8 + WebView）做消息中转，setData就是把数据从逻辑层序列化后发到渲染层再更新视图。
+- 逻辑层执行页面业务代码，管理数据并调用宿主提供的 API，无法像普通网页一样直接访问视图层 DOM。
+- 视图层根据模板、样式和数据渲染页面。用户动作通过宿主桥接机制传向逻辑层。逻辑层调用 setData，把需要展示的数据变更送回视图层。
 
-为什么这么设计：
-- 安全：第三方JS被关在沙箱里，拿不到DOM，也就无法随意篡改宿主页面、跳转、窃取其他小程序数据，符合平台强管控诉求。
-- 性能/体验：两层分开调度，逻辑层忙时，已在渲染侧运行的滚动或动画仍可能继续，但依赖逻辑层响应的事件和数据更新仍会延迟；同时多个页面可复用同一逻辑层，减少资源占用。
-- 管控与跨端：逻辑层不依赖具体渲染引擎，便于平台统一注入API、做审核与灰度，也方便一套代码跑在iOS/Android/开发者工具上。
+分离后，宿主可以控制能力暴露范围，视图侧部分滚动或动画也可独立推进。安全性还依赖平台的沙箱、权限和宿主实现。需要逻辑层响应的交互仍可能因繁重计算而延迟。
 
-通俗类比：逻辑层像餐厅后厨，渲染层像前厅服务员。后厨不能直接跑到客人面前，只能把做好的菜（数据）通过传菜口（Native桥）递出去，服务员再摆盘上桌。好处是前厅能独立完成部分工作，坏处是每次上菜都要走一趟传菜口，传得越多越慢。
-
-缺点：
-- 通信成本：setData要跨线程序列化+传输，数据量大或调用频繁时明显卡顿，这是常见的性能瓶颈之一。
-- 能力受限：逻辑层无DOM，不能像H5那样直接操作节点，很多库（依赖DOM的）不能直接用。
-- 状态同步复杂：逻辑层与渲染层状态可能短暂不一致，事件回传也有延迟，动画、手势跟手性不如原生。
-- 调试与心智负担：跨线程问题难排查，需要理解setData机制。
-
-传统多页面模式下，保留多个 WebView 会增加内存占用，页面栈深度也受平台限制。微信小程序的 WebView 模式可用 WXS 在视图层处理部分高频事件。Skyline 可结合手势组件与 Worklet 在 UI 线程运行适合的动画逻辑，减少跨线程往返，业务状态仍需妥善同步。
+代价是序列化、跨层通信和状态同步。应只提交视图需要的变化字段，合并高频更新，控制长列表渲染范围。依赖 DOM 的网页库通常不能直接搬到逻辑层。其他渲染引擎的线程安排和可用 API 需按实际宿主确认。
 
 **常见追问**：setData 数据量大为什么会卡？怎么优化？
+
+---
+
+## 425. 低代码画布包含大型 JSON 和多个同类输入框时，如何只更新目标组件并支持撤销？
+
+> 原题 ID：`q7944`
+
+**高频程度**：★★★
+
+**考察点**：用稳定实例标识、局部不可变更新和逆操作降低编辑成本。
+
+**回答框架**：
+
+分离组件实例、布局顺序与选中态，按一次输入追踪写入、渲染和撤销。
+
+**参考回答**：
+
+给每个组件实例分配稳定 ID，组件类型只决定渲染器。按 ID 存属性，父节点另存子节点顺序。两个同类型输入框即使交换位置也仍对应各自的 ID，不能用当前数组下标决定数据归属。
+
+对一次文字输入，更新目标属性和必要的祖先引用，保留其他分支的引用。订阅组件只读取相关字段，避免每次按键都序列化整个页面。撤销栈记录实例 ID、属性路径及变更前后值，同一输入的一串按键可合并。服务端保存携带基准版本，发生冲突时先校验目标路径是否已被其他人修改。用实际重渲染数量和输入至绘制延迟验证。
+
+**常见追问**：用户删除组件后又撤销，如何恢复原 ID 和它在父容器里的位置？
+
+---
+
+## 426. 浏览器本地做文本嵌入和相似度检索，如何验证准确率、内存成本与可用范围？
+
+> 原题 ID：`q7946`
+
+**高频程度**：★★★
+
+**考察点**：检查模型与索引兼容性、端侧算力和下载开销、数据访问范围。
+
+**回答框架**：
+
+先估算向量存储和逐条比较代价，再用设备分层与标注查询验证。
+
+**参考回答**：
+
+例如一万条 384 维的 float32 向量仅原始数据就约 14.65 MiB，尚未计入模型、文本和索引。若文档与查询使用同一版本与预处理方式的模型且都已归一化，可用点积排序。小集合可以先做精确扫描，放入 Worker 以免阻塞输入和绘制。
+
+用有标注的问题测 Recall@k、弱相关误召和无结果率，再分冷启动、热启动测试模型下载、首查延时与峰值内存。保留模型版本与索引版本，变更时成套重建。浏览器收到的数据能被本机用户读取，必须在下发前完成权限过滤。低端设备或受限文档应走服务端检索。
+
+**常见追问**：两版嵌入模型维度相同，为什么仍要检查模型版本再加载旧索引？
+
+---
+
+## 427. 网页视差滚动如何产生纵深感？怎样避免滚动卡顿和动效不适？
+
+> 原题 ID：`q7952`
+
+**高频程度**：★★★
+
+**考察点**：解释图层相对位移与浏览器绘制开销的关系。
+
+**回答框架**：
+
+将滚动进度映射成不同图层的位移，控制采样频率和可见范围。
+
+**参考回答**：
+
+设页面自然滚动了 100 像素，前景随页面上移 100 像素，背景额外向下平移 40 像素，视觉上只上移 60 像素，产生远处移动较慢的感觉。为背景预留裁剪范围，防止平移后露出空白，内容和可交互控件仍保持可读的自然布局。
+
+实现时按区块进入视口的进度计算位移，滚动监听只记录位置，在同一帧集中更新 transform。尺寸变化后重算边界，离屏区块停止更新。用性能面板检查重排和长任务，为偏好减少动态效果的用户提供静态布局。
+
+**常见追问**：为什么循环读取每个元素的位置、立刻写回样式，可能比一次批量读取后再写更慢？
+
+---
+
+## 428. HTML attribute 与 DOM property 有什么区别？为什么输入框当前值和标记可能不同？
+
+> 原题 ID：`q8504`
+
+**高频程度**：★★★★
+
+**考察点**：区分内容属性、IDL 属性、反射规则和表单控件的实时状态。
+
+**回答框架**：
+
+对比读取方式，用用户输入及表单重置举例，再解释布尔属性的存在性。
+
+**参考回答**：
+
+内容属性写在 HTML 上，用 getAttribute 读取时通常得到字符串，属性不存在时得到 null。DOM property 是对象接口上的属性，可以返回布尔值、数字或对象。部分 property 会反射内容属性，转换规则取决于具体接口。
+
+例如输入框初始标记为 value="A"，用户输入 B 后，input.value 反映当前值 B，input.defaultValue 和 getAttribute("value") 仍可为 A。重置表单时会按默认值恢复。设置当前 value 并不等同于改写初始标记。
+
+复选框的 checked 内容属性表示默认选中状态，写 checked="false" 仍然表示该属性存在。操作当前选中状态应设置 input.checked，操作默认状态则看 defaultChecked。
+
+**常见追问**：框架做表单回填时，为什么仅修改 HTML 属性可能覆盖不了用户刚输入的内容？
+
+**核验资料**：[developer.mozilla.org 技术文档](https://developer.mozilla.org/en-US/docs/Web/API/HTMLInputElement/checked)
+
+---
+
+## 429. 业务前端为什么组合使用 React、TypeScript 和 Tailwind？怎样验证这套选型适合团队？
+
+> 原题 ID：`q8510`
+
+**高频程度**：★★
+
+**考察点**：区分视图组织、静态类型和样式约束分别能解决的问题。
+
+**回答框架**：
+
+结合高频改动页面拆解三种职责，给出失效边界和可比较的试点。
+
+**参考回答**：
+
+以审批台为例，React 可把列表、详情和操作区按状态拆开，尽量让筛选条件只有一个可信来源。TypeScript 用可辨识联合描述待审、通过和驳回等状态，使修改接口时能定位受影响的分支。网络数据到达时仍须做运行时校验。
+
+Tailwind 的工具类适合将间距、断点和颜色限制到设计规范内，重复的按钮和表单仍应抽成带变体的组件。运行时拼出不完整的类名可能无法被构建过程发现，可把状态映射到完整类名。
+
+选一个有权限、异步错误和移动端适配的真实页面做试点，比较交付时长、类型错误、样式回归、构建成本与现有组件复用率。若团队已有成熟组件体系，迁移和培训也应计入成本。
+
+**常见追问**：第三方接口加了一个新状态，如何让编译期检查和运行时降级各自生效？
+
+---
+
+## 430. React 页面输入时明显卡顿，如何定位并减少重复渲染？哪些工作可以由编译器自动完成？
+
+> 原题 ID：`q8511`
+
+**高频程度**：★★★
+
+**考察点**：区分渲染次数、计算成本、提交和浏览器布局，理解自动记忆化的适用范围。
+
+**回答框架**：
+
+分层测量一次交互，收窄更新范围，再讨论缓存、调度和虚拟列表的取舍。
+
+**参考回答**：
+
+先固定数据量、设备和操作，用 Profiler 定位每次击键触发的组件与耗时，再用浏览器时间线区分脚本、布局和绘制。开发模式下的额外调用不能直接当成线上耗时。
+
+例如搜索框更新了整个页面，可以先将输入状态下沉，把高频变化的上下文与稳定配置拆开。对昂贵且输入经常不变的子树，再考虑 memo 和稳定的引用。若每次查询都真的改变了结果，应减少计算量、虚拟化长列表，或推迟非紧急结果区更新，输入框仍同步响应。
+
+启用 React Compiler 的项目里，编译器能为符合条件的组件和值自动做记忆化。它无法消除必须执行的重计算、网络请求或大量 DOM 的布局开销。用相同交互回放对比提交耗时和输入延迟，并检查缓存依赖是否导致旧数据。
+
+**常见追问**：为什么给列表项加上 memo 后，父组件每次传入的新对象仍可能使优化失效？
+
+**核验资料**：[react.dev 技术文档](https://react.dev/learn/react-compiler/introduction)
+
+---
+
+## 431. 圣杯布局和双飞翼布局如何实现两侧固定、中间自适应？二者有什么差别？
+
+> 原题 ID：`q8514`
+
+**高频程度**：★★
+
+**考察点**：用浮动、负外边距和盒模型推演经典三栏布局，识别窄屏失效条件。
+
+**回答框架**：
+
+先确定源顺序与浮动位置，再解释两种为中间内容腾出空间的方法，最后给现代实现。
+
+**参考回答**：
+
+经典写法让中栏在源码中靠前，三栏左浮动，中栏占满容器宽度。左栏用负的整行宽度回到行首，右栏用自身宽度的负外边距回到行尾。此时左右栏会压住中间内容，需要额外留白。
+
+圣杯布局给外层容器设置左右内边距，再通过相对定位把两侧栏移入预留区域。双飞翼布局在中栏增加内层包装，用左右外边距避开侧栏，减少两侧的定位操作。
+
+两者都要处理浮动清除、最小宽度和长单词溢出。
+
+新项目可用 Grid 将轨道设为 200px minmax(0, 1fr) 160px，按区域安排内容，并在窄屏切换为单列。改变视觉顺序时应同时检查键盘焦点和阅读顺序。
+
+**常见追问**：如果中栏里有一张宽图或很长的网址，为什么一个 1fr 轨道仍可能撑宽容器？
+
+---
+
+## 432. Webpack 热模块替换如何在不整页刷新的情况下更新代码？什么时候会退化为刷新？
+
+> 原题 ID：`q8515`
+
+**高频程度**：★★
+
+**考察点**：理解增量编译、更新通知、模块接受边界和副作用清理。
+
+**回答框架**：
+
+按编译端、通知链路和浏览器运行时分解，再说明状态保留条件。
+
+**参考回答**：
+
+开发服务器监听文件变化，编译器增量生成更新清单与代码块。客户端收到新构建的通知后，由 HMR 运行时获取更新，沿模块依赖关系寻找能接受变更的边界。通知连接和传输更新代码是两个环节。
+
+若修改可接受，运行时清理失效模块，替换模块工厂，再由接受回调或框架适配层更新视图。模块创建的定时器、监听器和订阅需要在 dispose 阶段释放，必要时显式交接状态，否则改几次代码就可能注册多份回调。
+
+若变更一路向上传播仍无人接受，热更新可能中止，开发客户端可根据配置回退到整页刷新。业务组件状态能否保留还取决于框架集成和组件签名兼容性。
+
+**常见追问**：改一次文件就多发一次网络请求，如何验证是热更新残留监听器造成的？
+
+**核验资料**：[webpack.js.org 技术文档](https://webpack.js.org/concepts/hot-module-replacement/)
+
+---
+
+## 433. ES2015 为对象操作增加了哪些常用方法？Object.assign 与对象展开有什么差异？
+
+> 原题 ID：`q8516`
+
+**高频程度**：★★
+
+**考察点**：区分标准版本、属性枚举、赋值语义与浅复制。
+
+**回答框架**：
+
+分别举出比较、复制和原型操作的例子，再用访问器和嵌套引用说明边界。
+
+**参考回答**：
+
+Object.is 按 SameValue 比较，两个 NaN 相等，正零和负零不同。Object.assign 将来源对象自身可枚举的字符串键和 Symbol 键复制到目标，后面的同名属性覆盖前面的。Object.setPrototypeOf 能改变原型，但频繁改变已有对象的原型会让执行与维护更复杂。
+
+对象字面量的展开语法在 ES2018 标准化。Object.assign 写入目标时可能触发目标的 setter，而展开会在新对象上创建数据属性。
+
+两者读取来源时都可能调用 getter，都不按原属性描述符复制访问器。
+
+例如复制含有嵌套配置的对象后，改副本里同一个嵌套对象的字段，原对象也会看到变化。要保留描述符或隔离深层状态，应按数据类型选择专门的复制策略。
+
+**常见追问**：为什么可以用对象展开复制普通对象，却不能直接用数组展开复制一个不可迭代的普通对象？
+
+**核验资料**：[developer.mozilla.org 技术文档](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Spread_syntax)
+
+---
+
+## 434. JavaScript 严格模式如何开启？哪些原本静默的错误会暴露出来？
+
+> 原题 ID：`q8517`
+
+**高频程度**：★★
+
+**考察点**：从作用范围、调用时的 this 和赋值语义解释严格模式。
+
+**回答框架**：
+
+先说明脚本、函数、模块和类的规则，再用两次调用和一次非法赋值做对照。
+
+**参考回答**：
+
+普通脚本或参数列表简单的函数可在开头的指令序言中写 "use strict"。ES 模块和类体自动使用严格模式。带默认值、解构或剩余参数的函数不能在自身函数体里直接放这条指令，可在外层开启。
+
+严格模式下给未声明的标识符赋值会抛 ReferenceError，写入不可写的数据属性可能抛 TypeError。对于普通函数，以 f() 裸调用且没有显式接收者时，严格函数中的 this 为 undefined。用 obj.f() 调用时接收者仍是 obj。
+
+排查从脚本迁移到模块的故障时，先查意外全局变量、依赖默认 this 的回调和只读属性写入。严格模式本身不检查参数类型，也不能当作执行不可信脚本的隔离机制。
+
+**常见追问**：把 obj.f 先赋给独立变量再调用，为什么结果可能与 obj.f() 不同？
+
+**核验资料**：[developer.mozilla.org 技术文档](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Strict_mode)
+
+---
+
+## 435. Vue 模板常用哪些修饰符？事件修饰符的顺序为什么会改变结果？
+
+> 原题 ID：`q8518`
+
+**高频程度**：★★
+
+**考察点**：区分事件传播、浏览器默认行为、监听选项和表单值转换。
+
+**回答框架**：
+
+按作用对象分类，以子元素点击说明顺序，再讨论被动监听和表单转换边界。
+
+**参考回答**：
+
+在 Vue 3 中，事件的 .stop 调用停止传播，.prevent 取消可取消事件的默认行为，.self 要求事件目标就是绑定元素。.capture、.once 和 .passive 则对应监听选项，键盘事件还能用 .enter 等过滤。
+
+顺序会影响生成的检查代码。父元素监听 click.prevent.self 时，子元素点击也可能先被取消默认行为，再因目标不匹配而返回。改为 click.self.prevent，子元素触发时会先返回。被动监听承诺不主动取消默认行为，不应把 .passive 与 .prevent 组合使用。
+
+v-model 的 .trim、.number 和 .lazy 分别处理空白、数值转换和更新时机。转换失败可能保留原字符串，提交前仍须校验业务范围。
+
+**常见追问**：在卡片内部放一个链接，如何让链接正常跳转，同时避免触发卡片的点击处理？
+
+**核验资料**：[vuejs.org 技术文档](https://vuejs.org/guide/essentials/event-handling.html)
+
+---
+
+## 436. Vue Router 的全局、路由独享和组件内导航守卫如何分工？参数变化时哪些不会重跑？
+
+> 原题 ID：`q8519`
+
+**高频程度**：★★
+
+**考察点**：理解导航确认顺序、复用组件的更新时机与权限边界。
+
+**回答框架**：
+
+按离开、进入、解析和确认梳理顺序，再推演同一路由切换资源 ID。
+
+**参考回答**：
+
+以 Vue Router 4 为例，离开旧组件的守卫可提示未保存编辑。全局 beforeEach 适合检查登录态，复用组件的 beforeRouteUpdate 处理参数变化。进入新路由记录时执行 beforeEnter，解析异步组件后再运行进入组件的 beforeRouteEnter，最后经过全局 beforeResolve 才确认导航。
+
+确认后的 afterEach 可做埋点并检查导航失败信息，无法靠它取消跳转。需阻止导航时在前置守卫中返回 false，或返回目标位置做重定向，注意放行登录页以防循环。
+
+例如从 /users/1 到 /users/2 复用同一路由记录，beforeEnter 不会仅因 id 改变而重跑。可用更新守卫或监听参数重新加载，并取消旧请求。后端仍要逐次校验资源权限。
+
+**常见追问**：异步权限查询返回时用户已经开始另一次导航，怎样防止旧结果覆盖当前页面？
+
+**核验资料**：[router.vuejs.org 技术文档](https://router.vuejs.org/guide/advanced/navigation-guards.html)
 
 ---

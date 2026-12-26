@@ -1,6 +1,6 @@
 # AI Infra 手撕与编程
 
-> 题目数量：**28** ｜ 渲染时间：自动 ｜ 源：authored/ai-coding.jsonl
+> 题目数量：**31** ｜ 渲染时间：自动 ｜ 源：authored/ai-coding.jsonl
 
 ---
 
@@ -70,6 +70,8 @@ class MultiHeadAttention(nn.Module):
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
 
         if attn_mask is not None:
+            # 批量有效键 (B, L_k) 要先扩成 (B, 1, 1, L_k) 再传入。
+            # 自注意力的因果保留区可传 (L, L) 的下三角布尔矩阵。
             scores = scores.masked_fill(attn_mask == 0, float("-inf"))
 
         # FP16/BF16 下建议在 FP32 做 softmax 提升数值稳定性，再转回原精度
@@ -96,7 +98,7 @@ class MultiHeadAttention(nn.Module):
 
 **3. 时间、空间与访存复杂度分析（设 $L_q = L_k = L, D = H \cdot d_k$）**
 - **计算复杂度（FLOPs）**：Q/K/V/O 四个投影总计 $4 \times 2 B L D^2 = 8 B L D^2$；注意力矩阵乘 $QK^T$ 与 $PV$ 总计 $4 B L^2 D$。总时间复杂度 $O(B L D^2 + B L^2 D)$。
-- **空间与 HBM 访存复杂度**：标准朴素实现需显式物化 $(B, H, L, L)$ 的 `scores` 和 `attn_weights` 矩阵，空间与 HBM 读写复杂度均为 $O(B H L^2)$，长序列下严重受限于显存容量与带宽（Memory-Bound）。
+- **空间与 HBM 访存复杂度**：标准朴素实现需显式物化 $(B, H, L, L)$ 的 `scores` 和 `attn_weights` 矩阵，仅这些中间量就占 $O(BHL^2)$ 空间，另有 $O(BLD)$ 的投影激活。显式写回和重读分数、概率会带来二次增长的流量，实际 HBM 读写还取决于缓存与矩阵乘法分块。逐元素操作常受带宽限制，整个算子的瓶颈需实测。
 
 **加分项：**
 
@@ -239,7 +241,7 @@ cudaError_t sum_reduce(const float* in, float* out, size_t n, cudaStream_t strea
 
 多头因果自注意力（Causal Multi-Head Attention）通过在缩放点积分数上叠加**上三角掩码（`torch.triu(..., diagonal=1)`）**并将未来位置填充为 `-inf`，确保第 $i$ 个 Token 只能关注位置 $j \le i$ 的历史信息。
 
-**因果遮罩必须加在 Softmax 之前，绝对不能放在 Softmax 之后直接乘 0**：因为 Softmax 的分母包含所有位置的指数和 $\sum_{k=1}^L e^{s_{i,k}}$，若在 Softmax 之后乘 0，一方面未来位置的分数 $s_{i,j} (j>i)$ 已经参与了分母计算，导致**未来信息通过归一化常数泄漏**且反向传播时会向未来 $K_j$ 传递非零梯度；另一方面，把部分概率直接清零会导致当前行权重之和 $\sum_{j \le i} p_{i,j} < 1$，彻底破坏注意力加权平均的尺度稳定性。
+**因果遮罩必须加在 Softmax 之前，绝对不能放在 Softmax 之后直接乘 0**：因为 Softmax 的分母包含所有位置的指数和 $\sum_{k=1}^L e^{s_{i,k}}$，若在 Softmax 之后乘 0，一方面未来位置的分数 $s_{i,j} (j>i)$ 已经参与了分母计算，导致**未来信息通过归一化常数泄漏**且反向传播时可能向未来 $K_j$ 传递非零梯度；另一方面，把部分概率直接清零会导致当前行权重之和 $\sum_{j \le i} p_{i,j} < 1$，彻底破坏注意力加权平均的尺度稳定性。
 
 **详细展开：**
 
@@ -307,7 +309,8 @@ class CausalMultiHeadAttention(nn.Module):
 - **错误做法（Softmax 后乘 0）**：
   $$\tilde{p}_{i,j} = \frac{e^{s_{i,j}}}{\sum_{k=1}^{i} e^{s_{i,k}} + \underbrace{\sum_{k=i+1}^{L} e^{s_{i,k}}}_{Z_{\text{future}}}} \quad (j \le i)$$
   1. **信息泄漏**：合法位置的权重 $\tilde{p}_{i,j}$ 显式依赖未来项 $Z_{\text{future}}$，训练时模型可通过分母大小“偷看”未来 Token 特征，造成严重的训练-推理不一致（Train-Inference Mismatch）。
-  2. **权重和变小**：例如一行分数相同时，第一行仅保留 $1/L$ 的权重。事后再归一化在精确算术且保留项的概率和非零时可恢复分布，但在有限精度下保留项可能已全部下溢。
+  2. **反向传播**：记未遮蔽的整行 Softmax 为 $p$，对 $m\le i<j$ 有 $\partial\tilde p_{i,m}/\partial s_{i,j}=-p_{i,m}p_{i,j}$。未来打分仍影响保留权重；传到未来键的总梯度还取决于上游梯度及各项是否抵消。
+  3. **权重和变小**：例如一行分数相同时，第一行仅保留 $1/L$ 的权重。事后再归一化在精确算术且保留项的概率和非零时可恢复分布，但在有限精度下保留项可能已全部下溢。
 
 **3. 复杂度分析**
 - 手写实现耗时 $O(BLD^2+BL^2D)$，显式分数矩阵占 $O(BHL^2)$ 空间，缓存的布尔因果掩码另占 $O(L_{\max}^2)$。掩码不会减少上述稠密矩阵乘法的运算量。
@@ -419,6 +422,11 @@ __global__ void sgemm_tiled_kernel(
 按组重排输出块索引可使相邻调度的块更可能复用同一行或列的输入分块。收益取决于矩阵尺寸、L2 容量及实际调度，需在相同精度和输入下测量。
 
 > **⚠️ 雷区：** 缺少第二次 `__syncthreads()` 时，快 Warp 可能在慢 Warp 读完前覆盖缓存。边界线程也须参加块同步，不能提前返回。行主序下应让相邻的 `threadIdx.x` 对应连续列。
+
+**用 128 方阵区分 FMA 数和 FLOPs**
+
+- 结果有 128² 个元素，每个元素对长度为 128 的向量求内积，用从零累加的 FMA 表示时为 128³，即 2,097,152 次乘加。
+- 性能统计通常按一乘一加计 2 FLOPs，共约 4.19 MFLOP，若严格按朴素点积的独立操作数计算，每个输出为 128 次乘与 127 次加。
 
 **常见追问**：如果在 Shared Memory Tiling 基础上引入 2D 寄存器分块（如每个 Block 算 128×128，每个线程算 8×8），如何估算单个 SM 上最多能驻留多少个 Active Block（Occupancy）以及如何避免寄存器溢出（Register Spilling）？
 
@@ -555,7 +563,7 @@ torch.testing.assert_close(out, a + b)
 
 **2. 接入自动求导**
 
-本例输入形状相同且没有广播，两个输入的梯度都等于上游梯度。通过 Dispatcher 调用前，在扩展导入后注册一次即可。
+训练时要调用 torch.ops.my_ops.vec_add；直接从 my_vec_add.vec_add 进入 CUDA 包装函数会绕过该算子的 Dispatcher 注册和反向规则。这里两个输入形状相同且没有广播，两个输入的梯度都等于上游梯度。通过 Dispatcher 调用前，在扩展导入后注册一次即可。
 
 ```python
 def backward(ctx, grad_out):
@@ -569,7 +577,22 @@ torch.library.register_autograd("my_ops::vec_add", backward)
 
 **加分项：**
 
-使用 `torch.compile` 时还要为 schema 注册 `torch.library.register_fake`，返回与实际实现的尺寸、设备、类型和步长一致的假张量。CUDA Graph 捕获还取决于流、地址稳定性及主机同步操作。
+使用 `torch.compile` 时还要为 schema 注册 `torch.library.register_fake`，返回与实际实现的尺寸、设备、类型和步长一致的假张量。本例面向稠密 CUDA 张量，C++ 先把 a 连续化，再创建同布局输出。假实现不能直接沿用任意非连续输入的步长。
+
+```python
+@torch.library.register_fake("my_ops::vec_add")
+def vec_add_fake(a, b):
+    torch._check(a.device.type == "cuda" and a.device == b.device)
+    torch._check(a.dtype == b.dtype)
+    torch._check(a.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64))
+    torch._check(a.dim() == b.dim())
+    for sa, sb in zip(a.shape, b.shape):
+        torch._check(sa == sb)
+    torch._check(a.numel() <= 2147483647 * 256)
+    return torch.empty_like(a.contiguous())
+```
+
+导入并注册后，用连续和转置输入分别做 torch.library.opcheck 和数值对照。前者检查注册是否符合约定，梯度数值可另用双精度 gradcheck 验证。CUDA Graph 捕获还取决于流、地址稳定性及主机同步操作。
 
 > **⚠️ 雷区：** 生产中最致命的三个坑：① 启动 Kernel 时忘记传入 `at::cuda::getCurrentCUDAStream()`，导致算子跑在默认流 0 上，在多流异步或 **CUDA Graph** 下引发竞态错数甚至直接报错；② 多卡 DDP/TP 训练时忘记加 `CUDAGuard`，在非 0 号卡上触发 `illegal memory access`；③ 忘记对切片/转置后的输入调 `.contiguous()`，直接拿 `data_ptr()` 线性索引读出一堆错位垃圾数据。
 
@@ -647,14 +670,14 @@ void launch_transpose(const float* in, float* out, size_t M, size_t N) {
 **2. 访存与 Bank Conflict 原理：**
 - **合并访存**：按 32 B 扇区计，若 32 个线程各向不同扇区写一个 float，有效字节占比为 `4/32=1/8`。这是扇区利用率，不能当作实测带宽比例。示例中相邻线程读写相邻列，完整且起始地址按 32 B 对齐的 Warp 只需 4 个扇区，边界或错位时利用率会降低。
 - **Bank Conflict 消除**：FP32 下每 Bank 宽 4B、共 32 Bank。若声明 `tile[32][32]`，写回阶段 `tile[threadIdx.x][col]` 中 32 线程访问同列不同行，地址步长 32，全部落入同一 Bank 触发 32-way Conflict；改为 `tile[32][33]` 后，第 `r` 行第 `c` 列映射到 `(33r + c) % 32 = (r + c) % 32`，32 个线程严格分散到 32 个不同 Bank。
-- **复杂度分析**：时间复杂度 $O(MN / P)$，全局内存总访存量 $2MN \times 4\text{B}$（1 读 1 写），属于典型 Memory-Bound 算子，采用 `BLOCK_ROWS = 8` 让单线程处理 4 个元素可增加指令级并行（ILP）并降低 Block 调度开销。
+- **复杂度分析**：总工作量 $O(MN)$，每块占用 $32\times33\times4$ 字节共享内存，逻辑全局访存量 $2MN \times 4\text{B}$（1 读 1 写），属于典型 Memory-Bound 算子，采用 `BLOCK_ROWS = 8` 让单线程处理 4 个元素有利于指令级并行（ILP），相对每元素一线程减少了每块所需的线程数。
 
 **加分项：**
 
 - **向量化布局**：33 个 float 的行距无法保证每行都按 16 B 对齐。对起始地址对齐、行宽为 32 个 float 的分块，标量 `col ^ row` 会扰动向量内部顺序。可按四个 float 一组，令 `chunk = col >> 2`、`phys_chunk = chunk ^ (row & 7)`、`phys_col = 4 * phys_chunk + (col & 3)`，读写双方使用相同映射。这样保留组内顺序及组首对齐。转置后还要重新组织连续向量，边缘不足四项时用标量。需按具体指令和线程映射验证 Bank Conflict，TMA 另有硬件支持的布局及对齐约束。
-- **Diagonal Block Indexing（对角块映射）**：当矩阵宽为 2 的大幂次（如 4096）时，按行/列映射的相邻 Block 容易集中在同一 DRAM Partition 引发 Partition Camping，通过将 `blockIdx` 做对角映射可打散显存通道竞争。
+- **Diagonal Block Indexing（对角块映射）**：若实测显示相邻块集中访问某些显存分区，可以尝试对角重排块索引后比较吞吐。分区映射取决于硬件，不能仅凭矩阵宽度是 2 的幂判断。
 
-> **⚠️ 雷区：** 切忌忘记翻转 `blockIdx.x` 和 `blockIdx.y` 而直接按 `out[x * M + y]` 写回，那样依然是跨步写 Global Memory，Shared Memory 完全白用；同时切勿在 `if (x < N && y < M)` 分支内部调用 `__syncthreads()`，否则边界 Block 会触发线程死锁。
+> **⚠️ 雷区：** 切忌忘记翻转 `blockIdx.x` 和 `blockIdx.y` 而直接按 `out[x * M + y]` 写回，那样依然是跨步写 Global Memory，Shared Memory 完全白用；同时切勿在 `if (x < N && y < M)` 分支内部调用 `__syncthreads()`，否则边界块内线程可能在不同分支执行同步，行为未定义，可能挂起或产生错误结果。
 
 **常见追问**：转置引入 float4 向量化或 Hopper TMA 时，如何同时满足地址对齐、边界处理和共享内存访问要求？
 
@@ -814,7 +837,7 @@ class GroupedQueryAttention(nn.Module):
 
 > **实现边界**：使用 `F.scaled_dot_product_attention(q, k, v, enable_gqa=True)` 时，传入尚未扩展的 K/V，要求 K、V 头数相同且能整除 Q 头数。设备和后端支持有限，可能仍会物化扩展。应验证掩码语义、全遮蔽行行为和峰值显存。
 
-**常见追问**：在 Decode 阶段（S_q = 1），把 Q 变形为 (B, Hkv, group_size, d) 后与 K 直接做矩阵乘，为什么能把原本的 GEMV 变成小 GEMM 并显著提升 Tensor Core 利用率？
+**常见追问**：单步 Decode 时，将同组 Q 头排为 (B, Hkv, group_size, d)，如何与 K 组成小矩阵乘并复用数据？为什么 group_size 很小时未必能提高 Tensor Core 利用率？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a6efa530000000028005c8c)；[小红书面经原帖2](https://www.xiaohongshu.com/explore/6aa38afc000000000b0028ba)
 
@@ -914,14 +937,14 @@ class GQACacheAttention(nn.Module):
 ```
 
 **2. 关键设计与复杂度分析：**
-- **复杂度对比**：开启 KV Cache 后，单步 Decode 的计算复杂度从 $O(B H_q S^2 d)$ 降至 $O(B H_q S d)$，但访存成为瓶颈（若每个 K/V 元素占 p 字节，单层完整历史的逻辑读取量为 `2 * B * H_kv * S_total * d * p` 字节。实际 HBM 流量还取决于缓存命中与重复读取）。
+- **复杂度对比**：相较于每步重算整个前缀，开启 KV Cache 后，单步 Decode 的两次注意力矩阵乘复杂度从 $O(B H_q S^2 d)$ 降至 $O(B H_q S d)$，历史 KV 的访存可能成为瓶颈（若每个 K/V 元素占 p 字节，单层完整历史的逻辑读取量为 `2 * B * H_kv * S_total * d * p` 字节。实际 HBM 流量还取决于缓存命中与重复读取）。
 - **左填充（Left Padding）约定**：批量自回归生成时，Batch 内变长 Prompt 通常做左填充，使得所有样本最新生成的 Token 对齐在最右侧，配合 `position_ids` 偏移保证 RoPE 位置编号准确。
 
 **加分项：**
 
 - **缓存更新**：逐 token 解码时，已有长度为 $s$ 的缓存用 `torch.cat` 追加一次需复制 $O(s+1)$ 个位置。从长度 $P$ 的前缀生成 $S$ 步，累计为 $O(PS+S^2)$。预分配存储按位置写入或使用分页缓存可以避免重复复制整个前缀。动态形状和地址还会增加 CUDA Graph 重用难度。
 - **广播边界**：五维写法省去了显式 `repeat_interleave`。后端为支持广播矩阵乘可能仍需临时转换布局。`attention_mask` 需覆盖全部历史及新增位置，返回的缓存含填充槽，下一步要继续维护完整掩码。
-- **Ragged / Varlen 无填充计算**：工业级推理用 `flash_attn_varlen_func` 配合 `cu_seqlens` 将变长序列拼接为一维紧凑张量，彻底消除 Padding 计算与显存浪费。
+- **Ragged / Varlen 无填充计算**：用 `flash_attn_varlen_func` 时可沿 token 轴压紧有效位置，Q 形状为 `(total_q, H_q, d)`，K/V 为 `(total_k, H_kv, d)`。分别传入以 0 起始的累计长度 `cu_seqlens_q`、`cu_seqlens_k` 和各自最大长度，避免按批内最长样本补齐。块边缘仍可能存在空闲计算。
 
 > **⚠️ 雷区：** 千万不要把 `repeat_interleave` 之后的 K/V 存进 `past_key_values`，否则 GQA 的显存压缩优势荡然无存；另外 Chunked Prefill 场景下 `past_len > 0` 且 `S_new > 1`，若直接用 `torch.tril(ones(S_new, S_total))` 会漏掉 `past_len` 的列偏移导致新 Token 看不到历史缓存！
 
@@ -1305,8 +1328,8 @@ void launch_outer(const float* a, const float* b, float* c, size_t M, size_t N) 
 
 **加分项：**
 
-- **在真实网络中优先算子融合**：由于外积的算术强度极低，单独落盘巨大矩阵 $C$ 会严重浪费 HBM 带宽；在反向传播（如 `dW += dx ⊗ dy`）或 LoRA/Rank-1 更新中，通常直接把外积融合进下游累加或 GEMM Epilogue，避免 $C$ 写回 HBM。
-- **使用 `__ldg()` 只读缓存**：如果不用 Shared Memory，小向量 `a, b` 配合 `__ldg()` 走 Read-Only Texture/L1 缓存也能获得极高命中率，但显式 Shared Memory 缓存可确保在 $M, N$ 极大时依然具备确定性的片上复用。
+- **在真实网络中优先算子融合**：对单样本列向量 $y=Wx$，权重梯度为 $(\partial L/\partial y)x^\top$，即输出梯度与输入激活的外积。多样本可直接用 GEMM 对这些外积求和，避免将每个样本的矩阵单独写回 HBM。
+- **使用 `__ldg()` 只读缓存**：如果不用 Shared Memory，小向量 `a, b` 配合 `__ldg()` 走 Read-Only Texture/L1 缓存时，命中率取决于工作集大小和并发访问模式，但显式 Shared Memory 缓存可确保在 $M, N$ 极大时依然具备确定性的片上复用。
 
 > **⚠️ 雷区：** 全局输出的首地址、每行步长和组内起始位置都需要满足向量对齐。共享内存的 `s_b` 也必须对齐。向量条件不满足时示例使用标量分支。
 
@@ -1432,8 +1455,8 @@ cudaError_t launch_layernorm(const float* x, const float* gamma, const float* be
 调用方保证 x、y 为有效的连续 N×H 设备数组，gamma、beta 各含 H 个元素，数组不重叠且满足设备资源限制。满掩码要求完整 Warp，无数据的线程也以计数零参加。计数用 int 表示，合并时先算浮点权重以避免整数乘法溢出。很大的 H 仍会在转换为 FP32 计算权重时产生舍入误差。
 
 **2. 关键细节与复杂度分析：**
-- **为什么用 Welford 而非 $E[x^2] - E[x]^2$？** 当输入均值很大、方差很小时（如 $x \approx 10^4 + \mathcal{N}(0, 1)$），$E[x^2]$ 与 $(E[x])^2$ 在 FP32 下相减会发生严重灾难性抵消（Catastrophic Cancellation）甚至算出负方差；Welford 全程基于差值递推，数值极其稳定且只需单趟读完即可拿到均值和方差。
-- **访存与复杂度**：时间复杂度 $O(NH / P)$；当 $H$ 较小（如 $H \le 4096$）时，可将 `row_x` 缓存在寄存器或 Shared Memory 中，将全局内存读从 2 趟降为 1 趟（总访存仅读 $x, \gamma, \beta$ + 写 $y$）。
+- **为什么用 Welford 而非 $E[x^2] - E[x]^2$？** 当输入均值很大、方差很小时（如 $x \approx 10^4 + \mathcal{N}(0, 1)$），$E[x^2]$ 与 $(E[x])^2$ 在 FP32 下相减会发生严重灾难性抵消（Catastrophic Cancellation）甚至算出负方差；Welford 全程基于差值递推，能缓解抵消，单趟即可求得均值和方差，但极端输入仍可能使 FP32 中间结果溢出。
+- **访存与复杂度**：固定线程块大小时，总工作量 $O(NH)$。示例每个元素需读两次输入、读各一次缩放与偏置并写一次输出，逻辑流量为 $20NH$ 字节，实际 HBM 流量受缓存影响；当 $H$ 较小（如 $H \le 4096$）时，可将 `row_x` 缓存在寄存器或 Shared Memory 中，将全局内存读从 2 趟降为 1 趟（总访存仅读 $x, \gamma, \beta$ + 写 $y$）。
 
 **加分项：**
 
@@ -1495,8 +1518,16 @@ def grpo_train_step(policy_model, ref_model, optimizer, prompt_ids, rollout, rew
         expanded_prompts = prompt_ids.repeat(group_size, 1)
         full_ids, resp_mask = rollout(policy_model, expanded_prompts)  # 自定义采样接口
 
+        if (full_ids.ndim != 2 or full_ids.shape[0] != group_size
+                or resp_mask.shape != full_ids[:, prompt_len:].shape
+                or resp_mask.dtype != torch.bool or not resp_mask.any(dim=1).all()):
+            raise ValueError("expected at least one valid response token per sample")
+
         # 2) Reward 阶段：规则校验（如数学/代码单测）或 RM 打分 -> (G,)
         rewards = reward_fn(full_ids, prompt_len, resp_mask).float()
+
+        if rewards.shape != (group_size,) or not torch.isfinite(rewards).all():
+            raise ValueError("expected one finite scalar reward per sample")
 
         # 3) Logprob 阶段：一次性缓存采样策略 old_logp 与参考策略 ref_logp
         old_logp = compute_token_logprobs(policy_model, full_ids, prompt_len)    # (G, resp_len)
@@ -1895,11 +1926,11 @@ __global__ void row_softmax_kernel(const float* __restrict__ x,
 
 **2. 访存与复杂度分析（以 C=4096, FP32 为例）：**
 - **访存与同步**：上面代码每个元素有三次输入读取、一次输出写入，4096 列 FP32 的每行逻辑流量为 64 KiB。`smem[32]` 只暂存归约结果。若另用寄存器或共享内存缓存全行，理想情况下可减到 32 KiB，代价是占用更多片上资源。真实 HBM 流量需结合缓存测量。
-- **时间/空间复杂度**：总工作量 O(NC)，每个线程遍历约 ceil(C / blockDim.x) 列，单 Block 内部规约深度仅 $O(\log_2 \text{blockDim.x})$。
+- **时间/空间复杂度**：总工作量 O(NC)，每个线程遍历约 ceil(C / blockDim.x) 列，单块含局部扫描的并行深度为 $O(\lceil C/P\rceil + \log_2 P)$，其中 $P$ 为每块线程数。
 
 **加分项：**
 
-- **Online Softmax 单趟归约**：将 `(m_a, d_a)` 与 `(m_b, d_b)` 合并为 `m = max(m_a, m_b), d = d_a * exp(m_a - m) + d_b * exp(m_b - m)`，只需 1 次 Warp+Block 归约即可同时算出 `row_max` 和 `row_sum`，减少跨 warp 归约阶段，所需屏障数取决于暂存布局，且在 `C` 超大放不下 Shared Memory 时也能少做一次逻辑输入读取。
+- **Online Softmax 单趟归约**：无数据的线程使用空状态 `(-inf, 0)`；只要一侧的 d 为 0，直接返回另一侧，避免两个空状态相减得到 NaN。两侧都非空时，将 `(m_a, d_a)` 与 `(m_b, d_b)` 合并为 `m = max(m_a, m_b), d = d_a * exp(m_a - m) + d_b * exp(m_b - m)`，只需 1 次 Warp+Block 归约即可同时算出 `row_max` 和 `row_sum`，减少跨 warp 归约阶段，所需屏障数取决于暂存布局，且在 `C` 超大放不下 Shared Memory 时也能少做一次逻辑输入读取。
 - **向量化和指数精度**。若使用 float4，相关输入和输出指针都需满足 16 B 对齐。连续布局下 C=4096 是 4 的倍数，能维持各行对齐。切片或带步长的视图还要核对首地址、行步长和尾部。向量化可减少访存指令，不保证运行时间按比例降低。示例使用的 __expf 是快速近似函数，可能比 expf 误差更大。应结合输入范围与参考答案检验概率误差，有更高精度要求时可改用 expf。
 
 **同步与归约边界**
@@ -2003,7 +2034,8 @@ class KVCacheAttention(nn.Module):
             causal_mask = k_idx > q_idx  # True 表示需要屏蔽的未来位置
             scores = scores.masked_fill(causal_mask, float("-inf"))
 
-        attn = F.softmax(scores.float(), dim=-1).to(q.dtype)
+        work = scores.float() if scores.dtype in (torch.float16, torch.bfloat16) else scores
+        attn = F.softmax(work, dim=-1).to(q.dtype)
         out = torch.matmul(attn, v_all)                           # (B, H, S_new, head_dim)
         out = out.transpose(1, 2).contiguous().view(B, S_new, D)  # (B, S_new, d_model)
         return self.o_proj(out), (k_all, v_all)
@@ -2026,7 +2058,9 @@ def verify_consistency():
         out_step, cache = attn(x[:, t:t+1, :], cache=cache)
         outs.append(out_step)
     inc_out = torch.cat(outs, dim=1)
-    assert torch.allclose(full_out, inc_out, atol=1e-5)
+    torch.testing.assert_close(full_out, inc_out, atol=1e-5, rtol=1e-5)
+
+verify_consistency()
 ```
 
 **2. 复杂度分析：**
@@ -2324,7 +2358,8 @@ class SimpleLinear(nn.Module):
 
 **加分项：**
 
-- **手写反向传播（`autograd.Function`）要点**：若面试官进一步追问不靠 autograd 手写 backward，给定上游梯度 `grad_out`（形状 `(N, D_out)`）：`grad_x = grad_out @ weight`、`grad_w = grad_out.t() @ x`、`grad_b = grad_out.sum(dim=0)`，注意高维输入需先把前缀维展平为 2D 再做 `grad_w` 累加。
+- **手写反向传播（`autograd.Function`）要点**：若面试官进一步追问不靠 autograd 手写 backward，给定上游梯度 `grad_out`（形状 `(N, D_out)`）：`grad_x = grad_out @ weight`、`grad_w = grad_out.t() @ x`、`grad_b = grad_out.sum(dim=0)`，注意高维输入需先把前缀维展平为 2D 再做 `grad_w` 累加，偏置梯度也要对所有前缀维求和。
+- **初始化范围**：记 $K=\text{fan\_in}>0$。Kaiming Uniform 默认按 Leaky ReLU 计算增益，取 $a=\sqrt 5$ 时，$g=\sqrt{2/(1+a^2)}=1/\sqrt3$。均匀分布半宽为 $\sqrt3\,g/\sqrt K=1/\sqrt K$。偏置直接使用此半宽。这里的 a 是初始化参数，并未给线性层添加激活函数。
 - **初始化方差控制**：若输入分量与权重相互独立、零均值且同方差，输出的方差随输入维数和权重方差的乘积增大。按输入维数的平方根缩放初始权重有助于控制这一增长，实际还要看激活函数与网络结构。
 
 > **⚠️ 雷区：** 切忌在 `reset_parameters` 中漏掉 `no_grad` 上下文而直接做原地算术修改（`nn.init.*` 内部已自带 `with torch.no_grad():`，但如果你手写 `self.weight.uniform_(...)` 却没包 `torch.no_grad()`，PyTorch 会直接报错 `a leaf Variable that requires grad is being used in an in-place operation`）；也不要用 `torch.mm` 替代 `torch.matmul`，因为 `torch.mm` 仅支持 2D 张量，遇到 Transformer 的 3D 输入 `(B, S, D)` 会直接报错。
@@ -2417,7 +2452,7 @@ LayerNorm 对当前向量的特征做标准化，所需的是以 H 为分母的�
 
 缩放点积注意力（Scaled Dot-Product Attention, SDPA）的计算公式为 $\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V$。
 
-引入缩放因子 $\frac{1}{\sqrt{d_k}}$ 的根本原因是：假设 $Q, K$ 各维独立同分布且均值为 0、方差为 1，则点积 $q \cdot k = \sum_{i=1}^{d_k} q_i k_i$ 的方差为 $d_k$；当 $d_k$ 较大（如 128）时，点积数值绝对值过大，会把 Softmax 推入极度饱和的 One-Hot 区域，导致反向传播梯度趋近于 0，除以 $\sqrt{d_k}$ 恰好将点积方差拉回 1。
+引入缩放因子 $\frac{1}{\sqrt{d_k}}$ 的根本原因是：假设 $Q, K$ 各维独立同分布且均值为 0、方差为 1，则点积 $q \cdot k = \sum_{i=1}^{d_k} q_i k_i$ 的方差为 $d_k$；当 $d_k$ 较大（如 128）时，点积数值绝对值过大，可能把 Softmax 推入极度饱和的 One-Hot 区域，导致反向传播梯度趋近于 0，除以 $\sqrt{d_k}$ 恰好将点积方差拉回 1。
 
 **详细展开：**
 
@@ -2439,6 +2474,9 @@ def scaled_dot_product_attention(
     d_k = q.size(-1)
     S_q, S_k = q.size(-2), k.size(-2)
 
+    if d_k == 0 or S_k == 0:
+        raise ValueError("expected nonempty key and feature dimensions")
+    # 掩码需能广播到分数张量。对 (B,H,Sq,Sk)，批量掩码 (B,Sq,Sk) 应先插入头轴。
     # 1) 缩放点积: (..., S_q, d_k) @ (..., d_k, S_k) -> (..., S_q, S_k)
     # 使用 transpose(-2, -1) 兼容任意前缀维（3D/4D/5D）
     scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(d_k)
@@ -2451,13 +2489,16 @@ def scaled_dot_product_attention(
     if attn_mask is not None:
         if attn_mask.dtype == torch.bool:
             scores = scores.masked_fill(~attn_mask, float("-inf"))
+        elif attn_mask.is_floating_point():
+            scores = scores + attn_mask  # 加性掩码，仅含有限值或 -inf
         else:
-            scores = scores + attn_mask  # 加性掩码（如 ALiBi / 0 与 -inf）
+            raise TypeError("expected a boolean or floating point mask")
 
     # 3) FP32 数值稳定 Softmax，并处理全 -inf 行防 NaN
     # 全遮蔽行没有概率分布。约定权重为零，并在 softmax 前消除未定义的梯度。
     empty = torch.isneginf(scores).all(dim=-1, keepdim=True)
-    safe = scores.float().masked_fill(empty, 0.0)
+    work = scores.float() if scores.dtype in (torch.float16, torch.bfloat16) else scores
+    safe = work.masked_fill(empty, 0.0)
     attn_weights = F.softmax(safe, dim=-1).masked_fill(empty, 0.0).to(q.dtype)
     if dropout_p > 0.0 and training:
         attn_weights = F.dropout(attn_weights, p=dropout_p, training=True)
@@ -2476,7 +2517,7 @@ def scaled_dot_product_attention(
 **加分项：**
 
 - **从标准 SDPA 到 FlashAttention**：FlashAttention 通过对 Q/K/V 分块（Tiling）载入 SRAM，结合 Online Softmax 在片上直接完成 `QK^T -> Softmax -> PV` 融合，不将 $S \times S$ 矩阵写回 HBM，在无需返回完整注意力矩阵且其他维度固定的等长场景下，将相关显存复杂度从 $O(S^2)$ 降至 $O(S)$，且大幅减少 HBM 访存量。
-- **先缩放 Q 还是先算点积再缩放？** `q = q * (1.0 / math.sqrt(d_k))` 再算 `q @ k.T` 可把缩放复杂度从 $O(S^2)$ 降到 $O(S d_k)$，且在 FP16 下可降低溢出风险，但不能兜住任意输入。若 Q 是长度 S_k 缓存末尾的 S_q 个位置，因果条件为 `j <= i + S_k - S_q`，此时应传入该布尔掩码并关闭示例中的 `is_causal`。
+- **先缩放 Q 还是先算点积再缩放？** `q = q * (1.0 / math.sqrt(d_k))` 再算 `q @ k.transpose(-2, -1)` 可把缩放复杂度从 $O(S^2)$ 降到 $O(S d_k)$，且在 FP16 下可降低溢出风险，但不能兜住任意输入。若 Q 是长度 S_k 缓存末尾的 S_q 个位置，因果条件为 `j <= i + S_k - S_q`，此时应传入该布尔掩码并关闭示例中的 `is_causal`。
 
 > **⚠️ 雷区：** 面试手撕时容易用 `k.transpose(1, 2)` 硬编码维度，遇到 4D `(B, H, S, d)` 直接维度错乱，务必用 `k.transpose(-2, -1)`；另外 Mask 必须在 **Softmax 之前**填充 `-inf`（绝不是填充 `0`，因为 $e^0 = 1$ 会分走注意力权重），且 Dropout 必须加在 Softmax 之后的 `attn_weights` 上。
 
@@ -2819,5 +2860,183 @@ def w8a16_gemm(a, bq, scales, group_size):
 **常见追问**：在 W4A16（如 AWQ / GPTQ）的高性能 CUDA 实现（如 Marlin Kernel）中，为什么要对权重做离线布局重排（Weight Repacking / Interleaving），不重排会产生什么指令瓶颈？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a50bae7000000000803e7a3)
+
+---
+
+## 29. 如何写一个支持 PyTorch 广播语义和非连续输入的四维 CUDA 逐元素乘法？
+
+> 原题 ID：`q7602`
+
+**高频程度**：★★★
+
+**考察点**：张量形状合法性、零步长广播、输出线性地址反解和非连续视图寻址。
+
+**回答框架**：
+
+1) 从尾部对齐维度。2) 预处理输入步长。3) 输出元素映射到两个输入。4) 检查零长度、转置与广播反向。
+
+**参考回答**：
+
+**约定。** 两个同设备的 FP32 输入，最多四维。较低秩的输入在左边补长度 1，输出新建为连续张量。逐维检查相等或一方为 1，若 a 为 1 就取 b 的长度，否则取 a 的长度。不能直接取最大值，因为长度 0 和 1 的结果是 0。对从 1 广播到其他长度的输入维，把对应元素步长设为 0，其他维保留原始 stride。
+
+下面的指针均指向各视图的第一个元素，元数据按值传入。主机端检查乘积和偏移可表示，输出为空时直接返回。下例的 grid 与 block 都是一维，其他维的大小均为 1。
+
+```cpp
+struct Meta { long long n[4], sa[4], sb[4]; };
+__global__ void mul4(const float* a, const float* b, float* out, Meta m, long long count) {
+  for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+       i < count; i += (long long)gridDim.x * blockDim.x) {
+    long long t = i, ia = 0, ib = 0;
+    for (int d = 3; d >= 0; --d) {
+      long long x = t % m.n[d];
+      t /= m.n[d];
+      ia += x * m.sa[d];
+      ib += x * m.sb[d];
+    }
+    out[i] = a[ia] * b[ib];
+  }
+}
+```
+
+测试 [2,1,3,1] 和 [1,4,1,5] 得 [2,4,3,5]，还要覆盖转置、带偏移切片和不兼容尺寸。每个输出只有一个写者。通用路径有整数除模开销，连续且同形的热路径可直接用一维索引。反向对广播维求和，不能向零步长视图直接并发写入。
+
+**符号含义决定形状** 设 A 为 [1,256]、B 为 [256,128]、C 为 [128,256]。若星号表示逐元素乘，A 与 B 的尾维 256 和 128 不相等且都不为 1，第一步就无法广播。若题意是矩阵乘，(A @ B) @ C 产生 [1,128] 再到 [1,256]，共约 131072 FLOP，按一次乘加算两次操作。
+
+可用两个 GEMV 或先计算 128 个中间点积再乘 C。先计算 B @ C 会额外构造 [256,256] 的大中间矩阵。
+
+**常见追问**：若两个输入的尾维都连续，怎样合并相邻维度并判断是否可以安全向量化？
+
+**核验资料**：[GitHub · AIInfraGuide 面试题汇编](https://github.com/caomaolufei/AIInfraGuide/blob/921ce8435c115ff29700e08f6570c5cf1de984b2/docs/interview/AI-Infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1.md)
+
+---
+
+## 30. 100 万个离散 ID 和权重如何在 GPU 上按 1000 个桶求和？热点严重时如何优化？
+
+> 原题 ID：`q7603`
+
+**高频程度**：★★★
+
+**考察点**：带权直方图、共享内存局部归约、热点原子竞争和浮点顺序误差。
+
+**回答框架**：
+
+1) 写出 CPU 基准和直接原子实现。2) 按 block 私有化。3) 拆解冲突和清零成本。4) 做偏斜与数值测试。
+
+**参考回答**：
+
+设 id[j] 属于 [0,1000)，目标是把每个 w[j] 加入唯一的桶。CPU 参考实现用 1000 个双精度累加器顺序求和。GPU 基线让每个线程执行一次 atomicAdd(&out[id[j]], w[j])，调用前将输出清零。若所有输入落在同一个桶，写操作会在同一地址争用。
+
+**两级合并。** 每个 block 用约 4 KB 共享内存存 1000 个 FP32 局部和，以下内核假定输入范围已验证、输出已清零。下例的 grid 与 block 都是一维，其他维的大小均为 1。
+
+```cpp
+__global__ void pool(const int* id, const float* w, int n, float* out) {
+  __shared__ float h[1000];
+  for (int b = threadIdx.x; b < 1000; b += blockDim.x) h[b] = 0;
+  __syncthreads();
+  for (long long j = 1LL * blockIdx.x * blockDim.x + threadIdx.x;
+       j < n; j += 1LL * blockDim.x * gridDim.x)
+    atomicAdd(&h[id[j]], w[j]);
+  __syncthreads();
+  for (int b = threadIdx.x; b < 1000; b += blockDim.x)
+    if (h[b] != 0) atomicAdd(&out[b], h[b]);
+}
+```
+
+启动 G 个块时最多做 1000G 次全局原子加，但多了清零、同步和共享内存原子操作。均匀数据先测直接版本。极端热点可在 warp 内按相同 ID 分组求和，由组长更新桶。若要求逐位可复现，可让每个桶按固定输入顺序和固定树形归约处理，并固定归约精度。用全同 ID、空桶、均匀和长尾样本对比最大绝对误差和耗时。
+
+**常见追问**：如果类别从 1000 增至一百万，局部直方图放不进共享内存时怎样改成排序加分段归约？
+
+**核验资料**：[GitHub · AIInfraGuide 面试题汇编](https://github.com/caomaolufei/AIInfraGuide/blob/921ce8435c115ff29700e08f6570c5cf1de984b2/docs/interview/AI-Infra-%E7%BB%BC%E5%90%88%E9%9D%A2%E7%BB%8F%E9%A2%98%E5%BA%93-1.md)
+
+---
+
+## 31. 怎样用最小代码模拟分页 KV 注意力与连续批处理？如何验证逻辑位置和物理块映射？
+
+> 原题 ID：`q7609`
+
+**高频程度**：★★★
+
+**考察点**：单步解码的块表寻址、按 token 预算轮转、释放时机和密集基线等价性。
+
+**回答框架**：
+
+1) 固定单层单头的计算约定。2) 用逻辑页映射物理槽。3) 模拟一次调度。4) 验证重排与释放。
+
+**参考回答**：
+
+**简化条件。** 只考虑单层单头、无前缀共享、已完成预填充的请求。物理 K、V 的维度为 [页数, B, d]。table 是请求私有的物理页号序列，n 是含当前 token 的有效长度。调用前已经写完当前 K、V。
+
+```python
+import torch
+
+def decode_one(q, K, V, table, n):
+    B = K.size(1)
+    if n <= 0 or n > len(table) * B:
+        raise ValueError("invalid length")
+    t = torch.arange(n, device=K.device)
+    pages = torch.as_tensor(table, device=K.device, dtype=torch.long)
+    if ((pages < 0) | (pages >= K.size(0))).any():
+        raise ValueError("invalid physical page")
+    p, off = pages[t // B], t % B
+    k = K[p, off].float()
+    v = V[p, off].float()
+    score = (k @ q.float()) / (q.numel() ** 0.5)
+    return score.softmax(dim=0) @ v
+```
+
+**模拟一次调度。** 保存活跃队列长度 R，本轮最多从队首取 R 个请求，另受 token 预算限制。每条请求只推进一个位置。若旧长度恰好是 B 的倍数，先从空闲池取一页，取不到就排回队尾且不扣预算。写入后执行上面的注意力，再减少预算并更新长度。未结束请求重新入队，结束请求等对应设备工作完成后才能释放页。
+
+下面用同步的 CPU 张量演示一轮。active 是双端队列，每个请求为可变字典，step(r) 提供这一步的 q、k、v 和结束标志。free 是空闲页号列表，初始化时各请求独占恰好够用的页，页号与空闲池不相交。
+
+```python
+def run_round(active, free, K, V, budget, step):
+    B = K.size(1)
+    outputs = {}
+    for _ in range(len(active)):
+        if budget <= 0:
+            break
+        r = active.popleft()
+        pages, n = r["pages"], r["n"]
+        if n % B == 0:
+            if not free:
+                active.append(r)
+                continue
+            pages.append(free.pop())
+        q, k, v, done = step(r)
+        K[pages[n // B], n % B] = k
+        V[pages[n // B], n % B] = v
+        r["n"] = n + 1
+        outputs[r["id"]] = decode_one(q, K, V, pages, n + 1)
+        budget -= 1
+        if done:
+            free.extend(pages)
+            pages.clear()
+        else:
+            active.append(r)
+    return outputs
+```
+
+若活跃请求全在等新页，停止接单并抢占部分请求，安全释放其页，之后通过卸载恢复或重算继续。超过单请求总页预算的情况要显式拒绝或终止，避免反复抢占。
+
+B=2、table=[3,0]、n=3 时访问 (3,0)、(3,1)、(0,0)，最后一页的第二个槽必须忽略。将物理页随机置换并同步改写块表，输出应与连续张量的参考结果一致。真实融合内核会分块归约，避免上面为验证而显式构造的连续副本。
+
+```python
+from collections import deque
+K, V = torch.zeros(2, 4, 2, 8)
+q, k, v = torch.randn(3, 8)
+K[3], V[3] = torch.randn(2, 2, 8)
+active = deque([{"id": 7, "pages": [3], "n": 2}])
+free = [1, 2, 0]
+out = run_round(active, free, K, V, 1, lambda r: (q, k, v, True))
+keys = torch.cat([K[3], k[None]])
+values = torch.cat([V[3], v[None]])
+ref = ((keys @ q) / (8 ** 0.5)).softmax(0) @ values
+torch.testing.assert_close(out[7], ref)
+assert not active and sorted(free) == [0, 1, 2, 3]
+```
+
+**常见追问**：若前缀最后一页未写满且被两个请求共享，如何在追加 token 前落实写时复制？
+
+**核验资料**：[GitHub · 推理面试专题](https://github.com/bojieli/ai-infra-book/blob/3bdcb4fcab73010eeaccf31cc10a8242a895d82e/references/interviews/2026-09-07/jacen-interview-roundup.md)
 
 ---
