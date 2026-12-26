@@ -64,15 +64,20 @@ class S3StorageBackend(StorageBackend):
 
         self.bucket = os.environ["S3_BUCKET"]
         self.endpoint = os.environ.get("S3_ENDPOINT")  # 兼容 OSS/COS/MinIO/R2
-        self.region = os.environ.get("S3_REGION", "auto")
+        region = os.environ.get("S3_REGION", "").strip()
+        # "auto" is a compatibility setting for custom endpoints. On AWS it
+        # overrides the SDK region and generates a literal s3.auto hostname.
+        if not region or region == "auto":
+            region = "auto" if self.endpoint else None
         self.public_base = os.environ.get("S3_PUBLIC_URL")  # 可选：自定义域名/CDN
         self.client = boto3.client(
             "s3",
             endpoint_url=self.endpoint or None,
-            region_name=self.region,
+            region_name=region,
             aws_access_key_id=os.environ.get("S3_ACCESS_KEY"),
             aws_secret_access_key=os.environ.get("S3_SECRET_KEY"),
         )
+        self.region = region or self.client.meta.region_name
 
     def save(self, data: bytes, filename: str, content_type: str = None) -> str:
         name = _gen_name(filename)

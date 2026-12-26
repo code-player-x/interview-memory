@@ -11,6 +11,7 @@ import uuid
 import sys
 from tempfile import NamedTemporaryFile
 from contextlib import asynccontextmanager
+import asyncio
 from pathlib import Path
 import random
 from datetime import date, datetime, timedelta, timezone
@@ -19,10 +20,13 @@ from typing import List, Optional
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from anyio import CancelScope
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
+from sqlalchemy.pool import SingletonThreadPool
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
@@ -38,9 +42,12 @@ from .ebbinghaus import (
     normalize_schedule_mode, sm2_next,
 )
 from .todo_routes import router as todo_router
-from .learning import _update_wrong_book, _ensure_review_schedule, record_submission_activity
+from .learning import (
+    _ensure_review_schedule, _update_wrong_book, count_due_reviews,
+    record_submission_activity, record_wrong_book_feedback, submission_counts,
+)
 from .idempotency import begin_request, finish_request, judge_with_lease, release_request
-from .focus import completed_focus, local_started_at, FOCUS_KINDS
+from .focus import focus_calendar, focus_totals
 from .ebbinghaus import MAX_REVIEW_DAYS, MAX_REVIEW_STAGES
 from .retry import enqueue_pending
 from .retry_models import JudgmentRetry
@@ -52,7 +59,7 @@ from .notes_routes import router as notes_router
 from .ops_routes import router as ops_router
 from .sync_routes import router as sync_router
 from .mastery_routes import router as mastery_router
-from .timeutil import utc_to_local, utcnow_naive
+from .timeutil import local_now, utc_to_local, utcnow_naive
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
@@ -374,16 +381,17 @@ class ReviewFeedback(BaseModel):
     quality: Optional[int] = Field(default=None, ge=0, le=5)
     expected_stage: Optional[int] = None
     expected_review_count: Optional[int] = None
+    expected_wrong_count: Optional[int] = Field(default=None, ge=0)
     expected_status: Optional[str] = None
     expected_version: Optional[int] = None
     expected_schedule_mode: Optional[str] = None
 
 
 class SettingsIn(BaseModel):
-    email: str = ""
+    email: str = Field(default="", max_length=200)
     push_time: str = "09:00"
     ebbinghaus_steps: str = "1,2,4,7,15,30,60"
-    app_base_url: str = DEFAULT_APP_BASE_URL
+    app_base_url: str = Field(default=DEFAULT_APP_BASE_URL, max_length=200)
     schedule_mode: Optional[str] = None
 
 
@@ -457,12 +465,19 @@ class QuizSubmitOut(BaseModel):
 
 
 class InterviewExpIn(BaseModel):
-    company: str
-    role: str = ""
-    position: str = ""
-    offer_result: str = ""
-    content: str
+    company: str = Field(min_length=1, max_length=100)
+    role: str = Field(default="", max_length=100)
+    position: str = Field(default="", max_length=100)
+    offer_result: str = Field(default="", max_length=100)
+    content: str = Field(min_length=1)
     questions: str = ""
+
+    @model_validator(mode="after")
+    def require_details(self):
+        self.company = self.company.strip()
+        if not self.company or not self.content.strip():
+            raise ValueError("公司和经历描述必填")
+        return self
 
 
 class InterviewExpOut(BaseModel):
@@ -584,10 +599,7 @@ def _persist_answer_result(
     *,
     judge_input: Optional[tuple[str, Optional[str]]] = None,
 ):
-    """写入一次作答及其所有本地副作用；调用方统一在最后 commit。"""
-    if not db.query(models.Question).filter_by(id=question.id).update(
-            {"id": models.Question.id}, synchronize_session=False):
-        raise HTTPException(404, "题目已删除，无法保存本次作答")
+    """写入一次作答及其本地副作用。调用方已经锁定并校验记录，在最后统一提交。"""
     now = utcnow_naive()
     submission = models.Submission(
         question_id=question.id,
@@ -605,7 +617,8 @@ def _persist_answer_result(
                         judge_input=judge_input or (question.question_text, question.reference_answer))
     _increment_activity(db, is_correct, activity_day, submission=submission)
     if is_correct is False:
-        _update_wrong_book(db, question.id, user_answer, error_reason or "", now)
+        _update_wrong_book(db, question.id, user_answer, error_reason or "", now,
+                           submission_id=submission.id)
         _ensure_review_schedule(db, question.id, now)
     db.flush()
     return submission.id
@@ -1107,38 +1120,103 @@ def submission_judgment(submission_id: int, response: Response, db: Session = De
             "source": submission.judge_by or "", "explanation": submission.explanation or ""}
 
 
+async def _submission_io(db: Session, fn, *args):
+    """将一个完整数据库阶段交给工作线程，同一 Session 始终串行使用。"""
+    def run_phase():
+        try:
+            return fn(db, *args)
+        except BaseException:
+            # 本线程归还数据库连接后再退出。否则等下一次调度清理租约时，
+            # 线程池可能已经被等待该连接的其他请求占满。
+            if db.in_transaction():
+                release_request(db, None)
+            raise
+
+    if isinstance(db.get_bind().engine.pool, SingletonThreadPool):
+        # SQLite 线程私有的内存库换线程后是另一份空库。
+        return run_phase()
+    # 取消请求不能中断正在执行的同步 SQL。等工作线程归还 Session 后再清理租约，
+    # 否则 rollback / close 可能和仍在进行的 commit 同时操作同一连接。
+    with CancelScope(shield=True):
+        work = asyncio.create_task(run_in_threadpool(run_phase))
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+        return work.result()
+
+
+@asynccontextmanager
+async def _submission_request(db: Session, scope, payload, qids):
+    claim = None
+
+    def prepare(db):
+        nonlocal claim
+        claim, cached = begin_request(db, scope, payload)
+        if cached is not None:
+            return cached, {}
+        # 判题期间只保留值快照，不跨网络等待持有读事务和数据库连接。
+        rows = db.query(
+            models.Question.id, models.Question.question_text,
+            models.Question.reference_answer, models.Question.created_at,
+        ).filter(models.Question.id.in_(qids))
+        snapshots = {r.id: (r.question_text, r.reference_answer, r.created_at) for r in rows}
+        db.rollback()
+        return None, snapshots
+
+    try:
+        cached, snapshots = await _submission_io(db, prepare)
+        yield claim, cached, snapshots
+    except BaseException:
+        await _submission_io(db, release_request, claim)
+        raise
+
+
+def _lock_submission_rows(db: Session, snapshots):
+    # 所有提交按相同顺序锁定，整卷中的每条记录只锁一次。
+    existing = []
+    for qid in sorted(snapshots):
+        if db.query(models.Question).filter_by(id=qid).update(
+                {"id": models.Question.id}, synchronize_session=False):
+            existing.append(qid)
+    rows = db.query(models.Question).options(
+        load_only(models.Question.id, models.Question.created_at)
+    ).filter(models.Question.id.in_(existing))
+    # SQLite 旧库时间有多种文本格式，按解析后的时间比较，避免误用被替换的记录。
+    return {q.id: q for q in rows if q.created_at == snapshots[q.id][2]}
+
+
 @app.post("/api/answer", response_model=AnswerOut, summary="提交作答")
 async def answer(payload: AnswerIn, db: Session = Depends(get_db)):
-    claim, cached = begin_request(db, "answer", payload)
-    if cached is not None:
-        return cached
-    try:
-        snapshot = db.query(models.Question.question_text, models.Question.reference_answer,
-                            models.Question.created_at).filter_by(id=payload.question_id).first()
-        if snapshot is None:
+    async with _submission_request(db, "answer", payload, [payload.question_id]) as (claim, cached, snapshots):
+        if cached is not None:
+            return cached
+        if payload.question_id not in snapshots:
             raise HTTPException(404, "题目不存在")
-        # 只携带值快照到远端调用，不跨 await 持有读事务或 ORM 对象。
-        question_text, reference_answer, created_at = tuple(snapshot)
-        db.rollback()
-        is_correct, explanation, error_reason, source = await judge_with_lease(
+        question_text, reference_answer, _ = snapshots[payload.question_id]
+        judgment = await judge_with_lease(
             db, claim, judge(question_text, reference_answer, payload.user_answer))
-        exists = db.query(models.Question).filter_by(id=payload.question_id).update(
-            {"id": models.Question.id}, synchronize_session=False)
-        q = db.get(models.Question, payload.question_id) if exists else None
-        # SQLite 旧库时间有多种文本格式，锁定后按解析出的时间比较。
-        if q is None or q.created_at != created_at:
-            raise HTTPException(404, "题目已删除，无法保存本次作答")
-        sid = _persist_answer_result(db, q, payload.user_answer, is_correct, explanation,
-                                     error_reason or "", source, judge_input=(question_text, reference_answer))
-        response = {"submission_id": sid, "is_correct": is_correct, "explanation": explanation,
-                    "error_reason": error_reason or "", "source": source,
-                    "reference_answer": reference_answer or ""}
-        finish_request(db, claim, response)
-        db.commit()
-        return response
-    except BaseException:
-        release_request(db, claim)
-        raise
+        return await _submission_io(db, _save_answer, payload, claim, snapshots, judgment)
+
+
+def _save_answer(db, payload, claim, snapshots, judgment):
+    q = _lock_submission_rows(db, snapshots).get(payload.question_id)
+    if q is None:
+        raise HTTPException(404, "题目已删除，无法保存本次作答")
+    question_text, reference_answer, _ = snapshots[q.id]
+    is_correct, explanation, error_reason, source = judgment
+    sid = _persist_answer_result(db, q, payload.user_answer, is_correct, explanation,
+                                 error_reason or "", source, judge_input=(question_text, reference_answer))
+    response = {"submission_id": sid, "is_correct": is_correct, "explanation": explanation,
+                "error_reason": error_reason or "", "source": source,
+                "reference_answer": reference_answer or ""}
+    finish_request(db, claim, response)
+    db.commit()
+    return response
 
 
 # ----------------------------- 智能组卷：一次性提交 -----------------------------
@@ -1148,8 +1226,6 @@ async def quiz_submit(payload: QuizSubmitIn, db: Session = Depends(get_db)):
 
     返回与提交顺序对齐的判题结果列表（含参考答案），前端用于整卷复盘展示。
     """
-    import asyncio as _asyncio
-
     items = payload.items or []
     if not items:
         return {"results": []}
@@ -1163,16 +1239,10 @@ async def quiz_submit(payload: QuizSubmitIn, db: Session = Depends(get_db)):
     qids = [it.question_id for it in items]
     if len(set(qids)) != len(qids):
         raise HTTPException(status_code=422, detail="同一份试卷不能重复提交同一道题")
-    claim, cached = begin_request(db, "quiz", payload)
-    if cached is not None:
-        return cached
-    try:
-        snapshots = {row.id: (row.question_text, row.reference_answer, row.created_at)
-                     for row in db.query(models.Question.id, models.Question.question_text,
-                                         models.Question.reference_answer, models.Question.created_at)
-                     .filter(models.Question.id.in_(qids)).all()}
-        db.rollback()
-        judge_semaphore = _asyncio.Semaphore(MAX_CONCURRENT_JUDGES)
+    async with _submission_request(db, "quiz", payload, qids) as (claim, cached, snapshots):
+        if cached is not None:
+            return cached
+        judge_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JUDGES)
 
         async def _one(item):
             snapshot = snapshots.get(item.question_id)
@@ -1182,43 +1252,37 @@ async def quiz_submit(payload: QuizSubmitIn, db: Session = Depends(get_db)):
                 return await judge(snapshot[0], snapshot[1], item.user_answer)
 
         results = await judge_with_lease(
-            db, claim, _asyncio.gather(*[_one(item) for item in items], return_exceptions=True))
-        # 稳定顺序锁定仍存在的题，避免两份重叠试卷逆序锁定造成死锁。
-        existing = []
-        for qid in sorted(snapshots):
-            if db.query(models.Question).filter_by(id=qid).update(
-                {"id": models.Question.id}, synchronize_session=False):
-                existing.append(qid)
-        qmap = {q.id: q for q in db.query(models.Question).filter(models.Question.id.in_(existing))
-                if q.created_at == snapshots[q.id][2]}
-        out_results = []
-        for item, result in zip(items, results):
-            q = qmap.get(item.question_id)
-            if q is None:
-                out_results.append(QuizResultItem(question_id=item.question_id, explanation="题目不存在",
-                                                 error_reason="question_missing", user_answer=item.user_answer))
-                continue
-            reference = snapshots[q.id][1] or ""
-            if result is None:
-                out_results.append(QuizResultItem(question_id=q.id, explanation="未作答",
-                                                 reference_answer=reference, user_answer=item.user_answer))
-                continue
-            if isinstance(result, BaseException):
-                result = (None, "判题服务暂不可用", "judge_exception", "pending")
-            is_correct, explanation, error_reason, source = result
-            sid = _persist_answer_result(db, q, item.user_answer, is_correct, explanation,
-                                         error_reason or "", source, judge_input=snapshots[q.id][:2])
-            out_results.append(QuizResultItem(question_id=q.id, submission_id=sid, is_correct=is_correct,
-                                             explanation=explanation or "", error_reason=error_reason or "",
-                                             judge_by=source or "", reference_answer=reference,
-                                             user_answer=item.user_answer))
-        response = {"results": [item.model_dump() for item in out_results]}
-        finish_request(db, claim, response)
-        db.commit()
-        return response
-    except BaseException:
-        release_request(db, claim)
-        raise
+            db, claim, asyncio.gather(*[_one(item) for item in items], return_exceptions=True))
+        return await _submission_io(db, _save_quiz, items, claim, snapshots, results)
+
+
+def _save_quiz(db, items, claim, snapshots, results):
+    qmap = _lock_submission_rows(db, snapshots)
+    out_results = []
+    for item, result in zip(items, results):
+        q = qmap.get(item.question_id)
+        if q is None:
+            out_results.append(QuizResultItem(question_id=item.question_id, explanation="题目不存在",
+                                             error_reason="question_missing", user_answer=item.user_answer))
+            continue
+        reference = snapshots[q.id][1] or ""
+        if result is None:
+            out_results.append(QuizResultItem(question_id=q.id, explanation="未作答",
+                                             reference_answer=reference, user_answer=item.user_answer))
+            continue
+        if isinstance(result, BaseException):
+            result = (None, "判题服务暂不可用", "judge_exception", "pending")
+        is_correct, explanation, error_reason, source = result
+        sid = _persist_answer_result(db, q, item.user_answer, is_correct, explanation,
+                                     error_reason or "", source, judge_input=snapshots[q.id][:2])
+        out_results.append(QuizResultItem(question_id=q.id, submission_id=sid, is_correct=is_correct,
+                                         explanation=explanation or "", error_reason=error_reason or "",
+                                         judge_by=source or "", reference_answer=reference,
+                                         user_answer=item.user_answer))
+    response = {"results": [item.model_dump() for item in out_results]}
+    finish_request(db, claim, response)
+    db.commit()
+    return response
 
 
 # ----------------------------- 热力图数据 -----------------------------
@@ -1247,9 +1311,9 @@ def _wrong_book_query(
     if category:
         query = query.filter(QUESTION_CATEGORY == category)
     if only_reviewing:
-        query = query.filter(models.WrongBook.mastery != "mastered")
+        query = query.filter(func.coalesce(models.WrongBook.mastery, "learning") != "mastered")
     if error_reason:
-        query = query.filter(models.WrongBook.error_reason.contains(error_reason))
+        query = query.filter(models.WrongBook.error_reason.contains(error_reason, autoescape=True))
     return query
 
 
@@ -1267,28 +1331,13 @@ def get_wrong_book(
     )
 
     if group_by_reason:
-        rows = query.order_by(models.WrongBook.error_reason).all()
-        groups = {}
-        for wb, q in rows:
-            key = wb.error_reason.strip() if wb.error_reason else "未归类"
-            groups.setdefault(key, []).append({
-                "question_id": q.id,
-                "category": q.category,
-                "platform": q.platform,
-                "question_text": q.question_text,
-                "reference_answer": q.reference_answer,
-                "first_wrong_at": wb.first_wrong_at.isoformat() if wb.first_wrong_at else "",
-                "wrong_count": wb.wrong_count or 1,
-                "last_user_answer": wb.last_user_answer,
-                "mastery": wb.mastery,
-                "error_reason": wb.error_reason,
-            })
-        return {"groups": [{"reason": k, "items": v} for k, v in groups.items()]}
-
-    rows = query.order_by(func.coalesce(models.WrongBook.wrong_count, 0).desc(), models.WrongBook.id.desc()).all()
+        query = query.order_by(models.WrongBook.error_reason, models.WrongBook.id)
+    else:
+        query = query.order_by(func.coalesce(models.WrongBook.wrong_count, 1).desc(), models.WrongBook.id.desc())
+    groups = {}
     result = []
-    for wb, q in rows:
-        result.append({
+    for wb, q in query:
+        item = {
             "question_id": q.id,
             "category": q.category,
             "platform": q.platform,
@@ -1298,8 +1347,15 @@ def get_wrong_book(
             "wrong_count": wb.wrong_count or 1,
             "last_user_answer": wb.last_user_answer,
             "error_reason": wb.error_reason,
-            "mastery": wb.mastery,
-        })
+            "mastery": wb.mastery or "learning",
+        }
+        if group_by_reason:
+            key = (wb.error_reason or "").strip() or "未归类"
+            groups.setdefault(key, []).append(item)
+        else:
+            result.append(item)
+    if group_by_reason:
+        return {"groups": [{"reason": k, "items": v} for k, v in groups.items()]}
     return result
 
 
@@ -1308,11 +1364,8 @@ def mark_mastered(question_id: int, db: Session = Depends(get_db)):
     if not db.query(models.Question).filter_by(id=question_id).update(
             {"id": models.Question.id}, synchronize_session=False):
         raise HTTPException(404, "题目不存在")
-    wb = db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).first()
-    if not wb:
+    if not record_wrong_book_feedback(db, question_id, "mastered", utcnow_naive()):
         raise HTTPException(status_code=404, detail="错题不存在")
-    wb.mastery = "mastered"
-    wb.updated_at = utcnow_naive()
     rs = db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == question_id).first()
     if rs:
         rs.status = "done"
@@ -1508,7 +1561,7 @@ def export_wrong_book_md(
     )
 
     zh = {"mastered": "已掌握", "learning": "学习中", "reviewing": "复习中"}
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now = local_now().strftime("%Y-%m-%d %H:%M")
     lines: list[str] = []
 
     if group_by_reason:
@@ -1554,46 +1607,48 @@ def _md_item(idx: int, q, wb, zh: dict) -> list:
 # ----------------------------- 待复习 & 复习反馈 -----------------------------
 @app.get("/api/review/due", summary="待复习列表")
 def get_due(response: Response, limit: int = 0, db: Session = Depends(get_db)):
-    active_mode_sq = (
-        db.query(models.Settings.schedule_mode)
-        .order_by(models.Settings.id)
-        .limit(1)
-        .scalar_subquery()
-    )
-    due_q = db.query(models.ReviewSchedule, models.Question, models.WrongBook, active_mode_sq).join(
-        models.Question, models.Question.id == models.ReviewSchedule.question_id,
-    ).outerjoin(
-        models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id,
+    now = utcnow_naive()
+    active_mode_sq = db.query(models.Settings.schedule_mode).filter(
+        models.Settings.id == 1
+    ).scalar_subquery()
+    rs = models.ReviewSchedule
+    q = models.Question
+    wb = models.WrongBook
+    due_q = db.query(
+        rs.question_id, rs.stage, rs.review_count, rs.status, rs.version, rs.schedule_mode,
+        active_mode_sq.label("active_mode"), q.category, q.question_text, q.reference_answer,
+        wb.last_user_answer, wb.wrong_count,
+    ).select_from(rs).join(q, q.id == rs.question_id).outerjoin(
+        wb, wb.question_id == rs.question_id,
     ).filter(
-        models.ReviewSchedule.status == "pending",
-        models.ReviewSchedule.next_review_at <= utcnow_naive(),
+        rs.status == "pending", rs.next_review_at <= now,
     ).order_by(
         func.coalesce(models.ReviewSchedule.stage, 1).asc(),
         models.ReviewSchedule.next_review_at.asc(),
         models.ReviewSchedule.id.asc(),
     )
     if limit and limit > 0:
-        total_due = int(due_q.count())
+        total_due = count_due_reviews(db, now)
         due = due_q.limit(limit).all()
     else:
         due = due_q.all()
         total_due = len(due)
     response.headers["X-Review-Total-Due"] = str(total_due)
     result = []
-    for r, q, wb, active_mode in due:
+    for r in due:
         result.append({
-            "question_id": q.id,
+            "question_id": r.question_id,
             "stage": r.stage or 1,
             "review_count": r.review_count or 0,
             "status": r.status or "pending",
             "version": r.version or 0,
             "schedule_mode": normalize_schedule_mode(r.schedule_mode),
-            "active_schedule_mode": normalize_schedule_mode(active_mode),
-            "category": q.category,
-            "question_text": q.question_text,
-            "reference_answer": q.reference_answer,
-            "last_user_answer": wb.last_user_answer if wb else "",
-            "wrong_count": wb.wrong_count if wb else 0,
+            "active_schedule_mode": normalize_schedule_mode(r.active_mode),
+            "category": r.category,
+            "question_text": r.question_text,
+            "reference_answer": r.reference_answer,
+            "last_user_answer": r.last_user_answer or "",
+            "wrong_count": r.wrong_count or 0,
         })
     return result
 
@@ -1603,9 +1658,12 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     if not db.query(models.Question).filter_by(id=question_id).update(
             {"id": models.Question.id}, synchronize_session=False):
         raise HTTPException(404, "题目不存在")
-    rs = db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == question_id).first()
-    if not rs:
+    row = db.query(models.ReviewSchedule, models.WrongBook.wrong_count).outerjoin(
+        models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id,
+    ).filter(models.ReviewSchedule.question_id == question_id).first()
+    if not row:
         raise HTTPException(status_code=404, detail="无复习计划")
+    rs, wrong_count = row
     setting = get_settings(db)
     mode = normalize_schedule_mode(setting.schedule_mode)
     row_mode = normalize_schedule_mode(rs.schedule_mode)
@@ -1622,6 +1680,7 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     )
     if ((payload.expected_stage is not None and payload.expected_stage != previous_stage)
             or (payload.expected_review_count is not None and payload.expected_review_count != previous_count)
+            or (payload.expected_wrong_count is not None and payload.expected_wrong_count != (wrong_count or 0))
             or (payload.expected_status is not None and payload.expected_status != previous_status)
             or (payload.expected_version is not None and payload.expected_version != previous_version)
             or (expected_mode is not None and expected_mode != mode)):
@@ -1683,16 +1742,11 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     if not changed:
         raise HTTPException(409, "复习记录已更新，请刷新后重试")
     db.refresh(rs)
-
-    wb = db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).first()
-    if wb:
-        wb.mastery = "mastered" if status == "done" else "reviewing"
-        wb.updated_at = rs.last_reviewed_at
+    record_wrong_book_feedback(db, question_id, "mastered" if status == "done" else "reviewing", now)
     if not remembered:
         db.query(models.QuestionMastery).filter(
             models.QuestionMastery.question_id == question_id
         ).delete(synchronize_session=False)
-    db.commit()
     result = {
         "stage": rs.stage, "status": rs.status,
         "version": rs.version or 0,
@@ -1704,6 +1758,7 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
         result["interval_days"] = rs.interval_days
         result["ease_factor"] = rs.ease_factor
         result["sm2_repetitions"] = rs.sm2_repetitions
+    db.commit()
     return result
 
 
@@ -1711,10 +1766,11 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
 @app.get("/api/settings", summary="读取设置")
 def read_settings(db: Session = Depends(get_db)):
     s = get_settings(db)
+    result = {"email": s.email, "push_time": s.push_time,
+              "ebbinghaus_steps": s.ebbinghaus_steps, "app_base_url": s.app_base_url,
+              "schedule_mode": normalize_schedule_mode(s.schedule_mode)}
     db.commit()
-    return {"email": s.email, "push_time": s.push_time,
-            "ebbinghaus_steps": s.ebbinghaus_steps, "app_base_url": s.app_base_url,
-            "schedule_mode": normalize_schedule_mode(s.schedule_mode)}
+    return result
 
 
 @app.post("/api/settings", summary="更新设置")
@@ -1722,7 +1778,7 @@ def update_settings(payload: SettingsIn, db: Session = Depends(get_db)):
     # 先验证，再读取/创建 Settings 行；错误输入不会写入半截配置。
     push_time, steps, schedule_mode = _validated_schedule_settings(payload)
     s = get_settings(db)
-    s.email = payload.email
+    s.email = payload.email.strip()
     s.push_time = push_time
     s.ebbinghaus_steps = steps
     s.app_base_url = (payload.app_base_url or DEFAULT_APP_BASE_URL).strip()
@@ -1802,37 +1858,34 @@ def quiz_generate(
 
 
 # ----------------------------- 社区面经 -----------------------------
+def _experience_out(e: models.InterviewExp) -> dict:
+    return {
+        "id": e.id, "company": e.company or "", "role": e.role or "",
+        "position": e.position or "", "offer_result": e.offer_result or "",
+        "content": e.content or "", "questions": e.questions or "",
+        "created_at": e.created_at.isoformat() if e.created_at else "",
+    }
+
+
 @app.get("/api/experiences", response_model=List[InterviewExpOut], summary="面经列表")
 def list_experiences(company: str = "", db: Session = Depends(get_db)):
-    """面经列表（按时间倒序）；company 可模糊筛选。"""
+    """面经列表（按时间倒序），公司名按字面子串筛选。"""
     q = db.query(models.InterviewExp)
-    if company:
-        q = q.filter(models.InterviewExp.company.ilike("%" + company + "%"))
-    rows = q.order_by(models.InterviewExp.created_at.desc()).all()
-    return [
-        {"id": e.id, "company": e.company, "role": e.role, "position": e.position,
-         "offer_result": e.offer_result, "content": e.content, "questions": e.questions,
-         "created_at": e.created_at.isoformat() if e.created_at else ""}
-        for e in rows
-    ]
+    if company.strip():
+        q = q.filter(models.InterviewExp.company.icontains(company.strip(), autoescape=True))
+    rows = q.order_by(models.InterviewExp.created_at.desc(), models.InterviewExp.id.desc())
+    return [_experience_out(e) for e in rows]
 
 
 @app.post("/api/experiences", response_model=InterviewExpOut, summary="添加面经")
 def add_experience(payload: InterviewExpIn, db: Session = Depends(get_db)):
     """添加一条面经。"""
-    if not payload.company or not payload.content:
-        raise HTTPException(status_code=422, detail="公司和经历描述必填")
-    e = models.InterviewExp(
-        company=payload.company, role=payload.role, position=payload.position,
-        offer_result=payload.offer_result, content=payload.content, questions=payload.questions,
-        created_at=utcnow_naive(),
-    )
+    e = models.InterviewExp(**payload.model_dump(), created_at=utcnow_naive())
     db.add(e)
+    db.flush()
+    result = _experience_out(e)
     db.commit()
-    db.refresh(e)
-    return {"id": e.id, "company": e.company, "role": e.role, "position": e.position,
-            "offer_result": e.offer_result, "content": e.content, "questions": e.questions,
-            "created_at": e.created_at.isoformat() if e.created_at else ""}
+    return result
 
 
 # ----------------------------- 管理后台 API（/admin） -----------------------------
@@ -2035,21 +2088,17 @@ def delete_experience(eid: int, db: Session = Depends(get_db)):
 
 @app.get("/api/admin/stats", summary="管理后台统计数据")
 def admin_stats(db: Session = Depends(get_db)):
-    total_questions = db.query(models.Question).count()
-    total_categories = db.query(QUESTION_CATEGORY).distinct().count()
-    total_experiences = db.query(models.InterviewExp).count()
-    total_submissions = db.query(models.Submission).count()
-    correct = db.query(models.Submission).filter(models.Submission.is_correct == True).count()
-    wrong = db.query(models.Submission).filter(models.Submission.is_correct == False).count()
+    total_experiences = db.query(func.count(models.InterviewExp.id)).scalar()
+    total_submissions, correct, wrong = submission_counts(db)
     judged = correct + wrong
     accuracy = round(correct / judged * 100, 1) if judged else 0.0
-    wrong_book_count = db.query(models.WrongBook).count()
-    review_due = db.query(models.ReviewSchedule).filter(
-        models.ReviewSchedule.status == "pending",
-        models.ReviewSchedule.next_review_at <= utcnow_naive(),
-    ).count()
-    since = date.today() - timedelta(days=29)
-    acts = db.query(models.Activity).filter(models.Activity.day >= since).all()
+    wrong_book_count = db.query(func.count(models.WrongBook.id)).scalar()
+    now = local_now()
+    review_due = count_due_reviews(db, now.astimezone(timezone.utc).replace(tzinfo=None))
+    today = now.date()
+    acts = db.query(models.Activity).filter(
+        models.Activity.day.between(today - timedelta(days=29), today)
+    ).order_by(models.Activity.day)
     activity = [{"day": a.day.isoformat(), "answered": a.answered or 0,
                  "correct": a.correct or 0, "wrong": a.wrong or 0} for a in acts]
     by_category = [
@@ -2059,8 +2108,8 @@ def admin_stats(db: Session = Depends(get_db)):
         .order_by(func.count(models.Question.id).desc()).all()
     ]
     return {
-        "total_questions": total_questions,
-        "total_categories": total_categories,
+        "total_questions": sum(item["count"] for item in by_category),
+        "total_categories": len(by_category),
         "total_experiences": total_experiences,
         "total_submissions": total_submissions,
         "correct_submissions": correct,
@@ -2075,60 +2124,48 @@ def admin_stats(db: Session = Depends(get_db)):
 
 # D. 成长中心（连续天数 / 成就徽章 / 学习报告 / 本月目标）
 # 全部由现有表实时聚合，不引入冗余写入；仅 GrowthGoal 存储「本月目标题数」。
-def _active_days(db):
-    """返回有作答（answered>0）的日期集合，用于连续天数与成就计算。"""
-    return {a.day for a in db.query(models.Activity).filter(models.Activity.answered > 0).all()}
+def _study_streak(db: Session, today: date) -> tuple[int, int]:
+    """按日期顺序遍历，今天未答题时允许连续记录截至昨天。"""
+    days = db.query(models.Activity.day).filter(
+        models.Activity.answered > 0, models.Activity.day <= today,
+    ).order_by(models.Activity.day).yield_per(512)
+    previous = None
+    current = longest = 0
+    for (day,) in days:
+        current = current + 1 if previous and (day - previous).days == 1 else 1
+        longest = max(longest, current)
+        previous = day
+    if previous is None or (today - previous).days > 1:
+        current = 0
+    return current, longest
 
 
-def _compute_streak(active):
-    """返回 (当前连胜, 最长连胜)。当天未作答但昨天有，则连胜仍计到昨天（可今日补卡）。"""
-    if not active:
-        return 0, 0
-    days = sorted(active)
-    longest = cur = 1
-    for i in range(1, len(days)):
-        if (days[i] - days[i - 1]).days == 1:
-            cur += 1
-            longest = max(longest, cur)
-        else:
-            cur = 1
-    longest = max(longest, cur)
-    today = date.today()
-    if today in active:
-        anchor = today
-    elif (today - timedelta(days=1)) in active:
-        anchor = today - timedelta(days=1)
-    else:
-        return 0, longest
-    streak = 0
-    d = anchor
-    while d in active:
-        streak += 1
-        d -= timedelta(days=1)
-    return streak, longest
-
-
-def _range_stats(db, start, end):
-    """聚合某日期区间内的作答量（来自 activity 表）。"""
-    rows = db.query(
-        func.sum(models.Activity.answered),
-        func.sum(models.Activity.correct),
-        func.sum(models.Activity.wrong),
-    ).filter(models.Activity.day >= start, models.Activity.day <= end).first()
-    a = int(rows[0] or 0)
-    c = int(rows[1] or 0)
-    w = int(rows[2] or 0)
+def _range_stats(rows, start):
+    """本周和本月复用一次查询，最多读取一个月的每日计数。"""
+    answered = correct = wrong = 0
+    for row in rows:
+        if row.day >= start:
+            answered += row.answered or 0
+            correct += row.correct or 0
+            wrong += row.wrong or 0
+    judged = correct + wrong
     return {
-        "answered": a,
-        "correct": c,
-        "wrong": w,
-        "accuracy": round(c / (c + w) * 100, 1) if c + w else 0.0,
+        "answered": answered,
+        "correct": correct,
+        "wrong": wrong,
+        "accuracy": round(correct / judged * 100, 1) if judged else 0.0,
     }
 
 
-def _focus_minutes(db, start_dt, end_dt):
-    v = completed_focus(db, start_dt, end_dt).with_entities(func.sum(models.FocusSession.actual_minutes)).scalar()
-    return int(v or 0)
+def _monthly_goal(db: Session, month: str):
+    return db.query(models.GrowthGoal).filter(
+        models.GrowthGoal.month == month
+    ).order_by(models.GrowthGoal.id.desc()).first()
+
+
+def _goal_target(db: Session, month: str) -> int:
+    goal = _monthly_goal(db, month)
+    return goal.target if goal and (goal.target or 0) > 0 else 100
 
 
 class GrowthGoalSet(BaseModel):
@@ -2137,36 +2174,32 @@ class GrowthGoalSet(BaseModel):
 
 @app.get("/api/growth/summary", summary="成长中心概览（连续天数/成就/报告）")
 def growth_summary(db: Session = Depends(get_db)):
-    today = date.today()
-    active = _active_days(db)
-    streak, longest = _compute_streak(active)
-
-    total_subs = db.query(models.Submission).count()
-    correct = db.query(models.Submission).filter(models.Submission.is_correct == True).count()
+    now = local_now()
+    today = now.date()
+    monday = today - timedelta(days=today.weekday())
+    month_start = today.replace(day=1)
+    streak, longest = _study_streak(db, today)
+    total_subs, correct, _ = submission_counts(db)
     cats_done = db.query(models.Question.category).join(
         models.Submission, models.Submission.question_id == models.Question.id
     ).filter(models.Question.category != "").distinct().count()
     cats_total = db.query(models.Question.category).filter(
         models.Question.category != "").distinct().count()
     reviews = int(db.query(func.sum(models.ReviewSchedule.review_count)).scalar() or 0)
-    focus_done = db.query(models.FocusSession).filter(models.FocusSession.completed == True,
-                                                      models.FocusSession.kind.in_(FOCUS_KINDS)).count()
-    focus_min = int(db.query(func.sum(models.FocusSession.actual_minutes)).filter(
-        models.FocusSession.completed == True, models.FocusSession.kind.in_(FOCUS_KINDS)).scalar() or 0)
-    exp = db.query(models.InterviewExp).count()
-    wrong_book = db.query(models.WrongBook).count()
+    focus_done, focus_min, week_min, month_min = focus_totals(db, now, monday, month_start)
+    exp = db.query(func.count(models.InterviewExp.id)).scalar()
+    wrong_book = db.query(func.count(models.WrongBook.id)).scalar()
 
-    # 本月目标与进度
     cur_month = today.strftime("%Y-%m")
-    goal_row = db.query(models.GrowthGoal).filter(models.GrowthGoal.month == cur_month).first()
-    goal = goal_row.target if goal_row else 100
-    month_start = today.replace(day=1)
-    month_stats = _range_stats(db, month_start, today)
-    month_answered = month_stats["answered"]
-
-    ctx = dict(streak=streak, correct=correct, cats_done=cats_done, cats_total=cats_total,
-               reviews=reviews, focus_done=focus_done, focus_min=focus_min, exp=exp,
-               total_subs=total_subs, goal=goal, month_answered=month_answered)
+    goal = _goal_target(db, cur_month)
+    activity = db.query(models.Activity).filter(
+        models.Activity.day.between(min(monday, month_start), today)
+    ).all()
+    week = _range_stats(activity, monday)
+    month = _range_stats(activity, month_start)
+    week["focus_minutes"] = week_min
+    month["focus_minutes"] = month_min
+    month_answered = month["answered"]
 
     def badge(bid, name, icon, desc, unlocked, progress, target):
         return {"id": bid, "name": name, "icon": icon, "desc": desc,
@@ -2190,16 +2223,6 @@ def growth_summary(db: Session = Depends(get_db)):
               goal > 0 and month_answered >= goal, month_answered, max(goal, 1)),
     ]
 
-    # 报告：本周 / 本月
-    monday = today - timedelta(days=today.weekday())
-    week_start_dt = datetime(monday.year, monday.month, monday.day)
-    month_start_dt = datetime(month_start.year, month_start.month, month_start.day)
-    end_dt = datetime(today.year, today.month, today.day, 23, 59, 59)
-    week = _range_stats(db, monday, today)
-    week["focus_minutes"] = _focus_minutes(db, week_start_dt, end_dt)
-    month = month_stats
-    month["focus_minutes"] = _focus_minutes(db, month_start_dt, end_dt)
-
     return {
         "streak": streak,
         "longest_streak": longest,
@@ -2218,16 +2241,15 @@ def growth_summary(db: Session = Depends(get_db)):
 
 @app.get("/api/growth/goal", summary="本月目标题数")
 def get_growth_goal(db: Session = Depends(get_db)):
-    cur_month = date.today().strftime("%Y-%m")
-    g = db.query(models.GrowthGoal).filter(models.GrowthGoal.month == cur_month).first()
-    return {"month": cur_month, "target": g.target if g else 100}
+    cur_month = local_now().strftime("%Y-%m")
+    return {"month": cur_month, "target": _goal_target(db, cur_month)}
 
 
 @app.put("/api/growth/goal", summary="设置本月目标题数")
 def set_growth_goal(payload: GrowthGoalSet, db: Session = Depends(get_db)):
-    cur_month = date.today().strftime("%Y-%m")
+    cur_month = local_now().strftime("%Y-%m")
     target = max(int(payload.target), 1)
-    g = db.query(models.GrowthGoal).filter(models.GrowthGoal.month == cur_month).first()
+    g = _monthly_goal(db, cur_month)
     if g:
         g.target = target
     else:
@@ -2294,68 +2316,48 @@ def todo_categories(db: Session = Depends(get_db)):
 
 @app.post("/api/pomodoro/complete", summary="记录一个完成的番茄 / 休息")
 def pomodoro_complete(p: PomodoroCompleteIn, db: Session = Depends(get_db)):
-    # 用本地时间（与 growth_summary 的本地日期边界一致），修复跨时区统计偏差
-    now = datetime.now()
-    mins = max(0, int(p.minutes))
+    now = local_now()
+    mins = p.minutes
+    # 先按真实经过时间回推，再转换为本地墙上时钟，避免跨夏令时产生不存在的时间。
+    started = utc_to_local(now.astimezone(timezone.utc) - timedelta(minutes=mins))
     fs = models.FocusSession(
         todo_id=p.todo_id,
         kind=p.kind,
         minutes=mins,
-        started_at=now - timedelta(minutes=mins),
-        ended_at=now,
+        started_at=started.replace(tzinfo=None),
+        ended_at=now.replace(tzinfo=None),
         actual_minutes=mins,
         completed=bool(p.completed),
     )
     db.add(fs)
+    db.flush()
+    result = {"id": fs.id, "kind": fs.kind, "minutes": fs.actual_minutes, "completed": fs.completed}
     db.commit()
-    db.refresh(fs)
-    return {"id": fs.id, "kind": fs.kind, "minutes": fs.actual_minutes, "completed": fs.completed}
-
-
-def _day_minutes_map(db, start_dt, end_dt):
-    """区间内已完成专注按「本地日期」聚合为 {YYYY-MM-DD: 分钟数}（DB 无关，便于跨库）。"""
-    rows = completed_focus(db, start_dt, end_dt).all()
-    m = {}
-    for row in rows:
-        st, mins = local_started_at(row), row.actual_minutes
-        if not st:
-            continue
-        key = st.date().isoformat()
-        m[key] = m.get(key, 0) + int(mins or 0)
-    return m
+    return result
 
 
 @app.get("/api/pomodoro/stats", summary="专注统计：今日/周/月分钟 + 今日番茄数 + 热力图 + 周纵览")
 def pomodoro_stats(db: Session = Depends(get_db)):
-    today = date.today()
-    now = datetime.now()
-
-    today_start = datetime(today.year, today.month, today.day)
-    today_minutes = _focus_minutes(db, today_start, now)
-    today_count = completed_focus(db, today_start, now).count()
-
+    now = local_now()
+    today = now.date()
     monday = today - timedelta(days=today.weekday())
-    week_start = datetime(monday.year, monday.month, monday.day)
-    week_minutes = _focus_minutes(db, week_start, now)
-
-    month_start = datetime(today.year, today.month, 1)
-    month_minutes = _focus_minutes(db, month_start, now)
-
-    # 热力图：17 周 × 7 天，列优先（周→天），最右列为本周
+    month_start = today.replace(day=1)
+    # 热力图的 17 周已涵盖今天、本周和本月。
     start_monday = monday - timedelta(weeks=16)
-    day_map = _day_minutes_map(
-        db, datetime(start_monday.year, start_monday.month, start_monday.day), now
-    )
+    day_map, today_count = focus_calendar(db, start_monday, now)
+    today_minutes = day_map.get(today, 0)
+    week_minutes = sum(minutes for day, minutes in day_map.items() if day >= monday)
+    month_minutes = sum(minutes for day, minutes in day_map.items() if day >= month_start)
     heatmap = []
     for i in range(17 * 7):
         d = start_monday + timedelta(days=i)
-        heatmap.append({"day": d.isoformat(), "minutes": day_map.get(d.isoformat(), 0)})
+        heatmap.append({"day": d.isoformat(), "minutes": day_map.get(d, 0)})
 
     # 本周纵览（周一~周日）
     week_overview = []
     for i in range(7):
         d = monday + timedelta(days=i)
-        week_overview.append({"minutes": day_map.get(d.isoformat(), 0)})
+        week_overview.append({"minutes": day_map.get(d, 0)})
 
     return {
         "today": {"minutes": today_minutes, "count": today_count},

@@ -479,6 +479,7 @@ def init_db():
     _ensure_column("questions", "keywords", keyword_type + " DEFAULT ''")
     _ensure_column("judgment_retries", "question_text", "TEXT")
     _ensure_column("judgment_retries", "reference_answer", "TEXT")
+    _ensure_column("wrong_book", "last_submission_id", "INTEGER")
     _ensure_column("settings", "schedule_mode", "VARCHAR(20) DEFAULT 'ebbinghaus'")
     ease_factor_type = "DOUBLE" if engine.dialect.name == "mysql" else "DOUBLE PRECISION"
     _ensure_column("review_schedule", "ease_factor", ease_factor_type + " DEFAULT 2.5")

@@ -935,7 +935,9 @@ function syncSourceBarUI() {
 }
 
 async function masterQuestion(qid, opts = {}) {
+  const version = memSync.sourceVersion;
   const res = await requestJson("/api/mastered/" + qid, { method: "POST" });
+  if (version !== memSync.sourceVersion) throw new Error("数据来源已切换，请在原服务核对操作结果");
   if (currentDetail && currentDetail.id === qid) {
     currentDetail.is_mastered = true;
     updateMasterButtonEl(document.getElementById("dqMasterBtn"), true);
@@ -946,7 +948,9 @@ async function masterQuestion(qid, opts = {}) {
 }
 
 async function unmasterQuestion(qid, opts = {}) {
+  const version = memSync.sourceVersion;
   const res = await requestJson("/api/mastered/" + qid, { method: "DELETE" });
+  if (version !== memSync.sourceVersion) throw new Error("数据来源已切换，请在原服务核对操作结果");
   if (currentDetail && currentDetail.id === qid) {
     currentDetail.is_mastered = false;
     updateMasterButtonEl(document.getElementById("dqMasterBtn"), false);
@@ -1155,22 +1159,96 @@ function setupMemCategoryPicker() {
   });
 }
 
-const memSync = { lastLocalChangeAt: 0, lastRemoteUpdatedAt: "", saveTimer: null, bannerTimer: null };
+const memSync = { sourceVersion: 0, lastLocalChangeAt: 0, lastRemoteUpdatedAt: "", saveTimer: null, bannerTimer: null };
 
 function usingOfflineBank() {
   return Boolean(globalThis.InterviewOffline?.isOfflineMode?.());
 }
 
-function resumeServerBank() {
-  if (!usingOfflineBank()) return;
+function allowSourceChange(interactive) {
+  // Hidden views can retain answers and forms after navigating to Settings.
+  const dirty = practice.history.some(q => q.draft?.trim() && q.draft !== q.answered?.user_answer)
+    || [...document.querySelectorAll("#quizBox .qa-input, #memNoteInput, #expForm input, #expForm textarea, #pomTitle, #pomDue")]
+      .some(el => el.value.trim())
+    || document.getElementById("addModal").style.display === "flex"
+    || (currentDetail && document.getElementById("dqEdit").style.display === "block")
+    || document.getElementById("grGoalEditBox").style.display === "block"
+    || SETTINGS_CONTROL_IDS.some(id => {
+      const input = document.getElementById(id);
+      return input?.dataset.savedValue !== undefined && input.value !== input.dataset.savedValue;
+    })
+    || pom.running || pom.remaining < pom.total;
+  if (!dirty) return true;
+  return interactive && confirm("切换数据来源将结束当前练习和计时，放弃未提交的答案、笔记和表单内容。确定继续吗？");
+}
+
+function resetSourceViews() {
+  // Question, review and todo IDs are meaningful only within their source.
+  practice.sessionId++;
+  Object.assign(practice, {
+    current: null, history: [], historyIdx: -1, loading: false, seenIds: [],
+    singleCat: "", multiCats: new Set(), seqOffset: 0, total: 0,
+  });
+  if (document.getElementById("practiceSession").classList.contains("active")) switchView("practice");
+  updateSessionNav();
+  document.getElementById("expSave").disabled = false;
+  document.getElementById("pomAddBtn").disabled = false;
+  quiz.generation++;
+  Object.assign(quiz, { items: [], results: [], attempt: null, submitting: false });
+  document.getElementById("qStart").disabled = false;
+  document.getElementById("qProgress").textContent = "";
+  detailVersion++;
+  if (currentDetail) closeDetail();
+  if (document.getElementById("addModal").style.display === "flex") closeAddModal();
+  clearTimeout(_actionToastTimer);
+  document.getElementById("imActionToast")?.remove();
+  reviewRequest++;
+  wrongBookRequest++;
+  experienceRequest++;
+  todoListRequest++;
+  todoCategoriesRequest++;
+  for (const id of ["sessionBox", "quizBox", "memCard", "reviewList", "wbBody", "wbGroups",
+                    "expList", "pomList", "pomCats", "pomTodoSel"]) {
+    document.getElementById(id).innerHTML = "";
+  }
+  document.getElementById("reviewMetaBar").hidden = true;
+  document.getElementById("pomCat").innerHTML = "<option>默认</option>";
+  for (const el of document.querySelectorAll("#expForm input, #expForm textarea, #pomTitle, #pomDue")) el.value = "";
+  document.getElementById("expForm").style.display = "none";
+  document.getElementById("grGoalEditBox").style.display = "none";
+  document.getElementById("grGoalInput").value = "100";
+  Object.assign(pom, { todoId: null, filterCat: "", focusDone: 0 });
+  if (pom.initialized) pomSetMode("focus", false);
+  resetSettingsForSourceChange();
+}
+
+function resumeServerBank(previousUrl) {
+  const nextUrl = globalThis.InterviewMobile?.getServerUrl?.();
+  const switched = previousUrl !== undefined && previousUrl !== nextUrl;
+  if (!usingOfflineBank() && !switched) return;
+  memSync.sourceVersion++;
   clearTimeout(memSync.saveTimer);
   memSync.lastLocalChangeAt = 0;
-  globalThis.InterviewOffline.setOfflineMode(false);
-  // Invalidate any in-flight page and retained card from the offline bank.
+  memSync.lastRemoteUpdatedAt = "";
+  if (usingOfflineBank()) globalThis.InterviewOffline.setOfflineMode(false);
+  if (switched) {
+    // The legacy key holds the active server's cursors. Keep a copy for each
+    // previous endpoint so a round trip restores its own local progress.
+    const prefix = MEM_TOPICS_LS_KEY + ":";
+    try { globalThis.localStorage?.setItem(prefix + previousUrl, JSON.stringify(memTopics)); } catch (_) {}
+    memTopics = {};
+    try {
+      const saved = JSON.parse(globalThis.localStorage?.getItem(prefix + nextUrl) || "{}");
+      if (saved && typeof saved === "object") memTopics = saved;
+    } catch (_) {}
+    saveMemTopicsLocal();
+  }
+  // Outstanding pages and retained cards belong to the previous source.
   memRequestId++;
   mem.items = [];
   mem.idx = mem.total = mem.offset = 0;
   mem.loading = false;
+  resetSourceViews();
 }
 
 function showMemSyncBanner(deviceName) {
@@ -1194,6 +1272,8 @@ function memScheduleSyncSave() {
 }
 
 async function memPushSyncProgress() {
+  const version = memSync.sourceVersion;
+  const offline = usingOfflineBank();
   const q = mem.items[mem.idx];
   if (!q) return;
   recordCurrentTopicCursor();
@@ -1210,6 +1290,7 @@ async function memPushSyncProgress() {
     let res = null;
     if (!usingOfflineBank() && bridge && typeof bridge.saveSyncProgress === "function") {
       res = await bridge.saveSyncProgress("memorize", payload);
+      if (version !== memSync.sourceVersion || offline !== usingOfflineBank()) return;
       bridge.saveSyncProgress("memorize_topics", { topics: memTopics }).catch(() => {});
     } else {
       const device_name = usingOfflineBank() ? "Android 离线" : "电脑浏览器";
@@ -1222,6 +1303,7 @@ async function memPushSyncProgress() {
           client_updated_at: new Date().toISOString(),
         }),
       });
+      if (version !== memSync.sourceVersion || offline !== usingOfflineBank()) return;
       requestJson("/api/sync/progress/memorize_topics", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -1242,6 +1324,8 @@ async function memPushSyncProgress() {
 }
 
 async function syncPullMemorizeProgress(options = {}) {
+  const version = memSync.sourceVersion;
+  const offline = usingOfflineBank();
   const { force = false, silent = true, cats = null } = options || {};
   const bridge = globalThis.InterviewMobile;
   let data = null;
@@ -1252,9 +1336,11 @@ async function syncPullMemorizeProgress(options = {}) {
       data = await requestJson("/api/sync/progress");
     }
   } catch (e) {
+    if (version !== memSync.sourceVersion || offline !== usingOfflineBank()) return { applied: false, reason: "source_changed" };
     if (!silent && typeof setSyncStatusUI === "function") setSyncStatusUI("offline", "离线");
     return { applied: false, error: e };
   }
+  if (version !== memSync.sourceVersion || offline !== usingOfflineBank()) return { applied: false, reason: "source_changed" };
   if (typeof setSyncStatusUI === "function") {
     setSyncStatusUI("synced", "已同步", data && data.server_time);
   }
@@ -1318,8 +1404,10 @@ async function syncPullMemorizeProgress(options = {}) {
 }
 
 async function loadMemorize() {
+  const version = memSync.sourceVersion;
   let cats = [];
   try { cats = await requestJson("/api/categories/detail"); } catch (e) { cats = []; }
+  if (version !== memSync.sourceVersion) return;
   const sel = document.getElementById("memCat");
   const cur = sel.value;
   sel.innerHTML = "<option value=''>全部分类</option>";
@@ -1335,7 +1423,7 @@ async function loadMemorize() {
   updateMemCategoryTrigger();
   renderMemCategoryOptions();
   const syncRes = await syncPullMemorizeProgress({ silent: true, cats });
-  if (syncRes && syncRes.applied) return;
+  if (version !== memSync.sourceVersion || syncRes?.applied) return;
   if ((syncRes && (syncRes.reason === "already_synced" || syncRes.reason === "local_newer")) && mem.items.length > 0) {
     await memRender();
     return;
@@ -2011,9 +2099,7 @@ function renderSessionQuestion() {
   practice.total = q.total || 1;
 
   // Each fetched question is a separate history entry, including repeat rounds.
-  const cached = q.answered;
-  const answer = q.attempt?.user_answer ?? cached?.user_answer ?? "";
-  const answeredHtml = cached ? buildResultHtml(cached.result) : "";
+  const answer = q.draft ?? q.attempt?.user_answer ?? q.answered?.user_answer ?? "";
 
   box.innerHTML =
     "<div class='qbox session-qbox'>" +
@@ -2025,12 +2111,18 @@ function renderSessionQuestion() {
       "</div>" +
       "<div class='qtext copyable-q' id='pmQuestionCopy' title='点击复制题目问 AI'>" + renderMarkdown(q.question_text) + "</div>" +
       "<textarea id='ua' rows='5' " + (q.submitting ? "disabled " : "") + "placeholder='在此输入你的答案…'>" + escapeHtml(answer) + "</textarea>" +
-      "<div class='result" + (cached ? " show" : "") + "' id='res'>" + answeredHtml + "</div>" +
+      "<div class='result' id='res'></div>" +
     "</div>";
 
+  const input = document.getElementById("ua");
+  input.value = answer; // HTML parsing drops the first newline inside a textarea.
+  input.oninput = () => {
+    q.draft = input.value;
+    renderPracticeResult(q);
+  };
   updateSessionMeta();
   updateSessionNav();
-  bindPracticeRefresh(q);
+  renderPracticeResult(q);
   const pmMasterBtn = document.getElementById("pmMasterBtn");
   if (pmMasterBtn) {
     updateMasterButtonEl(pmMasterBtn, Boolean(q.is_mastered));
@@ -2098,6 +2190,24 @@ function judgmentButton(out) {
   return canRefreshJudgment(out) ? "<button type='button' class='btn ghost sm' data-judgment='" + out.submission_id + "'>刷新判题结果</button>" : "";
 }
 
+function renderPracticeResult(q) {
+  if (practice.current !== q) return;
+  const res = document.getElementById("res");
+  if (!res) return;
+  const cached = q.answered;
+  if (!cached || document.getElementById("ua").value !== cached.user_answer) {
+    if (res.innerHTML) {
+      res.className = "result";
+      res.innerHTML = "";
+    }
+    return;
+  }
+  const out = cached.result;
+  res.className = "result show " + (out.is_correct === true ? "ok" : out.is_correct === false ? "bad" : "");
+  res.innerHTML = buildResultHtml(out);
+  bindPracticeRefresh(q);
+}
+
 function bindPracticeRefresh(q) {
   const cached = q.answered;
   if (!cached || !canRefreshJudgment(cached.result)) return;
@@ -2107,9 +2217,8 @@ function bindPracticeRefresh(q) {
   button.onclick = () => refreshJudgment(cached.result, button,
     () => practice.sessionId === sessionId && q.answered === cached,
     () => {
-      if (practice.current !== q) return;
-      document.getElementById("res").innerHTML = buildResultHtml(cached.result);
-      bindPracticeRefresh(q);
+      // Cache the judgment on its original answer without replacing a newer draft or retry message.
+      if (practice.current === q && document.getElementById("ua")?.value === cached.user_answer) renderPracticeResult(q);
     });
 }
 
@@ -2145,6 +2254,7 @@ async function pmSubmit() {
     attempt = { user_answer: ua, request_id: newRequestId() };
     q.attempt = attempt;
   }
+  q.draft = ua;
   q.submitting = true;
   uaEl.disabled = true;
   updateSessionNav();
@@ -2174,12 +2284,7 @@ async function pmSubmit() {
   }
   if (sessionId !== practice.sessionId) return;
   q.answered = { user_answer: ua, result: out };
-  if (practice.current !== q) return;
-  const resEl = document.getElementById("res");
-  if (!resEl) return;
-  resEl.className = "result show " + (out.is_correct === true ? "ok" : out.is_correct === false ? "bad" : "");
-  resEl.innerHTML = buildResultHtml(out);
-  bindPracticeRefresh(q);
+  renderPracticeResult(q);
 }
 
 async function startPractice(id) {
@@ -2638,7 +2743,9 @@ async function exportWrongBookMD() {
 
 // ---------------- 复习（每日上限防雪崩） ----------------
 let reviewDailyLimit = 20;
+let reviewRequest = 0;
 async function loadReview() {
+  const request = ++reviewRequest;
   let items = [];
   let totalDue = 0;
   const list = document.getElementById("reviewList");
@@ -2651,8 +2758,10 @@ async function loadReview() {
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const hdr = resp.headers && typeof resp.headers.get === "function" ? resp.headers.get("X-Review-Total-Due") : null;
     items = await resp.json();
+    if (request !== reviewRequest) return;
     totalDue = hdr ? (parseInt(hdr, 10) || items.length) : items.length;
   } catch (e) {
+    if (request !== reviewRequest) return;
     list.innerHTML = "<div class='empty' role='alert'>复习计划加载失败：" + escapeHtml(e.message) + "。请重新进入本页重试。</div>";
     if (metaBar) metaBar.hidden = true;
     return;
@@ -2702,6 +2811,7 @@ async function loadReview() {
     }
     const expected = {
       stage: it.stage,
+      wrong_count: it.wrong_count,
       review_count: it.review_count,
       status: it.status,
       version: it.version,
@@ -2713,8 +2823,10 @@ async function loadReview() {
 }
 const reviewPending = new Set();
 async function review(id, remembered, card, expected = {}) {
-  if (reviewPending.has(id)) return;
-  reviewPending.add(id);
+  const version = memSync.sourceVersion;
+  const key = version + ":" + id;
+  if (reviewPending.has(key)) return;
+  reviewPending.add(key);
   const buttons = card ? card.querySelectorAll("button") : [];
   buttons.forEach(button => { button.disabled = true; });
   try {
@@ -2723,26 +2835,29 @@ async function review(id, remembered, card, expected = {}) {
       body: JSON.stringify({
         remembered,
         expected_stage: expected?.stage,
+        expected_wrong_count: expected?.wrong_count,
         expected_review_count: expected?.review_count,
         expected_status: expected?.status,
         expected_version: expected?.version,
         expected_schedule_mode: expected?.schedule_mode
       })
     });
+    if (version !== memSync.sourceVersion) return;
     await loadReview();
-    if (rvRes && rvRes.suggest_master) {
+    if (version === memSync.sourceVersion && rvRes?.suggest_master) {
       showActionToast("已多次记住，可斩题移出", "🔪 斩题", () => {
         masterQuestion(id).then(() => showActionToast("已斩题", "撤销", () => unmasterQuestion(id))).catch(() => {});
       }, 4500);
     }
   } catch (e) {
+    if (version !== memSync.sourceVersion) return;
     alert("复习结果保存失败：" + e.message + (e?.status === 409 ? "，已自动刷新最新列表。" : "。请重试。"));
     if (e?.status === 409) {
       try { await loadReview(); } catch (_) {}
     }
   }
   finally {
-    reviewPending.delete(id);
+    reviewPending.delete(key);
     buttons.forEach(button => { button.disabled = false; });
   }
 }
@@ -2896,6 +3011,20 @@ function formatDate(d) {
 let settingsRequest = 0;
 let settingsSaving = false;
 const SETTINGS_CONTROL_IDS = ["setEmail", "setPush", "setSteps", "setBase", "setScheduleMode", "saveSettings"];
+function resetSettingsForSourceChange() {
+  // A late POST from the previous server must not unlock this server's form.
+  settingsRequest++;
+  settingsSaving = false;
+  for (const id of SETTINGS_CONTROL_IDS) {
+    if (id === "saveSettings") continue;
+    const input = document.getElementById(id);
+    input.value = "";
+    delete input.dataset.savedValue;
+  }
+  if (!document.getElementById("settings").classList.contains("active")) return;
+  document.getElementById("setMsg").textContent = "正在加载当前服务器的设置…";
+  loadSettings();
+}
 function setSettingsFormDisabled(disabled) {
   for (const id of SETTINGS_CONTROL_IDS) {
     const el = document.getElementById(id);
@@ -2919,6 +3048,10 @@ async function loadSettings() {
   document.getElementById("setBase").value = s.app_base_url || "";
   const modeEl = document.getElementById("setScheduleMode");
   if (modeEl) modeEl.value = s.schedule_mode === "sm2" ? "sm2" : "ebbinghaus";
+  for (const id of SETTINGS_CONTROL_IDS) {
+    const input = document.getElementById(id);
+    if (input && id !== "saveSettings") input.dataset.savedValue = input.value;
+  }
   document.getElementById("setMsg").textContent = "";
   setSettingsFormDisabled(false);
   return true;
@@ -2946,8 +3079,8 @@ async function saveSettings() {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || ("HTTP " + response.status));
     }
-    settingsSaving = false;
     if (request === settingsRequest) {
+      settingsSaving = false;
       const expectedAfterReload = request + 1;
       const loaded = await loadSettings();
       if (settingsRequest === expectedAfterReload) {
@@ -2960,8 +3093,8 @@ async function saveSettings() {
       }
     }
   } catch (e) {
-    settingsSaving = false;
     if (request === settingsRequest) {
+      settingsSaving = false;
       msg.textContent = "保存失败：" + (e.message || "请检查后端服务");
       setSettingsFormDisabled(false);
     }
@@ -3107,7 +3240,7 @@ function qReset() {
 }
 
 async function qSubmitAll() {
-  if (quiz.submitting) return;
+  if (quiz.submitting || !quiz.items.length) return;
   const box = quiz.box;
   if (!box) return;
   const inputs = box.querySelectorAll(".qa-input");
@@ -3309,14 +3442,23 @@ function qShowReport() {
 }
 
 // ---------------- 面经社区 ----------------
+let experienceRequest = 0;
 async function loadExperiences() {
+  const request = ++experienceRequest;
   const company = document.getElementById("expCompany").value.trim();
   let url = "/api/experiences";
   if (company) url += "?company=" + encodeURIComponent(company);
-  let data = [];
-  try { data = await requestJson(url); } catch (e) { data = []; }
   const list = document.getElementById("expList");
   if (!list) return;
+  let data;
+  try {
+    data = await requestJson(url);
+  } catch (e) {
+    if (request !== experienceRequest) return;
+    list.innerHTML = "<div class='empty' role='alert'>面经加载失败：" + escapeHtml(e.message) + "。请重新筛选或进入本页重试。</div>";
+    return;
+  }
+  if (request !== experienceRequest) return;
   list.innerHTML = "";
   if (!data.length) {
     list.innerHTML = "<div class='empty'>还没有面经，点击「+ 添加面经」分享一条吧。</div>";
@@ -3339,25 +3481,30 @@ async function loadExperiences() {
 }
 
 async function addExperience() {
-  const payload = {
-    company: document.getElementById("expCompanyIn").value.trim(),
-    role: document.getElementById("expRoleIn").value.trim(),
-    position: document.getElementById("expPosIn").value.trim(),
-    offer_result: document.getElementById("expResultIn").value.trim(),
-    content: document.getElementById("expContentIn").value.trim(),
-    questions: document.getElementById("expQIn").value.trim(),
+  const button = document.getElementById("expSave");
+  if (button.disabled) return;
+  const fields = {
+    company: "expCompanyIn", role: "expRoleIn", position: "expPosIn",
+    offer_result: "expResultIn", content: "expContentIn", questions: "expQIn",
   };
+  const inputs = Object.entries(fields).map(([key, id]) => [key, document.getElementById(id)]);
+  const payload = Object.fromEntries(inputs.map(([key, input]) => [key, input.value.trim()]));
   if (!payload.company || !payload.content) { alert("公司和经历描述必填"); return; }
+  const source = memSync.sourceVersion;
+  button.disabled = true;
   try {
     const r = await fetch("/api/experiences", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
     });
-    if (!r.ok) throw new Error("提交失败");
-    document.getElementById("expForm").style.display = "none";
-    ["expCompanyIn", "expRoleIn", "expPosIn", "expResultIn", "expContentIn", "expQIn"]
-      .forEach(id => { document.getElementById(id).value = ""; });
+    if (source !== memSync.sourceVersion) return;
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (inputs.every(([key, input]) => input.value.trim() === payload[key])) {
+      document.getElementById("expForm").style.display = "none";
+      inputs.forEach(([, input]) => { input.value = ""; });
+    }
     loadExperiences();
-  } catch (e) { alert("提交失败：" + e); }
+  } catch (e) { if (source === memSync.sourceVersion) alert("提交失败：" + e.message); }
+  finally { if (source === memSync.sourceVersion) button.disabled = false; }
 }
 
 // 手动添加题目
@@ -3631,9 +3778,12 @@ function pomBindOnce() {
   });
 }
 
+let todoCategoriesRequest = 0;
 async function pomLoadCats() {
+  const request = ++todoCategoriesRequest;
   let cats = [];
-  try { cats = await requestJson("/api/todo/categories"); } catch (e) { cats = []; }
+  try { cats = await requestJson("/api/todo/categories"); } catch (_) { return; }
+  if (request !== todoCategoriesRequest) return;
   const wrap = document.getElementById("pomCats");
   const sel = document.getElementById("pomCat");
   const chips = [{ name: "", count: 0 }].concat(cats);
@@ -3645,7 +3795,7 @@ async function pomLoadCats() {
   }).join("");
   wrap.querySelectorAll(".pom-chip").forEach(b => b.onclick = () => {
     pom.filterCat = b.dataset.cat;
-    pomLoadCats();
+    wrap.querySelectorAll(".pom-chip").forEach(chip => chip.classList.toggle("active", chip === b));
     pomLoadTodos();
   });
   const cur = sel.value;
@@ -3713,24 +3863,35 @@ async function pomLoadTodos() {
 }
 
 async function pomAdd() {
-  const title = document.getElementById("pomTitle").value.trim();
+  const button = document.getElementById("pomAddBtn");
+  if (button.disabled) return;
+  const titleInput = document.getElementById("pomTitle");
+  const dueInput = document.getElementById("pomDue");
+  const title = titleInput.value.trim();
   if (!title) return;
   const body = {
     title,
     category: document.getElementById("pomCat").value || "默认",
     priority: parseInt(document.getElementById("pomPri").value, 10) || 2,
-    due_date: document.getElementById("pomDue").value || "",
+    due_date: dueInput.value || "",
   };
+  const source = memSync.sourceVersion;
+  button.disabled = true;
   try {
     await requestJson("/api/todos", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    document.getElementById("pomTitle").value = "";
-    document.getElementById("pomDue").value = "";
-    await pomLoadCats();
-    await pomLoadTodos();
-  } catch (e) { pomToast("添加失败"); }
+    if (source !== memSync.sourceVersion) return;
+    if (titleInput.value.trim() === title && dueInput.value === body.due_date) {
+      titleInput.value = "";
+      dueInput.value = "";
+    }
+  } catch (e) {
+    if (source === memSync.sourceVersion) pomToast("添加失败：" + e.message);
+    return;
+  } finally { if (source === memSync.sourceVersion) button.disabled = false; }
+  await Promise.all([pomLoadCats(), pomLoadTodos()]);
 }
 
 async function pomToggleTodo(id, done, checkbox) {
@@ -4133,7 +4294,9 @@ const syncUiState = {
   status: "idle",
   lastSyncAt: "",
   lastHealth: null,
-  syncing: false,
+  syncingVersion: null,
+  connecting: false,
+  connectionVersion: 0,
 };
 
 function formatSyncTime(value) {
@@ -4212,7 +4375,8 @@ function renderSyncHealthInfo(health, errorMsg) {
 
 async function refreshSyncSettingsUI() {
   const bridge = globalThis.InterviewMobile;
-  if (!bridge) return;
+  if (!bridge || syncUiState.connecting) return;
+  const version = syncUiState.connectionVersion;
   const urlIn = document.getElementById("syncServerUrl");
   const devIn = document.getElementById("syncDeviceName");
   if (urlIn && document.activeElement !== urlIn) {
@@ -4238,10 +4402,12 @@ async function refreshSyncSettingsUI() {
   } else {
     try {
       const health = await bridge.checkHealth();
+      if (version !== syncUiState.connectionVersion) return;
       syncUiState.lastHealth = health;
       setSyncStatusUI("synced", "已同步", health && health.server_time);
       renderSyncHealthInfo(health);
     } catch (e) {
+      if (version !== syncUiState.connectionVersion) return;
       if (e && e.status === 401) {
         setSyncStatusUI("auth", "需登录");
         renderSyncHealthInfo(null, "当前服务需要登录鉴权，请输入账号密码后点击「测试连接并保存」。");
@@ -4254,7 +4420,7 @@ async function refreshSyncSettingsUI() {
 
 async function performServerConnectAndSave({ url, deviceName, username, password, msgEl, errEl, btnEl }) {
   const bridge = globalThis.InterviewMobile;
-  if (!bridge) return { ok: false };
+  if (!bridge || syncUiState.connecting) return { ok: false };
   const rawUrl = String(url || "").trim();
   const normalized = rawUrl ? bridge.normalizeServerUrl(rawUrl) : "";
   if (rawUrl && !normalized) {
@@ -4270,29 +4436,38 @@ async function performServerConnectAndSave({ url, deviceName, username, password
     return { ok: false };
   }
 
-  const prevUrl = bridge.getServerUrl();
-  if (deviceName) bridge.setDeviceName(deviceName);
+  syncUiState.connecting = true;
+  syncUiState.connectionVersion++;
+  const previousStatus = syncUiState.status;
   if (errEl) errEl.textContent = "";
   if (msgEl) msgEl.textContent = "正在测试连接…";
   if (btnEl) btnEl.disabled = true;
   setSyncStatusUI("syncing", "连接中…");
 
   try {
+    await bridge.ready;
+    // Test the candidate with its own credentials. Keep all other requests on
+    // the current server until the authenticated health check succeeds.
+    const previousUrl = bridge.getServerUrl();
+    let token = normalized === previousUrl ? bridge.getAuthToken() : "";
     const ping = await bridge.pingServer(normalized);
     if (username || password) {
-      await bridge.login(normalized, username, password);
-    } else if (ping && ping.auth_required) {
-      const switchingServer = prevUrl && normalized !== prevUrl;
-      if (switchingServer || !bridge.getAuthToken()) {
-        throw new Error("该后端开启了鉴权，请填写账号和密码后重试");
-      }
-    } else if (prevUrl && normalized !== prevUrl) {
-      bridge.clearAuthToken();
+      const login = await bridge.login(normalized, username, password, { persist: false, deviceName });
+      token = login.token || "";
+    } else if (ping.auth_required && !token) {
+      throw new Error("该后端开启了鉴权，请填写账号和密码后重试");
     }
 
-    bridge.setServerUrl(normalized);
-    const health = await bridge.checkHealth(normalized);
-    resumeServerBank();
+    const health = await bridge.checkHealth(normalized, token);
+    if ((previousUrl !== normalized || usingOfflineBank()) && !allowSourceChange(true)) {
+      setSyncStatusUI(previousStatus);
+      if (msgEl) msgEl.textContent = "已取消切换，原连接和草稿已保留。";
+      if (errEl) errEl.textContent = "已取消切换，原连接和草稿已保留。";
+      return { ok: false, cancelled: true };
+    }
+    bridge.saveConnection(normalized, token);
+    if (deviceName) bridge.setDeviceName(deviceName);
+    resumeServerBank(previousUrl);
     bridge._connected = true;
     syncUiState.lastHealth = health;
     syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
@@ -4303,7 +4478,9 @@ async function performServerConnectAndSave({ url, deviceName, username, password
     return { ok: true, ping, health };
   } catch (e) {
     const detail = (e && e.message) || "无法连接到后端服务";
-    if (e && e.status === 401) {
+    if (bridge._connected && bridge.getServerUrl() !== normalized) {
+      setSyncStatusUI("synced", "已同步");
+    } else if (e && e.status === 401) {
       setSyncStatusUI("auth", "需登录");
     } else {
       setSyncStatusUI("offline", "离线");
@@ -4316,6 +4493,7 @@ async function performServerConnectAndSave({ url, deviceName, username, password
     renderSyncHealthInfo(null, "连接失败：" + hint);
     return { ok: false, error: e };
   } finally {
+    syncUiState.connecting = false;
     if (btnEl) btnEl.disabled = false;
   }
 }
@@ -4374,6 +4552,10 @@ async function refreshActiveViewData(options = {}) {
     else await loadMemorize();
   } else if (id === "wrong") {
     loadWrongBook();
+  } else if (id === "quiz") {
+    loadQuizCats();
+  } else if (id === "exp") {
+    loadExperiences();
   } else if (id === "review") {
     loadReview();
   } else if (id === "heatmap") {
@@ -4391,9 +4573,10 @@ async function refreshActiveViewData(options = {}) {
 
 async function syncNow(options = {}) {
   const bridge = globalThis.InterviewMobile;
-  if (!bridge || syncUiState.syncing) return;
+  const version = syncUiState.connectionVersion;
+  if (!bridge || syncUiState.syncingVersion === version || syncUiState.connecting) return;
   const { notify = false, forceMemorize = false } = options;
-  syncUiState.syncing = true;
+  syncUiState.syncingVersion = version;
   setSyncStatusUI("syncing", "同步中…");
   try {
     let health = null;
@@ -4403,8 +4586,14 @@ async function syncNow(options = {}) {
       if (he && he.status === 401) throw he;
       if (!he || he.status !== 404) throw he;
     }
+    if (version !== syncUiState.connectionVersion) return;
     const progress = await bridge.fetchSyncProgress();
+    if (version !== syncUiState.connectionVersion) return;
     if (!progress || !progress.scopes) throw new Error("未收到服务器学习进度");
+    if (usingOfflineBank() && !allowSourceChange(notify)) {
+      setSyncStatusUI("offline");
+      return;
+    }
     resumeServerBank();
     bridge._connected = true;
     syncUiState.lastHealth = health;
@@ -4413,8 +4602,9 @@ async function syncNow(options = {}) {
     setSyncStatusUI("synced", "已同步", ts);
     if (health) renderSyncHealthInfo(health);
     await refreshActiveViewData({ forceMemorize });
-    if (notify) bridge.showToast("已完成多端进度同步");
+    if (notify && version === syncUiState.connectionVersion) bridge.showToast("已完成多端进度同步");
   } catch (e) {
+    if (version !== syncUiState.connectionVersion) return;
     if (e && e.status === 401) {
       setSyncStatusUI("auth", "需登录");
       if (bridge.isNative()) {
@@ -4427,7 +4617,7 @@ async function syncNow(options = {}) {
       if (notify) bridge.showToast("同步失败，请检查网络连接");
     }
   } finally {
-    syncUiState.syncing = false;
+    if (syncUiState.syncingVersion === version) syncUiState.syncingVersion = null;
   }
 }
 
@@ -4523,6 +4713,7 @@ function setupMemSwipeGesture() {
 async function initMobileSyncBridge() {
   const bridge = globalThis.InterviewMobile;
   if (!bridge) return;
+  const version = syncUiState.connectionVersion;
 
   setupMemSwipeGesture();
 
@@ -4647,15 +4838,22 @@ async function initMobileSyncBridge() {
 
   if (bridge.isNative()) {
     await bridge.ready;
+    if (version !== syncUiState.connectionVersion) return;
     setSyncStatusUI("syncing", "连接中…");
     try {
       const ping = await bridge.pingServer();
+      if (version !== syncUiState.connectionVersion) return;
       if (ping && ping.auth_required && !bridge.getAuthToken()) {
         setSyncStatusUI("auth", "需登录");
         openMobileConnectModal({ reason: "auth", dismissible: false });
         return;
       }
       const health = await bridge.checkHealth();
+      if (version !== syncUiState.connectionVersion) return;
+      if (usingOfflineBank() && !allowSourceChange(false)) {
+        setSyncStatusUI("offline");
+        return;
+      }
       resumeServerBank();
       bridge._connected = true;
       syncUiState.lastHealth = health;
@@ -4667,6 +4865,7 @@ async function initMobileSyncBridge() {
         bridge.scheduleDailyReminder(true, rem.time, health?.counts?.review_due || 0).catch(() => {});
       }
     } catch (e) {
+      if (version !== syncUiState.connectionVersion) return;
       bridge._connected = false;
       if (e && e.status === 401) {
         setSyncStatusUI("auth", "需登录");
@@ -4677,6 +4876,7 @@ async function initMobileSyncBridge() {
         if (offline && typeof offline.ensureBundle === "function") {
           try {
             const b = await offline.ensureBundle();
+            if (version !== syncUiState.connectionVersion) return;
             offline.setOfflineMode(true);
             setSyncStatusUI("offline", "离线题库");
             await refreshActiveViewData();
@@ -4684,7 +4884,7 @@ async function initMobileSyncBridge() {
             offlineOk = true;
           } catch (_) {}
         }
-        if (!offlineOk) {
+        if (!offlineOk && version === syncUiState.connectionVersion) {
           setSyncStatusUI("offline", "离线");
           openMobileConnectModal({ reason: "offline", dismissible: false });
         }
@@ -4694,6 +4894,7 @@ async function initMobileSyncBridge() {
     // 桌面浏览器静默探测，若新版后端支持同步接口则更新顶部状态胶囊
     try {
       const health = await bridge.checkHealth();
+      if (version !== syncUiState.connectionVersion) return;
       if (health && health.ok) {
         bridge._connected = true;
         syncUiState.lastHealth = health;
@@ -4701,6 +4902,7 @@ async function initMobileSyncBridge() {
         setSyncStatusUI("synced", "已同步", syncUiState.lastSyncAt);
       }
     } catch (e) {
+      if (version !== syncUiState.connectionVersion) return;
       if (e && e.status === 401) {
         setSyncStatusUI("auth", "需登录");
       }

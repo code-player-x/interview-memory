@@ -10,6 +10,7 @@ import hashlib
 import logging
 import os
 from datetime import datetime, timezone, tzinfo
+from threading import Lock
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .db import SessionLocal
 from . import models
-from .emailer import send_review_email
+from .emailer import send_review_email, smtp_config
 from .scheduler_models import DailyReviewDelivery
 from .timeutil import local_now as _timeutil_local_now, resolve_timezone, utcnow_naive
 
@@ -46,8 +47,7 @@ def _configured_app_timezone() -> Optional[tzinfo]:
 
 def _smtp_configured() -> bool:
     # Do not consume today's claim if SMTP has not been configured yet.
-    return all((os.getenv("SMTP_HOST"), os.getenv("SMTP_USER"),
-                os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS")))
+    return smtp_config() is not None
 
 
 def _parse_push_time(raw) -> tuple[int, int]:
@@ -111,7 +111,8 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None, tz
     db = SessionLocal()
     claim = None
     try:
-        s = db.query(models.Settings).first()
+        # 与设置接口使用同一行，避免旧库中的其他收件人收到作答内容。
+        s = db.get(models.Settings, 1)
         if not s or not s.email or not _smtp_configured():
             return 0
         if respect_schedule and (local_now.hour, local_now.minute) < _parse_push_time(s.push_time):
@@ -125,25 +126,18 @@ def run_daily_review(*, respect_schedule: bool = False, now: datetime = None, tz
         # Fast path only: the unique insert below is the actual atomic claim.
         if db.get(DailyReviewDelivery, delivery_key) is not None:
             return 0
-        rows = db.query(models.ReviewSchedule, models.WrongBook, models.Question).join(
+        rows = db.query(
+            models.Question.category, models.Question.question_text, models.Question.reference_answer,
+            models.WrongBook.last_user_answer, models.WrongBook.first_wrong_at, models.WrongBook.wrong_count,
+        ).select_from(models.ReviewSchedule).join(
             models.Question, models.ReviewSchedule.question_id == models.Question.id
         ).outerjoin(
             models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id
         ).filter(
             models.ReviewSchedule.status == "pending",
             models.ReviewSchedule.next_review_at <= utc_now,
-        ).order_by(models.ReviewSchedule.next_review_at).all()
-        items = [
-            {
-                "category": question.category,
-                "question_text": question.question_text,
-                "reference_answer": question.reference_answer,
-                "last_user_answer": wrong.last_user_answer if wrong else "",
-                "first_wrong_at": wrong.first_wrong_at if wrong else None,
-                "wrong_count": wrong.wrong_count if wrong else 1,
-            }
-            for _schedule, wrong, question in rows
-        ]
+        ).order_by(models.ReviewSchedule.next_review_at, models.ReviewSchedule.id)
+        items = [row._asdict() for row in rows]
         if not items:
             return 0
         base_url = (s.app_base_url or "http://localhost:8000").rstrip("/")
@@ -188,7 +182,7 @@ def _configured_push_time() -> tuple[int, int]:
     """读取持久化推送时间；旧库/异常配置安全回退到 09:00。"""
     db = SessionLocal()
     try:
-        setting = db.query(models.Settings.push_time).first()
+        setting = db.query(models.Settings.push_time).filter_by(id=1).first()
         return _parse_push_time(setting[0] if setting else "09:00")
     finally:
         db.close()
@@ -204,12 +198,16 @@ def start_scheduler():
         sched = BackgroundScheduler()
         from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR, EVENT_JOB_MISSED
         sched.last_events = {}
+        event_lock = Lock()
+
         def remember(event):
-            # Replace the dictionary so concurrent status reads see a stable snapshot.
             outcome = {EVENT_JOB_EXECUTED: "returned", EVENT_JOB_ERROR: "error",
                        EVENT_JOB_MISSED: "missed"}[event.code]
-            sched.last_events = {**sched.last_events, event.job_id: {
-                "at": datetime.now(timezone.utc).isoformat(), "outcome": outcome}}
+            details = {"at": datetime.now(timezone.utc).isoformat(), "outcome": outcome}
+            # 两个调度线程可能同时完成。串行合并写入，状态接口仍可读取稳定快照。
+            with event_lock:
+                sched.last_events = {**sched.last_events, event.job_id: details}
+
         sched.add_listener(remember, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_MISSED)
         from .retry import run_pending_retries
         sched.add_job(_daily_review, "interval", seconds=60, id="daily_review",

@@ -10,25 +10,103 @@
   let bundleData = null;
   let byIdMap = null;
   let offlineActive = false;
+  class StorageError extends Error {}
 
   function loadJson(key, fallback) {
     try {
       const raw = localStorage.getItem(LS_PREFIX + key);
-      if (raw) return JSON.parse(raw);
-    } catch (_) {}
+      if (raw !== null) return JSON.parse(raw);
+    } catch (_) {
+      throw new StorageError("无法读取本机学习记录，请检查存储权限或数据是否损坏");
+    }
     return fallback;
   }
 
   function saveJson(key, val) {
     try {
       localStorage.setItem(LS_PREFIX + key, JSON.stringify(val));
-    } catch (_) {}
+    } catch (cause) {
+      const err = new StorageError("本机保存失败，请检查存储空间和权限后重试");
+      err.quota = cause?.name === "QuotaExceededError";
+      throw err;
+    }
+  }
+
+  // One setItem commits the attempt, counters and card state together. Read
+  // pre-upgrade keys until the first successful commit, including after a crash.
+  const rowKeys = ["activity", "wrong", "review", "mastered"];
+  const legacyKeys = [...rowKeys, "answeredCategories"];
+  function loadLegacy() {
+    const state = { attempts: [], legacy: true };
+    for (const key of legacyKeys) state[key] = loadJson(key, key === "answeredCategories" ? [] : {});
+    for (const card of Object.values(state.review)) {
+      card.stage = (card.stage || 0) + 1; // Older offline stages were zero-based.
+      if (card.status === "mastered") card.status = "done";
+      card.schedule_mode = "ebbinghaus";
+    }
+    return state;
+  }
+
+  // A nearly full WebView may lack room for a second copy of the entire
+  // history. In that case keep the old keys read-only and commit only changes.
+  function loadLearning() {
+    const saved = loadJson("learning", null);
+    if (!saved) return loadLegacy();
+    if (!saved.overlay) return saved;
+    const state = loadLegacy();
+    state.legacy = "overlay";
+    state.attempts = saved.attempts;
+    state.answeredCategories = saved.answeredCategories;
+    for (const key of rowKeys) {
+      for (const [id, row] of Object.entries(saved[key])) {
+        if (row === null) delete state[key][id];
+        else state[key][id] = row;
+      }
+    }
+    return state;
+  }
+
+  function saveOverlay(state) {
+    const base = loadLegacy();
+    const changes = { overlay: true, attempts: state.attempts, answeredCategories: state.answeredCategories };
+    for (const key of rowKeys) {
+      changes[key] = {};
+      for (const [id, row] of Object.entries(state[key])) {
+        if (JSON.stringify(base[key][id]) !== JSON.stringify(row)) changes[key][id] = row;
+      }
+      for (const id of Object.keys(base[key])) {
+        if (!(id in state[key])) changes[key][id] = null; // restored/unmastered
+      }
+    }
+    saveJson("learning", changes);
+  }
+
+  function saveLearning(state) {
+    const legacy = state.legacy;
+    delete state.legacy;
+    if (legacy === "overlay") return saveOverlay(state);
+    try {
+      saveJson("learning", state);
+    } catch (err) {
+      if (legacy && err.quota) return saveOverlay(state);
+      throw err;
+    }
+    if (legacy) {
+      for (const key of legacyKeys) {
+        try { localStorage.removeItem(LS_PREFIX + key); } catch (_) {}
+      }
+    }
   }
 
   function todayStr(d = new Date()) {
     const m = String(d.getMonth() + 1).padStart(2, "0");
     const day = String(d.getDate()).padStart(2, "0");
     return d.getFullYear() + "-" + m + "-" + day;
+  }
+
+  function nextRecordId(records) {
+    return records.reduce((next, record) =>
+      Number.isSafeInteger(record.id) ? Math.max(next, record.id + 1) : next, Date.now());
   }
 
   function jsonResponse(data, status = 200) {
@@ -109,10 +187,89 @@
     return {};
   }
 
-  function dueReviews() {
+  function dueReviews(state) {
     const now = Date.now();
-    return Object.values(loadJson("review", {}))
+    return Object.values(state.review)
       .filter(r => r.status === "pending" && Date.parse(r.next_review_at) <= now);
+  }
+
+  function reviewWrongCount(state, card) {
+    return state.wrong[card.question_id]?.wrong_count ?? card.wrong_count ?? 0;
+  }
+
+  const defaultSettings = {
+    email: "", push_time: "09:00", ebbinghaus_steps: "1,2,4,7,15,30,60", schedule_mode: "ebbinghaus",
+  };
+
+  function parseSteps(value) {
+    const steps = String(value).split(",").map(Number);
+    return steps.length <= 100 && steps.every((n, i) =>
+      Number.isInteger(n) && n >= 1 && n <= 36500 && (!i || n > steps[i - 1])) ? steps : null;
+  }
+
+  function reviewSettings() {
+    const settings = loadJson("settings", defaultSettings);
+    return {
+      schedule_mode: settings.schedule_mode === "sm2" ? "sm2" : "ebbinghaus",
+      steps: parseSteps(settings.ebbinghaus_steps) || parseSteps(defaultSettings.ebbinghaus_steps),
+    };
+  }
+
+  function reviewCard(state, id, body) {
+    const card = state.review[id];
+    if (!card) return jsonResponse({ detail: "无复习计划" }, 404);
+    const { schedule_mode, steps } = reviewSettings();
+    const current = { ...card, schedule_mode, wrong_count: reviewWrongCount(state, card) };
+    for (const key of ["stage", "review_count", "status", "version", "schedule_mode", "wrong_count"]) {
+      const expected = body["expected_" + key];
+      if (expected != null && expected !== (current[key] ?? 0)) {
+        return jsonResponse({ detail: "复习记录或调度策略已更新，请刷新后重试" }, 409);
+      }
+    }
+    const quality = body.quality ?? (body.remembered === false ? 1 : 4);
+    if (!Number.isInteger(quality) || quality < 0 || quality > 5) {
+      return jsonResponse({ detail: "复习评分应为 0 到 5 的整数" }, 422);
+    }
+    const remembered = quality >= 3;
+    const done = card.status === "done";
+    const restart = done || card.schedule_mode !== schedule_mode;
+    if (!done || !remembered) {
+      let days;
+      if (schedule_mode === "sm2") {
+        // Keep the same SM-2 progression and day limits as backend/ebbinghaus.py.
+        const ef = restart ? 2.5 : card.ease_factor || 2.5;
+        const missed = 5 - quality;
+        card.ease_factor = Number(Math.max(1.3, ef + 0.1 - missed * (0.08 + missed * 0.02)).toFixed(4));
+        const reps = remembered ? 1 + (restart ? 0 : card.sm2_repetitions || 0) : 0;
+        card.sm2_repetitions = reps;
+        const interval = (card.interval_days || 1) * card.ease_factor;
+        // Python round() breaks exact ties toward the even integer.
+        const rounded = interval % 2 === 0.5 ? Math.floor(interval) : Math.round(interval);
+        days = reps < 2 ? 1 : reps === 2 ? 6 : Math.min(36500, rounded);
+        card.interval_days = days;
+        card.stage = reps + 1;
+        card.status = "pending";
+      } else {
+        const stage = restart ? 1 : card.stage;
+        card.stage = remembered ? Math.min(stage + 1, steps.length + 1) : 1;
+        card.status = card.stage > steps.length ? "done" : "pending";
+        days = steps[card.stage - 1];
+        card.sm2_repetitions = card.interval_days = 0;
+        card.ease_factor = 2.5;
+      }
+      card.schedule_mode = schedule_mode;
+      if (days) card.next_review_at = new Date(Date.now() + days * 86400000).toISOString();
+    }
+    card.review_count = (card.review_count || 0) + 1;
+    card.version = (card.version || 0) + 1;
+    card.last_reviewed_at = new Date().toISOString();
+    if (state.wrong[id]) {
+      state.wrong[id].mastery = card.status === "done" ? "mastered" : "reviewing";
+      state.wrong[id].updated_at = card.last_reviewed_at;
+    }
+    if (!remembered) delete state.mastered[id];
+    saveLearning(state);
+    return jsonResponse({ ...card, ok: true, suggest_master: remembered && (card.stage >= 4 || card.status === "done") });
   }
 
   function selectQuiz(questions, params, count) {
@@ -121,7 +278,7 @@
     const mode = params.get("mode") || "weak";
     const pool = questions.filter(q => (!category || q.category === category)
       && (!company || (q.platform || "").toLowerCase().includes(company)));
-    const wrong = loadJson("wrong", {});
+    const { wrong } = loadLearning();
     const quota = mode === "weak" ? count : mode === "mixed" ? Math.floor(count / 2) : 0;
     const picked = pool.filter(q => wrong[q.id] && wrong[q.id].mastery !== "mastered")
       .sort((a, b) => wrong[b.id].wrong_count - wrong[a.id].wrong_count).slice(0, quota);
@@ -137,22 +294,29 @@
       ({ id, category, platform, tags, question_text, difficulty }));
   }
 
-  // A retry of the current attempt should not increment the local counters again.
-  const lastAttempt = new Map();
   function submitAnswers(items, requestId, quiz) {
-    const previous = lastAttempt.get(quiz);
-    const fingerprint = JSON.stringify(items);
-    if (requestId && requestId === previous?.requestId) {
-      if (previous.fingerprint !== fingerprint) return jsonResponse({ detail: "请求编号已用于其他答案" }, 409);
-      return jsonResponse(previous.response);
+    if (requestId != null && (typeof requestId !== "string" || !requestId || requestId.length > 128)) {
+      return jsonResponse({ detail: "请求编号应为 1 至 128 个字符" }, 422);
+    }
+    const state = loadLearning();
+    const { activity, wrong, review, attempts } = state;
+    const previous = requestId && attempts.find(a => a.quiz === quiz && a.requestId === requestId);
+    if (previous) {
+      if (items.length !== previous.results.length || items.some((item, i) =>
+        Number(item.question_id) !== previous.results[i].question_id ||
+        String(item.user_answer || "") !== previous.results[i].user_answer)) {
+        return jsonResponse({ detail: "请求编号已用于其他答案" }, 409);
+      }
+      const results = previous.results.map(r => ({
+        ...r, reference_answer: byIdMap.get(r.question_id)?.reference_answer || "",
+      }));
+      return jsonResponse(quiz ? { results } : results[0]);
     }
     const nowIso = new Date().toISOString();
     const day = todayStr();
-    const activity = loadJson("activity", {});
     const stats = activity[day] || { day, answered: 0, correct: 0, wrong: 0 };
-    const categories = new Set(loadJson("answeredCategories", []));
-    const wrong = loadJson("wrong", {});
-    const review = loadJson("review", {});
+    const categories = new Set(state.answeredCategories);
+    const { schedule_mode } = reviewSettings();
     const results = items.map((item, idx) => {
       const question_id = Number(item.question_id);
       const q = byIdMap.get(question_id);
@@ -182,7 +346,7 @@
           error_reason: result.error_reason, mastery: "reviewing", updated_at: nowIso,
         };
         review[q.id] = {
-          ...info, stage: 0, review_count: review[q.id]?.review_count || 0, status: "pending",
+          ...info, stage: 1, schedule_mode, review_count: review[q.id]?.review_count || 0, status: "pending",
           version: (review[q.id]?.version || 0) + 1, next_review_at: nowIso,
         };
       }
@@ -193,16 +357,22 @@
           : "离线模式：回答偏简略或未命中核心关键词，已加入本地错题本与待复习。",
       };
     });
-    if (results.some(r => r.is_correct !== null)) {
+    const answered = results.some(r => r.is_correct !== null);
+    if (answered) {
       activity[day] = stats;
-      saveJson("activity", activity);
-      saveJson("answeredCategories", Array.from(categories));
-      saveJson("wrong", wrong);
-      saveJson("review", review);
+      state.answeredCategories = Array.from(categories);
     }
-    const response = quiz ? { results } : results[0];
-    if (requestId) lastAttempt.set(quiz, { requestId, fingerprint, response });
-    return jsonResponse(response);
+    if (requestId) {
+      // Bound retry history by count and size. Don't duplicate bundled references.
+      const receipt = { requestId, quiz, results: results.map(({ reference_answer, ...r }) => r) };
+      receipt.size = JSON.stringify(receipt).length;
+      attempts.unshift(receipt);
+      let size = 0;
+      const cut = attempts.findIndex((a, i) => (size += a.size) > 131072 || i >= 64);
+      if (cut >= 0) attempts.length = Math.max(1, cut);
+    }
+    if (answered || requestId) saveLearning(state);
+    return jsonResponse(quiz ? { results } : results[0]);
   }
 
   // Local calendar arithmetic avoids UTC midnight and DST boundary errors.
@@ -232,9 +402,9 @@
     return { today, monday, monthStart, focus, minutes };
   }
 
-  function growthSummary(questions) {
+  function growthSummary(questions, state) {
     const { today, monday, monthStart, focus, minutes } = studyCalendar();
-    const activity = Object.values(loadJson("activity", {})).filter(a => a.day <= today);
+    const activity = Object.values(state.activity).filter(a => a.day <= today);
     function report(start) {
       let answered = 0, correct = 0, wrong = 0;
       for (const a of activity) {
@@ -257,12 +427,12 @@
     const total = report("");
     const month = report(monthStart);
     const goal = monthGoal(today.slice(0, 7));
-    const wrongBook = Object.values(loadJson("wrong", {}));
-    const practiced = new Set(loadJson("answeredCategories", []));
+    const wrongBook = Object.values(state.wrong);
+    const practiced = new Set(state.answeredCategories);
     for (const q of wrongBook) practiced.add(q.category);
     const categories = new Set(questions.map(q => q.category).filter(Boolean));
     const categoryCount = Array.from(categories).filter(c => practiced.has(c)).length;
-    const reviews = Object.values(loadJson("review", {})).reduce((n, r) => n + (r.review_count || 0), 0);
+    const reviews = Object.values(state.review).reduce((n, r) => n + (r.review_count || 0), 0);
     function badge(id, name, icon, desc, value, target) {
       return { id, name, icon, desc, unlocked: value >= target, progress: Math.min(value, target), target };
     }
@@ -291,6 +461,17 @@
 
   async function handle(matchedPath, init, rawFetch) {
     const bundle = await ensureBundle(rawFetch);
+    try {
+      return dispatch(matchedPath, init, bundle);
+    } catch (err) {
+      if (err instanceof StorageError) return jsonResponse({ detail: err.message }, 507);
+      throw err;
+    }
+  }
+
+  function dispatch(matchedPath, init, bundle) {
+    let state;
+    const learning = () => state || (state = loadLearning());
     const method = ((init && init.method) || "GET").toUpperCase();
     const qIdx = matchedPath.indexOf("?");
     const pathname = qIdx >= 0 ? matchedPath.slice(0, qIdx) : matchedPath;
@@ -309,11 +490,10 @@
       });
     }
     if (pathname === "/api/mobile/health" && method === "GET") {
-      const wrong = loadJson("wrong", {});
+      const { wrong, mastered: masteredMap, activity } = learning();
       const todos = loadJson("todos", []);
       const notes = loadJson("notes", {});
-      const masteredMap = loadJson("mastered", {});
-      const dueCount = dueReviews().length;
+      const dueCount = dueReviews(learning()).length;
       const notesCount = Object.values(notes).reduce((s, arr) => s + (Array.isArray(arr) ? arr.length : 0), 0);
       return jsonResponse({
         ok: true,
@@ -328,7 +508,7 @@
           questions: bundle.questions.length,
           wrong_book: Object.keys(wrong).length,
           review_due: dueCount,
-          submissions: Object.values(loadJson("activity", {})).reduce((s, a) => s + (a.answered || 0), 0),
+          submissions: Object.values(activity).reduce((s, a) => s + (a.answered || 0), 0),
           notes: notesCount,
           mastered: Object.keys(masteredMap).length,
           todos_open: todos.filter((t) => !t.deleted && !t.done).length,
@@ -341,7 +521,7 @@
       return jsonResponse(bundle.categories.map((c) => c.name));
     }
     if ((pathname === "/api/categories/detail" || pathname === "/api/categories/meta") && method === "GET") {
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       const mCounts = {};
       for (const idStr of Object.keys(masteredMap)) {
         const q = byIdMap.get(Number(idStr));
@@ -359,7 +539,7 @@
 
     // 2.5 Mastery (斩题)
     if (pathname === "/api/mastered" && method === "GET") {
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       const cat = (params.get("category") || "").trim();
       const items = Object.keys(masteredMap)
         .map((idStr) => {
@@ -382,7 +562,7 @@
     }
     if (pathname === "/api/mastered/restore" && method === "POST") {
       const body = parseBody(init);
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       const cat = String(body.category || "").trim();
       const days = Math.max(0, parseInt(body.older_than_days || "0", 10) || 0);
       const cutoff = days > 0 ? Date.now() - days * 86400000 : null;
@@ -394,30 +574,29 @@
         delete masteredMap[idStr];
         restored += 1;
       }
-      saveJson("mastered", masteredMap);
+      saveLearning(learning());
       return jsonResponse({ ok: true, restored, mastered_count: Object.keys(masteredMap).length });
     }
     const mastMatch = pathname.match(/^\/api\/mastered\/(\d+)$/);
     if (mastMatch) {
       const qid = Number(mastMatch[1]);
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       if (method === "POST") {
         if (!byIdMap.get(qid)) return jsonResponse({ detail: "题目不存在" }, 404);
         if (!masteredMap[qid]) masteredMap[qid] = nowIso;
-        saveJson("mastered", masteredMap);
+        saveLearning(learning());
         return jsonResponse({ ok: true, question_id: qid, mastered: true, mastered_at: masteredMap[qid], mastered_count: Object.keys(masteredMap).length });
       }
       if (method === "DELETE") {
         delete masteredMap[qid];
-        saveJson("mastered", masteredMap);
+        saveLearning(learning());
         return jsonResponse({ ok: true, question_id: qid, mastered: false, mastered_count: Object.keys(masteredMap).length });
       }
     }
 
     // 3. Questions list / detail / random
     if (pathname === "/api/questions" && method === "GET") {
-      const masteredMap = loadJson("mastered", {});
-      const wrongMap = loadJson("wrong", {});
+      const { mastered: masteredMap, wrong: wrongMap } = learning();
       const mastery = (params.get("mastery") || "all").trim().toLowerCase();
       let matched = filterQuestions(bundle.questions, params);
       if (mastery === "unmastered") matched = matched.filter((q) => !masteredMap[q.id]);
@@ -434,7 +613,7 @@
     if (qMatch && method === "GET") {
       const q = byIdMap.get(Number(qMatch[1]));
       if (!q) return jsonResponse({ detail: "题目不存在" }, 404);
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       return jsonResponse(Object.assign({}, q, { is_mastered: Boolean(masteredMap[q.id]) }));
     }
     if (pathname === "/api/questions/random" && method === "GET") {
@@ -455,7 +634,7 @@
       const offset = Math.max(0, parseInt(body.offset ?? params.get("offset") ?? "0", 10) || 0);
 
       const excludeMastered = String(body.exclude_mastered ?? params.get("exclude_mastered") ?? "true").toLowerCase() !== "false";
-      const masteredMap = loadJson("mastered", {});
+      const masteredMap = learning().mastered;
       const basePool = catSet.size ? bundle.questions.filter((q) => catSet.has(q.category)) : bundle.questions;
       const pool = excludeMastered ? basePool.filter((q) => !masteredMap[q.id]) : basePool;
       if (!pool.length) {
@@ -505,7 +684,7 @@
         const body = parseBody(init);
         const content = String(body.content || "").trim();
         if (!content) return jsonResponse({ detail: "笔记内容不能为空" }, 422);
-        const item = { id: Date.now(), question_id: Number(qid), content, created_at: nowIso, updated_at: nowIso };
+        const item = { id: nextRecordId(allNotes[qid] || []), question_id: Number(qid), content, created_at: nowIso, updated_at: nowIso };
         allNotes[qid] = [item, ...(allNotes[qid] || [])];
         saveJson("notes", allNotes);
         return jsonResponse(item, 200);
@@ -516,21 +695,23 @@
       const qid = noteDelMatch[1];
       const nid = Number(noteDelMatch[2]);
       const allNotes = loadJson("notes", {});
-      allNotes[qid] = (allNotes[qid] || []).filter((n) => n.id !== nid);
+      const index = allNotes[qid]?.findIndex(n => n.id === nid) ?? -1;
+      if (index < 0) return jsonResponse({ detail: "笔记不存在" }, 404);
+      allNotes[qid].splice(index, 1);
       saveJson("notes", allNotes);
       return jsonResponse({ ok: true });
     }
 
     // 7. Wrong book & Review
     if (pathname === "/api/wrong-book" && method === "GET") {
-      const wrong = Object.values(loadJson("wrong", {}));
+      const wrong = Object.values(learning().wrong);
       const cat = (params.get("category") || "").trim().toLowerCase();
       const only = params.get("only_reviewing") === "true";
       const filtered = wrong.filter((w) => {
-        if (cat && !String(w.category || "").toLowerCase().includes(cat)) return false;
+        if (cat && String(w.category || "").toLowerCase() !== cat) return false;
         if (only && w.mastery === "mastered") return false;
         return true;
-      });
+      }).sort((a, b) => b.wrong_count - a.wrong_count);
       if (params.get("group_by_reason") === "true") {
         const map = {};
         for (const w of filtered) {
@@ -544,25 +725,30 @@
     }
     const wbMaster = pathname.match(/^\/api\/wrong-book\/(\d+)\/master$/);
     if (wbMaster && method === "POST") {
-      const wrong = loadJson("wrong", {});
-      if (wrong[wbMaster[1]]) {
-        wrong[wbMaster[1]].mastery = "mastered";
-        saveJson("wrong", wrong);
+      const { wrong, review } = learning();
+      const id = wbMaster[1];
+      if (!wrong[id]) return jsonResponse({ detail: "错题不存在" }, 404);
+      wrong[id].mastery = "mastered";
+      wrong[id].updated_at = nowIso;
+      const card = review[id];
+      if (card) {
+        card.status = "done";
+        if (card.schedule_mode !== "sm2") card.stage = reviewSettings().steps.length + 1;
+        card.version = (card.version || 0) + 1;
       }
-      const rev = loadJson("review", {});
-      if (rev[wbMaster[1]]) {
-        rev[wbMaster[1]].status = "mastered";
-        saveJson("review", rev);
-      }
-      return jsonResponse({ ok: true });
+      saveLearning(learning());
+      return jsonResponse({ ok: true, status: "mastered" });
     }
     if (pathname === "/api/review/due" && method === "GET") {
       const limit = Math.max(0, parseInt(params.get("limit") || "0", 10) || 0);
-      const rev = dueReviews()
+      const rev = dueReviews(learning())
         .sort((a, b) => (a.stage || 0) - (b.stage || 0) || Date.parse(a.next_review_at) - Date.parse(b.next_review_at));
       const totalDue = rev.length;
       const sliced = limit > 0 ? rev.slice(0, limit) : rev;
-      const resp = jsonResponse(sliced);
+      const active_schedule_mode = reviewSettings().schedule_mode;
+      const resp = jsonResponse(sliced.map(r => ({
+        ...r, active_schedule_mode, wrong_count: reviewWrongCount(learning(), r),
+      })));
       if (resp.headers && typeof resp.headers.set === "function") {
         resp.headers.set("X-Review-Total-Due", String(totalDue));
       }
@@ -570,43 +756,15 @@
     }
     const revPost = pathname.match(/^\/api\/review\/(\d+)$/);
     if (revPost && method === "POST") {
-      const body = parseBody(init);
-      const rev = loadJson("review", {});
-      const item = rev[revPost[1]];
-      let suggestMaster = false;
-      if (item) {
-        const steps = [1, 2, 4, 7, 15, 30];
-        item.review_count = (item.review_count || 0) + 1;
-        if (body.remembered) {
-          item.stage = (item.stage || 0) + 1;
-          suggestMaster = item.stage >= 4;
-          if (item.stage >= steps.length) {
-            item.status = "mastered";
-          } else {
-            item.next_review_at = new Date(Date.now() + steps[item.stage] * 86400000).toISOString();
-          }
-        } else {
-          item.stage = 0;
-          item.next_review_at = new Date(Date.now() + 86400000).toISOString();
-          const masteredMap = loadJson("mastered", {});
-          if (masteredMap[revPost[1]]) {
-            delete masteredMap[revPost[1]];
-            saveJson("mastered", masteredMap);
-          }
-        }
-        item.version = (item.version || 0) + 1;
-        saveJson("review", rev);
-      }
-      return jsonResponse({ ok: true, suggest_master: suggestMaster });
+      return reviewCard(learning(), revPost[1], parseBody(init));
     }
 
     // 8. Activity & Growth
     if (pathname === "/api/activity" && method === "GET") {
-      const act = loadJson("activity", {});
-      return jsonResponse(Object.values(act));
+      return jsonResponse(Object.values(learning().activity));
     }
     if (pathname === "/api/growth/summary" && method === "GET") {
-      return jsonResponse(growthSummary(bundle.questions));
+      return jsonResponse(growthSummary(bundle.questions, learning()));
     }
     if (pathname === "/api/growth/goal") {
       const month = todayStr().slice(0, 7);
@@ -641,15 +799,20 @@
 
     // 10. Todos & Pomodoro
     if (pathname === "/api/todos") {
-      let todos = loadJson("todos", []);
+      const todos = loadJson("todos", []);
       if (method === "GET") {
-        return jsonResponse(todos.filter((t) => !t.deleted));
+        const category = (params.get("category") || "").trim();
+        const done = params.has("done") ? ["true", "1"].includes(params.get("done")) : null;
+        return jsonResponse(todos.filter(t => !t.deleted && (!category || t.category === category)
+          && (done === null || t.done === done)));
       }
       if (method === "POST") {
         const body = parseBody(init);
+        const title = String(body.title || "").trim();
+        if (!title) return jsonResponse({ detail: "待办标题不能为空" }, 422);
         const item = {
-          id: Date.now(),
-          title: String(body.title || "").trim(),
+          id: nextRecordId(todos),
+          title,
           note: body.note || "",
           category: body.category || "默认",
           priority: body.priority || 1,
@@ -666,25 +829,29 @@
     const todoMatch = pathname.match(/^\/api\/todos\/(\d+)$/);
     if (todoMatch) {
       const tid = Number(todoMatch[1]);
-      let todos = loadJson("todos", []);
-      const idx = todos.findIndex((t) => t.id === tid);
-      if (idx >= 0) {
-        if (method === "PUT") {
-          Object.assign(todos[idx], parseBody(init));
-          saveJson("todos", todos);
-          return jsonResponse(todos[idx]);
+      const todos = loadJson("todos", []);
+      const item = todos.find(t => t.id === tid && !t.deleted);
+      if (!item) return jsonResponse({ detail: "待办不存在" }, 404);
+      if (method === "PUT") {
+        const body = parseBody(init);
+        for (const key of ["title", "note", "category", "priority", "due_date", "done"]) {
+          if (body[key] != null) item[key] = body[key];
         }
-        if (method === "DELETE") {
-          todos[idx].deleted = true;
-          saveJson("todos", todos);
-          return jsonResponse({ ok: true });
-        }
+        item.title = String(item.title).trim();
+        if (!item.title) return jsonResponse({ detail: "待办标题不能为空" }, 422);
+        if (body.done != null) item.done_at = item.done ? nowIso : "";
+        saveJson("todos", todos);
+        return jsonResponse(item);
       }
-      return jsonResponse({ ok: true });
+      if (method === "DELETE") {
+        item.deleted = true;
+        saveJson("todos", todos);
+        return jsonResponse({ ok: true });
+      }
     }
     if (pathname === "/api/todo/categories" && method === "GET") {
       const todos = loadJson("todos", []).filter((t) => !t.deleted);
-      const map = {};
+      const map = Object.create(null);
       for (const t of todos) {
         if (t.category) map[t.category] = (map[t.category] || 0) + 1;
       }
@@ -731,9 +898,9 @@
         scopes,
         summary: {
           questions: bundle.questions.length,
-          wrong_book: Object.keys(loadJson("wrong", {})).length,
-          review_due: dueReviews().length,
-          answered_today: (loadJson("activity", {})[todayStr()] || {}).answered || 0,
+          wrong_book: Object.keys(learning().wrong).length,
+          review_due: dueReviews(learning()).length,
+          answered_today: (learning().activity[todayStr()] || {}).answered || 0,
         },
       });
     }
@@ -763,11 +930,16 @@
     // 12. Settings / Experiences / Articles
     if (pathname === "/api/settings") {
       if (method === "POST") {
-        const s = Object.assign(loadJson("settings", {}), parseBody(init));
+        const s = { ...defaultSettings, ...loadJson("settings", {}), ...parseBody(init) };
+        const steps = parseSteps(s.ebbinghaus_steps);
+        if (!steps || !["ebbinghaus", "sm2"].includes(s.schedule_mode)) {
+          return jsonResponse({ detail: "复习模式无效或复习间隔不是严格递增的正整数" }, 422);
+        }
+        s.ebbinghaus_steps = steps.join(",");
         saveJson("settings", s);
         return jsonResponse(s);
       }
-      return jsonResponse(loadJson("settings", { email: "", push_time: "09:00", ebbinghaus_steps: "1,2,4,7,15,30", schedule_mode: "ebbinghaus" }));
+      return jsonResponse({ ...defaultSettings, ...loadJson("settings", {}) });
     }
     if (pathname === "/api/experiences") {
       const exps = loadJson("exp", []);

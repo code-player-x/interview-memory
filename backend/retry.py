@@ -6,9 +6,9 @@
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from sqlalchemy import case, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.exc import IntegrityError
 
 from . import models
@@ -59,7 +59,7 @@ def _backfill_pending():
             models.Submission.judge_by == "pending",
             ~models.Submission.question_id.in_(db.query(models.Question.id)),
         ).update({"judge_by": "cancelled", "explanation": "题目已删除，已停止判题"}, synchronize_session=False)
-        rows = (db.query(models.Submission).outerjoin(
+        rows = (db.query(models.Submission.id, models.Submission.submitted_at).outerjoin(
             JudgmentRetry, JudgmentRetry.submission_id == models.Submission.id,
         ).filter(
             models.Submission.judge_by == "pending", models.Submission.is_correct.is_(None),
@@ -186,9 +186,20 @@ def _complete(claim, result, now):
                 # 晚到的旧错只更新历史次数和首错时间，保留近期掌握状态。
                 wrong_at = submission.submitted_at or now
                 first_wrong_at = models.WrongBook.first_wrong_at
+                last_submission_id = models.WrongBook.last_submission_id
                 newer = db.query(models.WrongBook).filter(
                     models.WrongBook.question_id == submission.question_id,
-                    models.WrongBook.updated_at > wrong_at,
+                    or_(
+                        models.WrongBook.updated_at > wrong_at,
+                        # 秒级时间相同时按提交顺序判断。旧库缺少顺序时保留已掌握状态。
+                        and_(
+                            models.WrongBook.updated_at == wrong_at,
+                            or_(
+                                last_submission_id >= submission.id,
+                                and_(last_submission_id.is_(None), models.WrongBook.mastery == "mastered"),
+                            ),
+                        ),
+                    ),
                 ).update({
                     "wrong_count": func.coalesce(models.WrongBook.wrong_count, 1) + 1,
                     "first_wrong_at": case((or_(first_wrong_at.is_(None), first_wrong_at > wrong_at),
@@ -196,11 +207,24 @@ def _complete(claim, result, now):
                 }, synchronize_session=False)
                 if not newer:
                     _update_wrong_book(db, submission.question_id, submission.user_answer,
-                                       error_reason, wrong_at)
+                                       error_reason, wrong_at, submission_id=submission.id)
                     _ensure_review_schedule(db, submission.question_id, now)
         db.delete(retry)
         db.commit()
         return bool(changed)
+
+
+def _retry_one(submission_id):
+    claim = _claim(submission_id, utcnow_naive())
+    if claim is None:
+        return False
+    try:
+        result = asyncio.run(judge(claim["question"], claim["reference"], claim["answer"]))
+        return _complete(claim, result, utcnow_naive())
+    except Exception:
+        log.exception("Pending judgment retry failed for submission %s", submission_id)
+        _defer(claim, utcnow_naive())
+        return False
 
 
 def run_pending_retries():
@@ -216,18 +240,15 @@ def run_pending_retries():
                 or_(JudgmentRetry.lease_until.is_(None), JudgmentRetry.lease_until <= now),
             ).order_by(JudgmentRetry.next_attempt_at, JudgmentRetry.submission_id)
                 .limit(RETRY_BATCH_SIZE).all()]
-        completed = 0
-        for submission_id in ids:
-            claim = _claim(submission_id, utcnow_naive())
-            if claim is None:
-                continue
-            try:
-                result = asyncio.run(judge(claim["question"], claim["reference"], claim["answer"]))
-                completed += int(_complete(claim, result, utcnow_naive()))
-            except Exception:
-                log.exception("Pending judgment retry failed for submission %s", submission_id)
-                _defer(claim, utcnow_naive())
-        return completed
     except Exception:
         log.exception("Pending judgment retry batch failed")
         return 0
+
+    completed = 0
+    for submission_id in ids:
+        try:
+            completed += int(_retry_one(submission_id))
+        except Exception:
+            # 领取或退避写入失败时由租约到期恢复，不能中断其他作答或丢失已完成数。
+            log.exception("Could not claim or defer submission %s", submission_id)
+    return completed

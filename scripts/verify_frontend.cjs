@@ -145,6 +145,65 @@ async function check() {
   assert.equal(run('mem.idx'), 0, 'shrinking question bank must leave the last cached question reachable');
 
   const response = payload => ({ ok: true, status: 200, json: async () => payload });
+  const staleReview = run('loadReview()');
+  sandbox.fetch = async () => response([]);
+  await run('loadReview()');
+  waiting.at(-1)({ok: false, status: 503});
+  await staleReview;
+  assert.match(elements.get('reviewList').innerHTML, /没有待复习/, 'stale error must not hide the refreshed list');
+
+  const pendingAdds = [];
+  sandbox.fetch = (url, options) => options?.method === 'POST'
+    ? new Promise(resolve => pendingAdds.push({url, resolve})) : Promise.resolve(response([]));
+  sandbox.document.getElementById('pomCat').options = [];
+  for (const [submit, field, url] of [
+    ['addExperience()', 'expContentIn', '/api/experiences'],
+    ['pomAdd()', 'pomTitle', '/api/todos'],
+  ]) {
+    sandbox.document.getElementById('expCompanyIn').value = 'company';
+    const input = sandbox.document.getElementById(field);
+    input.value = 'first';
+    const saving = run(submit);
+    const duplicate = run(submit);
+    input.value = 'next draft';
+    assert.equal(pendingAdds.length, 1, 'rapid submits must send only one ' + url + ' write');
+    assert.equal(pendingAdds[0].url, url);
+    pendingAdds.shift().resolve(response({}));
+    await Promise.all([saving, duplicate]);
+    assert.equal(input.value, 'next draft', 'a late success must preserve subsequent edits');
+    const retry = run(submit);
+    pendingAdds.shift().resolve({ok: false, status: 503, json: async () => ({})});
+    await retry;
+    assert.equal(input.value, 'next draft');
+    const saved = run(submit);
+    pendingAdds.shift().resolve(response({}));
+    await saved;
+    assert.equal(input.value, '');
+    sandbox.document.getElementById('expCompanyIn').value = 'company';
+    input.value = 'same draft';
+    const previousSave = run(submit);
+    run('memSync.sourceVersion++; resetSourceViews()');
+    sandbox.document.getElementById('expCompanyIn').value = 'company';
+    input.value = 'same draft';
+    const currentSave = run(submit);
+    assert.equal(pendingAdds.length, 2);
+    pendingAdds.shift().resolve(response({}));
+    await previousSave;
+    assert.equal(input.value, 'same draft', 'old server must not clear a new draft');
+    const duplicateSave = run(submit);
+    assert.equal(pendingAdds.length, 1, 'old server must not re-enable a pending form');
+    pendingAdds.shift().resolve(response({}));
+    await Promise.all([currentSave, duplicateSave]);
+  }
+
+  let finishSearch;
+  sandbox.fetch = () => new Promise(resolve => { finishSearch = resolve; });
+  const oldSearch = run('loadExperiences()');
+  sandbox.fetch = async () => ({ok: false, status: 503, json: async () => ({})});
+  await run('loadExperiences()');
+  finishSearch(response([]));
+  await oldSearch;
+  assert.match(elements.get('expList').innerHTML, /加载失败/);
   const requests = [];
   sandbox.fetch = (url, options) => new Promise(resolve => requests.push({ url, options, resolve }));
   run('focusOverlay = () => {}; releaseOverlay = () => {};');
@@ -196,6 +255,23 @@ async function check() {
   await fetchJudgment;
   assert.equal(elements.get('res').innerHTML, 'question B result', 'refresh from another question must only update its cached result');
   assert.equal(run('firstEntry.answered.result.source'), 'agent');
+  run(`firstEntry.answered.result = {submission_id: 101, source: "pending", is_correct: null};
+       practice.history = [firstEntry]; practice.historyIdx = 0; renderSessionQuestion();`);
+  const duringEdit = practiceButton.onclick();
+  const draftInput = elements.get('ua');
+  draftInput.value = 'different draft';
+  draftInput.oninput();
+  assert.equal(elements.get('res').innerHTML, '', 'editing hides the previous answer and its refresh button');
+  requests.at(-1).resolve(response({submission_id: 101, source: 'agent', is_correct: false, explanation: 'old answer only'}));
+  await duringEdit;
+  assert.equal(elements.get('res').innerHTML, '', 'a late judgment must not be attached to a new draft');
+  assert.equal(run('firstEntry.answered.result.source'), 'agent', 'refresh still updates the submitted answer');
+  draftInput.value = 'answer A';
+  draftInput.oninput();
+  assert.match(elements.get('res').innerHTML, /old answer only/);
+  const beforeReplay = requests.length;
+  await run('pmSubmit()');
+  assert.equal(requests.length, beforeReplay, 'restoring the submitted answer reuses the result');
   sandbox.document.querySelector = defaultQuery;
 
   const submitted = [];
@@ -239,6 +315,22 @@ async function check() {
     run('pmPrev()');
     assert.equal(run('practice.current.answered.result.submission_id'), 1, 'history preserves the first result');
     assert.match(elements.get('sessionBox').innerHTML, /my answer/);
+    const answerInput = elements.get('ua');
+    answerInput.value = 'unsubmitted edit';
+    answerInput.oninput();
+    assert.equal(elements.get('res').innerHTML, '');
+    await run('pmNext()');
+    assert.doesNotMatch(elements.get('sessionBox').innerHTML, /unsubmitted edit/);
+    run('pmPrev()');
+    assert.match(elements.get('sessionBox').innerHTML, /unsubmitted edit/);
+    assert.doesNotMatch(elements.get('sessionBox').innerHTML, /无法自动评分/);
+    assert.equal(elements.get('res').innerHTML, '');
+    assert.equal(run('practice.current.answered.user_answer'), 'my answer');
+    answerInput.value = 'my answer';
+    answerInput.oninput();
+    assert.match(elements.get('res').innerHTML, /无法自动评分/);
+    await run('pmSubmit()');
+    assert.equal(answers.length, 2);
   }
 
   const loadedUrls = [];
@@ -349,6 +441,9 @@ async function check() {
   assert.equal(reviewPayload.expected_review_count, 4);
   assert.equal(reviewPayload.expected_status, 'pending');
   assert.equal(reviewPayload.expected_version, 3);
+  assert.equal(Object.hasOwn(reviewPayload, 'expected_wrong_count'), false);
+  await run('review(5, false, null, {stage: 1, wrong_count: 7, version: 3})');
+  assert.equal(reviewPayload.expected_wrong_count, 7);
 
   const adminSource = fs.readFileSync(path.join(__dirname, '../frontend/admin/admin.js'), 'utf8');
   const adminElements = new Map();
@@ -365,6 +460,16 @@ async function check() {
   const adminRequests = [];
   admin.fetch = url => new Promise(resolve => adminRequests.push({url, resolve}));
   const adminResponse = payload => ({...response(payload), headers: {get: () => 'application/json'}});
+  const staleOverview = arun('loadOverview()');
+  const currentOverview = arun('loadOverview()');
+  adminRequests[2].resolve(adminResponse({by_category: []}));
+  adminRequests[3].resolve(adminResponse([]));
+  await currentOverview;
+  adminRequests[0].resolve(adminResponse({by_category: []}));
+  adminRequests[1].resolve(adminResponse([{id: 1, company: 'deleted'}]));
+  await staleOverview;
+  assert.match(adminDoc.querySelector('#expBody').innerHTML, /暂无面经/);
+  adminRequests.length = 0;
   const opening = arun('openEditModal(1)');
   arun('renameCat("newer dialog")');
   adminRequests.shift().resolve(adminResponse({id: 1}));
@@ -797,7 +902,7 @@ async function check() {
         ok: nextNativeStatus >= 200 && nextNativeStatus < 300,
         status: nextNativeStatus,
         headers: { get: name => (name.toLowerCase() === 'x-export-count' ? nextNativeExportCount : null) },
-        json: async () => nextNativePayload,
+        json: async () => typeof nextNativePayload === 'function' ? nextNativePayload(url) : nextNativePayload,
         blob: async () => ({ type: 'application/pdf', _bytes: 'PDFDATA' }),
       };
     },
@@ -839,7 +944,9 @@ async function check() {
   const loginRes = await nativeBridge.login('http://10.0.0.8:8000/', 'alice', 'secret');
   assert.equal(loginRes.token, 'tok-xyz');
   assert.equal(nativeBridge.getAuthToken(), 'tok-xyz');
-  assert.equal(prefsStore.get('im_auth_token'), 'tok-xyz');
+  assert.deepEqual(JSON.parse(prefsStore.get('im_connection_v2')), {
+    serverUrl: 'http://10.0.0.8:8000', authToken: 'tok-xyz',
+  });
   assert.equal(JSON.parse(nativeCalls.at(-1).init.body).device_name, '我的安卓手机');
   assert.equal(nativeCalls.at(-1).init.headers['X-Device-Name'], 'Android-App');
 
@@ -1018,6 +1125,106 @@ async function check() {
   sandbox.InterviewMobile = nativeBridge;
   sandbox.InterviewOffline = nativeWin.InterviewOffline;
   sandbox.fetch = nativeWin.fetch;
+  const oldServer = nativeBridge.getServerUrl();
+  const oldToken = nativeBridge.getAuthToken();
+  const oldDevice = nativeBridge.getDeviceName();
+  const serverInfo = {ok: true, service: 'interview-memory', auth_required: true};
+  const candidate = 'https://other.example';
+  sandbox.connection = {url: candidate, username: 'alice', password: 'test', deviceName: 'new device', btnEl: element()};
+  nextNativePayload = url => url.endsWith('/login') ? {ok: true, token: 'candidate-token'}
+    : url.endsWith('/ping') ? serverInfo : {ok: false};
+  const failedConnect = await run('performServerConnectAndSave(connection)');
+  assert.equal(failedConnect.ok, false);
+  assert.equal(nativeCalls.at(-1).init.headers.Authorization, 'Bearer candidate-token');
+  assert.equal(JSON.parse(nativeCalls.at(-2).init.body).device_name, 'new device');
+  assert.equal(nativeBridge.getServerUrl(), oldServer);
+  assert.equal(nativeBridge.getAuthToken(), oldToken);
+  assert.equal(nativeBridge.getDeviceName(), oldDevice);
+  assert.equal(sandbox.connection.btnEl.disabled, false);
+  nextNativePayload = url => url.endsWith('/login') ? {ok: true, token: 'candidate-token'} : serverInfo;
+  const originalQueryAll = sandbox.document.querySelectorAll;
+  elements.get('quizBox').innerHTML = 'previous quiz';
+  sandbox.document.querySelectorAll = selector => selector.includes('.qa-input')
+    ? [{value: 'unsaved quiz answer'}] : originalQueryAll(selector);
+  sandbox.confirm = () => false;
+  const cancelledSwitch = await run('performServerConnectAndSave(connection)');
+  assert.equal(cancelledSwitch.cancelled, true);
+  assert.equal(nativeBridge.getServerUrl(), oldServer);
+  assert.equal(nativeBridge.getAuthToken(), oldToken);
+  assert.equal(elements.get('quizBox').innerHTML, 'previous quiz');
+  sandbox.confirm = () => true;
+  const originalSetItem = nativeStorage.setItem;
+  nativeStorage.setItem = () => { throw new DOMException('quota exceeded', 'QuotaExceededError'); };
+  sandbox.connection.msgEl = element();
+  const noSpace = await run('performServerConnectAndSave(connection)');
+  nativeStorage.setItem = originalSetItem;
+  assert.equal(noSpace.ok, false);
+  assert.equal(elements.get('quizBox').innerHTML, 'previous quiz', 'failed persistence must retain drafts');
+  assert.match(sandbox.connection.msgEl.textContent, /存储空间/);
+  assert.equal(nativeBridge.getServerUrl(), oldServer);
+  assert.equal(nativeBridge.getAuthToken(), oldToken);
+  assert.equal(nativeBridge.getDeviceName(), oldDevice);
+  assert.equal(sandbox.connection.btnEl.disabled, false);
+  sandbox.localStorage = nativeStorage;
+  let finishOldHealth, finishOldSave, finishOldPull;
+  nextNativePayload = url => new Promise(resolve => {
+    if (url.endsWith('/health')) finishOldHealth = resolve;
+    if (url.endsWith('/memorize')) finishOldSave = resolve;
+    if (url.endsWith('/progress')) finishOldPull = resolve;
+  });
+  const staleSave = run('memPushSyncProgress()');
+  const stalePull = run('syncPullMemorizeProgress()');
+  const staleSync = run('syncNow()');
+  await new Promise(resolve => setImmediate(resolve));
+  const settingsOnSwitch = [];
+  sandbox.fetch = (url, options) => new Promise(resolve => settingsOnSwitch.push({url, options, resolve}));
+  sandbox.document.getElementById('settings').classList.add('active');
+  sandbox.document.getElementById('setEmail').value = 'old@example.test';
+  const staleSettingsSave = run('saveSettings()');
+  nextNativePayload = {...serverInfo, auth_required: false};
+  const anonymous = await run('performServerConnectAndSave({url: connection.url})');
+  assert.equal(anonymous.ok, true);
+  assert.equal(elements.get('quizBox').innerHTML, '');
+  assert.equal(run('quiz.items.length'), 0);
+  assert.equal(run('quiz.attempt'), null);
+  assert.equal(run('practice.current'), null);
+  sandbox.document.querySelectorAll = originalQueryAll;
+  assert.equal(nativeCalls.at(-1).init.headers.Authorization, undefined, 'never send the previous token to a new server');
+  assert.equal(nativeBridge.getServerUrl(), candidate);
+  assert.equal(nativeBridge.getAuthToken(), '');
+  assert.equal(settingsOnSwitch.length, 2, 'load the new server settings even when the previous save is pending');
+  assert.equal(settingsOnSwitch[1].url, '/api/settings');
+  assert.equal(elements.get('setEmail').value, '');
+  assert.equal(elements.get('saveSettings').disabled, true);
+  settingsOnSwitch[1].resolve(response({email: 'new@example.test'}));
+  await new Promise(resolve => setImmediate(resolve));
+  settingsOnSwitch[0].resolve(response({}));
+  await staleSettingsSave;
+  assert.equal(settingsOnSwitch.length, 2, 'an old write must not trigger a reload on the new server');
+  assert.equal(elements.get('setEmail').value, 'new@example.test');
+  assert.equal(elements.get('saveSettings').disabled, false);
+  elements.get('settings').classList.remove('active');
+  sandbox.fetch = nativeWin.fetch;
+  const beforeLateProgress = nativeCalls.length;
+  finishOldSave({updated_at: '2099-01-01T00:00:00Z'});
+  finishOldPull({scopes: {memorize_topics: {payload: {topics: {old: {qid: 9}}}}}});
+  await Promise.all([staleSave, stalePull]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(nativeCalls.length, beforeLateProgress, 'never send old topic data to the new server');
+  assert.equal(run('Object.keys(memTopics).length'), 0);
+  nextNativePayload = {...serverInfo, scopes: {}, server_time: '2026-12-26T12:00:00Z'};
+  await run('syncNow()');
+  assert.equal(run('syncUiState.lastSyncAt'), nextNativePayload.server_time, 'old server must not block new sync');
+  finishOldHealth({ok: false});
+  await staleSync;
+  assert.equal(run('syncUiState.status'), 'synced', 'old background failure must not replace new status');
+  nextNativePayload = url => url.endsWith('/login') ? {ok: true, token: oldToken} : serverInfo;
+  sandbox.connection.url = oldServer;
+  const restored = await run('performServerConnectAndSave(connection)');
+  assert.equal(restored.ok, true);
+  assert.equal(nativeBridge.getAuthToken(), oldToken);
+  assert.equal(run('memTopics.Redis.qid'), 102);
+  assert.equal(run('memTopics.old'), undefined);
   nextNativeStatus = 200;
   nextNativePayload = {
     categories: [{ name: 'Redis', count: 1 }],
@@ -1036,15 +1243,31 @@ async function check() {
   assert.equal(elements.get('grGoalText').textContent, '1 / 100 题');
   assert.equal(Number(elements.get('grWeekAns').textContent), 1);
   assert.equal(Number(elements.get('grMonthAns').textContent), 1);
-  await run('memPushSyncProgress()');
   await run('loadMemorize()');
+  assert.equal(run('mem.items[mem.idx].id'), 102);
+  await run('memPushSyncProgress()');
   assert.equal(nativeCalls.length, requestsBeforeOffline, 'offline progress must stay on the device');
   assert.equal(run('syncUiState.status'), 'offline');
   nextNativeStatus = 503;
   await run('syncNow()');
   assert.equal(nativeWin.InterviewOffline.isOfflineMode(), true);
   nextNativeStatus = 200;
-  nextNativePayload = { ok: true, counts: {}, scopes: {}, server_time: new Date().toISOString() };
+  nextNativePayload = { ...serverInfo, counts: {}, scopes: {}, server_time: new Date().toISOString() };
+  run('practice.current = {id: 102, draft: "offline only"}; practice.history = [practice.current];');
+  sandbox.confirm = () => { throw new Error('passive reconnect should not prompt'); };
+  await run('syncNow()');
+  assert.equal(nativeWin.InterviewOffline.isOfflineMode(), true);
+  assert.equal(run('practice.current.draft'), 'offline only');
+  sandbox.confirm = () => false;
+  await run('syncNow({notify: true})');
+  assert.equal(nativeWin.InterviewOffline.isOfflineMode(), true);
+  assert.equal(run('practice.current.draft'), 'offline only');
+  sandbox.confirm = () => true;
+  await run('syncNow({notify: true})');
+  assert.equal(run('practice.current'), null);
+  assert.equal(run('practice.history.length'), 0);
+  assert.equal(elements.get('pmSubmit').disabled, true);
+  nativeWin.InterviewOffline.setOfflineMode(true);
   await run('syncNow()');
   assert.equal(nativeWin.InterviewOffline.isOfflineMode(), false);
   assert.equal(run('syncUiState.status'), 'synced');

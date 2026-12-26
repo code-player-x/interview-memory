@@ -13,6 +13,8 @@ from .timeutil import utcnow_naive
 
 router = APIRouter()
 
+_CATEGORY = func.coalesce(func.nullif(models.Question.category, ""), "未分类")
+
 
 class RestoreMasteredIn(BaseModel):
     category: str = ""
@@ -43,60 +45,47 @@ def list_mastered(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    q = db.query(models.QuestionMastery, models.Question).join(
+    q = db.query(
+        models.Question.id, models.Question.category, models.Question.difficulty,
+        models.Question.question_text, models.QuestionMastery.mastered_at,
+    ).select_from(models.QuestionMastery).join(
         models.Question, models.Question.id == models.QuestionMastery.question_id
-    )
+    ).order_by(models.QuestionMastery.mastered_at.desc(), models.Question.id.desc())
     if category.strip():
-        q = q.filter(func.coalesce(models.Question.category, "") == category.strip())
-    total = int(q.count())
-    all_ids = [
-        int(row[0])
-        for row in q.with_entities(models.Question.id)
-        .order_by(models.QuestionMastery.mastered_at.desc(), models.Question.id.desc())
-        .all()
-    ]
-    rows = (
-        q.order_by(models.QuestionMastery.mastered_at.desc(), models.Question.id.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
+        q = q.filter(_CATEGORY == category.strip())
+    # 客户端需要全部 ID 来跳过已掌握记录，只取当前页的展示字段。
+    all_ids = [qid for (qid,) in q.with_entities(models.Question.id)]
+    page_ids = all_ids[offset:offset + limit]
+    rows = q.filter(models.Question.id.in_(page_ids)).all() if page_ids else []
     items = [
         {
             "id": question.id,
             "category": question.category or "",
             "difficulty": question.difficulty or 3,
             "question_text": question.question_text,
-            "mastered_at": _utc_iso(m.mastered_at),
+            "mastered_at": _utc_iso(question.mastered_at),
         }
-        for m, question in rows
+        for question in rows
     ]
-    return {"total": total, "ids": all_ids, "items": items}
+    return {"total": len(all_ids), "ids": all_ids, "items": items}
 
 
 @router.post("/api/mastered/restore", summary="批量复活已斩题目")
 def restore_mastered_batch(payload: RestoreMasteredIn, db: Session = Depends(get_db)):
-    q = db.query(models.QuestionMastery.id)
+    q = db.query(models.QuestionMastery)
     cat = (payload.category or "").strip()
     if cat:
         sub = (
             db.query(models.Question.id)
-            .filter(func.coalesce(models.Question.category, "") == cat)
+            .filter(_CATEGORY == cat)
         )
         q = q.filter(models.QuestionMastery.question_id.in_(sub))
     if payload.older_than_days > 0:
         cutoff = utcnow_naive() - timedelta(days=int(payload.older_than_days))
         q = q.filter(models.QuestionMastery.mastered_at <= cutoff)
-    target_ids = [row[0] for row in q.all()]
-    restored = 0
-    if target_ids:
-        restored = int(
-            db.query(models.QuestionMastery)
-            .filter(models.QuestionMastery.id.in_(target_ids))
-            .delete(synchronize_session=False)
-            or 0
-        )
-        db.commit()
+    # 过滤和删除在同一条语句中完成，避免生成超长的 ID 参数列表。
+    restored = q.delete(synchronize_session=False)
+    db.commit()
     return {
         "ok": True,
         "restored": restored,

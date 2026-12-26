@@ -7,12 +7,13 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models
 from .db import BASE_DIR, get_db
+from .learning import count_due_reviews
 from .timeutil import local_now, utcnow_naive
 from .web_boundary import (
     auth_is_configured,
@@ -55,19 +56,6 @@ def _articles_available() -> bool:
     return bool(articles_dir and os.path.isdir(articles_dir))
 
 
-def _count_review_due(db: Session, now: datetime) -> int:
-    return int(
-        db.query(func.count(models.ReviewSchedule.id))
-        .join(models.Question, models.Question.id == models.ReviewSchedule.question_id)
-        .filter(
-            models.ReviewSchedule.status == "pending",
-            models.ReviewSchedule.next_review_at <= now,
-        )
-        .scalar()
-        or 0
-    )
-
-
 def _validate_scope_key(scope_key: str) -> str:
     if not _SCOPE_KEY_RE.match(scope_key):
         raise HTTPException(
@@ -77,14 +65,25 @@ def _validate_scope_key(scope_key: str) -> str:
     return scope_key
 
 
+def _encode_payload(payload: dict[str, Any]) -> bytes:
+    return json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
 def _parse_payload(raw: Optional[str]) -> dict[str, Any]:
     if not raw:
         return {}
     try:
         data = json.loads(raw)
-    except (TypeError, ValueError):
+        if not isinstance(data, dict):
+            return {}
+        # json.loads accepts non-finite numbers and unpaired surrogates. One
+        # legacy row must not prevent the response for all the other scopes.
+        _encode_payload(data)
+    except (TypeError, ValueError, RecursionError):
         return {}
-    return data if isinstance(data, dict) else {}
+    return data
 
 
 def _serialize_progress_row(row: models.StudyProgress) -> dict[str, Any]:
@@ -142,7 +141,7 @@ def mobile_health(db: Session = Depends(get_db)):
         "counts": {
             "questions": int(db.query(func.count(models.Question.id)).scalar() or 0),
             "wrong_book": int(db.query(func.count(models.WrongBook.id)).scalar() or 0),
-            "review_due": _count_review_due(db, now),
+            "review_due": count_due_reviews(db, now),
             "submissions": int(db.query(func.count(models.Submission.id)).scalar() or 0),
             "notes": int(db.query(func.count(models.QuestionNote.id)).scalar() or 0),
             "mastered": int(
@@ -189,7 +188,7 @@ def get_sync_progress(db: Session = Depends(get_db)):
         "summary": {
             "questions": int(db.query(func.count(models.Question.id)).scalar() or 0),
             "wrong_book": int(db.query(func.count(models.WrongBook.id)).scalar() or 0),
-            "review_due": _count_review_due(db, now),
+            "review_due": count_due_reviews(db, now),
             "answered_today": answered_today,
         },
     }
@@ -204,21 +203,28 @@ def put_sync_progress(
 ):
     _validate_scope_key(scope_key)
     try:
-        serialized = json.dumps(
-            body.payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        )
-    except (TypeError, ValueError) as exc:
+        encoded = _encode_payload(body.payload)
+    except (TypeError, ValueError, RecursionError) as exc:
         raise HTTPException(status_code=422, detail="payload 无法序列化为 JSON") from exc
-    if len(serialized.encode("utf-8")) > MAX_PROGRESS_PAYLOAD_BYTES:
+    if len(encoded) > MAX_PROGRESS_PAYLOAD_BYTES:
         raise HTTPException(status_code=413, detail="进度数据过大（上限 64KB）")
+    serialized = encoded.decode("utf-8")
 
     device_name = (body.device_name or request.headers.get("x-device-name", "")).strip()[:100]
+    try:
+        device_name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HTTPException(status_code=422, detail="设备名称含无效字符") from exc
     now = utcnow_naive()
     update_values = {
         "payload_json": serialized,
         "device_name": device_name,
         "version": func.coalesce(models.StudyProgress.version, 0) + 1,
-        "updated_at": now,
+        # Keep the newer timestamp visible if we waited for a concurrent writer.
+        "updated_at": case(
+            (models.StudyProgress.updated_at > now, models.StudyProgress.updated_at),
+            else_=now,
+        ),
     }
     scope_query = db.query(models.StudyProgress).filter(
         models.StudyProgress.scope_key == scope_key
@@ -241,6 +247,10 @@ def put_sync_progress(
         except IntegrityError:
             scope_query.update(update_values, synchronize_session=False)
             row = scope_query.populate_existing().one()
+    if row.updated_at > now:
+        # The row is locked by this transaction. Timestamp the late write in
+        # commit order so clients comparing updated_at can see the new version.
+        row.updated_at = max(row.updated_at, utcnow_naive())
     result = _serialize_progress_row(row)
     db.commit()
     return result

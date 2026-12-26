@@ -410,17 +410,22 @@ async function deleteCat(name) {
 // ============================================================
 // C. 面经 & 概览
 // ============================================================
+let overviewRequest = 0;
 async function loadOverview() {
+  const request = ++overviewRequest;
   const msg = $("#ovMsg");
   setMsg(msg, "加载中…");
   try {
     const [stats, exps] = await Promise.all([api("/api/admin/stats"), api("/api/experiences")]);
+    if (request !== overviewRequest) return;
     renderStats(stats);
     renderHeatmap(stats.activity);
     renderCatBars(stats.by_category);
     renderExps(exps);
     setMsg(msg, "", "");
-  } catch (e) { setMsg(msg, "加载失败：" + e.message, "err"); }
+  } catch (e) {
+    if (request === overviewRequest) setMsg(msg, "加载失败：" + e.message, "err");
+  }
 }
 
 function renderStats(s) {

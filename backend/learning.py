@@ -1,5 +1,5 @@
 """作答与后台重试共用的错题、复习状态与活动统计写入；调用方负责事务。"""
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional
 from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
@@ -8,15 +8,50 @@ from . import models
 from .ebbinghaus import (
     DEFAULT_EASE_FACTOR, MIN_EASE_FACTOR, get_steps, initial_review_at, normalize_schedule_mode,
 )
-from .timeutil import local_day_utc_bounds, local_now, utc_to_local
+from .timeutil import local_day_utc_bounds, local_now, resolve_timezone
 
 
-def _update_wrong_book(db: Session, question_id: int, user_answer: str, error_reason: str, now: datetime):
+def count_due_reviews(db: Session, now: datetime) -> int:
+    """和复习列表保持一致，忽略已失去关联的历史计划。"""
+    return db.query(func.count(models.ReviewSchedule.id)).join(
+        models.Question, models.Question.id == models.ReviewSchedule.question_id,
+    ).filter(
+        models.ReviewSchedule.status == "pending",
+        models.ReviewSchedule.next_review_at <= now,
+    ).scalar()
+
+
+def submission_counts(db: Session, *filters) -> tuple[int, int, int]:
+    """待判作答只计入提交总量，所有计数从同一快照读取。"""
+    answered, correct, wrong = db.query(
+        func.count(models.Submission.id),
+        func.count(case((models.Submission.is_correct.is_(True), 1))),
+        func.count(case((models.Submission.is_correct.is_(False), 1))),
+    ).filter(*filters).one()
+    return answered, correct, wrong
+
+
+def record_wrong_book_feedback(db: Session, question_id: int, mastery: str, now: datetime) -> int:
+    """调用方持有同一题的写锁。把此前的作答和本次反馈的顺序记录在同一事务内。"""
+    last_submission_id = db.query(func.max(models.Submission.id)).filter(
+        models.Submission.question_id == question_id
+    ).scalar_subquery()
+    return db.query(models.WrongBook).filter(models.WrongBook.question_id == question_id).update(
+        {"mastery": mastery, "updated_at": now, "last_submission_id": last_submission_id},
+        synchronize_session=False,
+    )
+
+
+def _update_wrong_book(
+    db: Session, question_id: int, user_answer: str, error_reason: str, now: datetime,
+    *, submission_id: Optional[int] = None,
+):
     """原子创建或更新错题本；唯一索引和 savepoint 覆盖首写竞争。"""
     values = {
         # 历史 NULL 表示至少已经记录过一次，不应在下一次答错时退回为 1。
         "wrong_count": func.coalesce(models.WrongBook.wrong_count, 1) + 1,
         "last_user_answer": user_answer,
+        "last_submission_id": submission_id,
         "error_reason": error_reason or models.WrongBook.error_reason,
         "mastery": "reviewing",
         "updated_at": now,
@@ -35,6 +70,7 @@ def _update_wrong_book(db: Session, question_id: int, user_answer: str, error_re
                 first_wrong_at=now,
                 wrong_count=1,
                 last_user_answer=user_answer,
+                last_submission_id=submission_id,
                 error_reason=error_reason or "",
                 mastery="learning",
                 updated_at=now,
@@ -53,18 +89,23 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
                 .filter(models.ReviewSchedule.question_id == question_id)
                 .first())
     # 这里不能调用会 commit 的 get_settings，作答的全部副作用必须保持同事务。
-    setting = db.query(models.Settings.ebbinghaus_steps, models.Settings.schedule_mode).first()
+    setting = db.query(models.Settings.ebbinghaus_steps, models.Settings.schedule_mode).filter(
+        models.Settings.id == 1
+    ).first()
     steps = get_steps(setting[0] if setting else "")
     mode = normalize_schedule_mode(setting[1] if setting else None)
     target_next_at = initial_review_at(mode, steps, base=now)
     if existing and existing.status != "done":
         row_mode = normalize_schedule_mode(existing.schedule_mode)
+        # 未推进的有效计划保留原到期时间和版本。卡片上的新错答由错答次数校验。
         needs_reset = (
-            (existing.stage or 1) > 1
+            existing.status != "pending"
+            or existing.stage != 1
+            or existing.next_review_at is None
+            or existing.next_review_at > target_next_at
             or (existing.sm2_repetitions or 0) > 0
             or (existing.interval_days or 0) > 0
             or row_mode != mode
-            or (existing.next_review_at is not None and existing.next_review_at > target_next_at)
         )
         if not needs_reset:
             return
@@ -125,15 +166,11 @@ def _ensure_review_schedule(db: Session, question_id: int, now: datetime):
 def _aggregate_submissions_for_day(db: Session, day: date, *, tz=None) -> tuple[int, int, int]:
     """在当前事务内按本地自然日 UTC 边界聚合 submissions。"""
     utc_start, utc_end = local_day_utc_bounds(day, tz=tz)
-    answered_cnt, correct_cnt, wrong_cnt = db.query(
-        func.count(models.Submission.id),
-        func.coalesce(func.sum(case((models.Submission.is_correct.is_(True), 1), else_=0)), 0),
-        func.coalesce(func.sum(case((models.Submission.is_correct.is_(False), 1), else_=0)), 0),
-    ).filter(
+    return submission_counts(
+        db,
         models.Submission.submitted_at >= utc_start,
         models.Submission.submitted_at < utc_end,
-    ).one()
-    return int(answered_cnt or 0), int(correct_cnt or 0), int(wrong_cnt or 0)
+    )
 
 
 def _ensure_activity_and_apply(
@@ -250,6 +287,32 @@ def record_pending_completion_activity(
     )
 
 
+def _repair_activity_day(db: Session, day: date, existing, expected) -> bool:
+    """只修复扫描后未发生变化的行，遇到并发作答时保留在线写入。"""
+    values = dict(zip(("answered", "correct", "wrong"), expected))
+    if existing is not None:
+        changed = db.query(models.Activity).filter_by(
+            day=day, answered=existing.answered, correct=existing.correct, wrong=existing.wrong,
+        ).update(values, synchronize_session=False)
+        db.expire(existing)
+        return bool(changed)
+
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite 的首条写操作若是 SAVEPOINT，释放它可能提前提交调用方的事务。
+        from sqlalchemy.dialects.sqlite import insert
+        statement = insert(models.Activity).values(day=day, **values)
+        return bool(db.execute(statement.on_conflict_do_nothing(index_elements=["day"])).rowcount)
+    try:
+        with db.begin_nested():
+            db.add(models.Activity(day=day, **values))
+            db.flush()
+    except IntegrityError:
+        if db.query(models.Activity.day).filter_by(day=day).with_for_update().first() is None:
+            raise
+        return False
+    return True
+
+
 def reconcile_activity(
     db: Session,
     day: Optional[date] = None,
@@ -262,7 +325,13 @@ def reconcile_activity(
     - ``day`` 指定时仅核对/修复该本地自然日；
     - ``day`` 为 ``None`` 时扫描所有带 ``submitted_at`` 的作答并按本地日汇总比对；
     - 仅修复存在对应提交记录的缺失或不一致日期，不删除仅在历史表留存的旧日行。
+    - 并发作答改动的日期留待下轮核对，不计入 repaired。
     """
+    # 先固定要比较的旧值。若先聚合作答再取活动行，可能把新作答覆盖为旧统计。
+    activities = db.query(models.Activity)
+    if day is not None:
+        activities = activities.filter_by(day=day)
+    by_day = {row.day: row for row in activities}
     expected_by_day: dict[date, tuple[int, int, int]] = {}
     if day is not None:
         totals = _aggregate_submissions_for_day(db, day, tz=tz)
@@ -271,10 +340,11 @@ def reconcile_activity(
     else:
         rows = db.query(models.Submission.submitted_at, models.Submission.is_correct).filter(
             models.Submission.submitted_at.isnot(None)
-        ).all()
+        ).yield_per(1000)
+        zone = resolve_timezone(tz)
         buckets: dict[date, list[int]] = {}
         for submitted_at, is_correct in rows:
-            local_day = utc_to_local(submitted_at, tz=tz).date()
+            local_day = submitted_at.replace(tzinfo=timezone.utc).astimezone(zone).date()
             bucket = buckets.setdefault(local_day, [0, 0, 0])
             bucket[0] += 1
             if is_correct is True:
@@ -287,7 +357,7 @@ def reconcile_activity(
     repaired = 0
     for target_day in sorted(expected_by_day):
         expected = expected_by_day[target_day]
-        existing = db.get(models.Activity, target_day)
+        existing = by_day.get(target_day)
         before = (
             (int(existing.answered or 0), int(existing.correct or 0), int(existing.wrong or 0))
             if existing is not None
@@ -300,22 +370,8 @@ def reconcile_activity(
             "before": before,
             "expected": expected,
         })
-        if apply:
-            if existing is None:
-                db.add(models.Activity(
-                    day=target_day,
-                    answered=expected[0],
-                    correct=expected[1],
-                    wrong=expected[2],
-                ))
-            else:
-                db.query(models.Activity).filter(models.Activity.day == target_day).update(
-                    {"answered": expected[0], "correct": expected[1], "wrong": expected[2]},
-                    synchronize_session=False,
-                )
+        if apply and _repair_activity_day(db, target_day, existing, expected):
             repaired += 1
-    if apply and repaired:
-        db.flush()
     return {
         "checked_days": len(expected_by_day),
         "mismatches": mismatches,

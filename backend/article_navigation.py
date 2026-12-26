@@ -9,15 +9,30 @@ class BookMenu(HTMLParser):
         super().__init__()
         self.title = ""
         self.entries = []
+        self.sidebar = None
+        self.sidebar_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "h1" and attrs.get("id") == "title":
-            self.title = attrs.get("data-id") or ""
-        if tag == "a" and "menu-item" in (attrs.get("class") or "").split():
+        if tag == "div":
+            if self.sidebar_depth:
+                self.sidebar_depth += 1
+            elif self.sidebar is None and "book-sidebar" in (dict(attrs).get("class") or "").split():
+                self.sidebar = self.get_starttag_text()
+                self.sidebar_depth = 1
+        elif tag == "h1":
+            attrs = dict(attrs)
+            if attrs.get("id") == "title":
+                self.title = attrs.get("data-id") or ""
+        elif tag == "a" and self.sidebar_depth:
+            attrs = dict(attrs)
             href = attrs.get("href") or ""
-            if href.startswith("/articles/") and attrs.get("id"):
+            if ("menu-item" in (attrs.get("class") or "").split()
+                    and href.startswith("/articles/") and attrs.get("id")):
                 self.entries.append((attrs["id"], href))
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self.sidebar_depth:
+            self.sidebar_depth -= 1
 
 
 NAV_STYLE = """<style>
@@ -38,24 +53,30 @@ html body #archive-menu-switch:checked ~ .off-canvas-content {margin-left:0!impo
 
 
 def restore_navigation(text):
-    sidebar = '<div class="book-sidebar">'
-    if sidebar not in text:
+    if "book-sidebar" not in text or 'id="archive-menu-switch"' in text:
         return text
     menu = BookMenu()
-    menu.feed(text)
+    # The book template puts the sidebar and title before the full article.
+    # Stop parsing once both are known, even when the body is very large.
+    for offset in range(0, len(text), 4096):
+        menu.feed(text[offset:offset + 4096])
+        if menu.sidebar and not menu.sidebar_depth and menu.title:
+            break
     if not menu.entries:
         return text
     toggle = ('<input type="checkbox" id="archive-menu-switch">'
               '<label for="archive-menu-switch">切换目录</label>')
-    text = text.replace(sidebar, NAV_STYLE + toggle + sidebar, 1)
+    text = text.replace(menu.sidebar, NAV_STYLE + toggle + menu.sidebar, 1)
+    names = {menu.title, menu.title + ".md", menu.title + ".html"}
     for index, (name, _) in enumerate(menu.entries):
-        if menu.title and name in {menu.title, menu.title + ".md", menu.title + ".html"}:
+        if menu.title and name in names:
             for slot, position, label in (("prePage", index - 1, "上一页"),
                                           ("nextPage", index + 1, "下一页")):
                 if 0 <= position < len(menu.entries):
                     href = escape(menu.entries[position][1], quote=True)
-                    text = re.sub(r'(<div id="' + slot + r'"[^>]*>)\s*(</div>)',
+                    pattern = rf"""(<div\b[^>]*\sid\s*=\s*["']{slot}["'][^>]*>)\s*(</div>)"""
+                    text = re.sub(pattern,
                                   lambda m: f'{m[1]}<a href="{href}">{label}</a>{m[2]}',
-                                  text, count=1)
+                                  text, count=1, flags=re.IGNORECASE)
             break
     return text

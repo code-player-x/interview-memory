@@ -34,6 +34,15 @@ class AnswerRequest(Base):
     response = Column(Text().with_variant(LONGTEXT(), "mysql"))
 
 
+def _commit_lease(db):
+    """提交失败要显式回滚，避免连接回池后仍带有未提交的租约写入。"""
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+
 def begin_request(db, scope, payload):
     request_id = payload.request_id
     if not request_id:
@@ -42,31 +51,40 @@ def begin_request(db, scope, payload):
     fingerprint = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     key = hashlib.sha256((scope + ":" + request_id).encode()).hexdigest()
     token = uuid.uuid4().hex
-    now = _utcnow()
-    try:
-        with db.begin_nested():
+    # 领取有独立的提交边界。SQLite 的首条语句若是 SAVEPOINT，释放它就可能
+    # 提前提交；唯一冲突只回滚到保存点还会把写锁保留到 HTTP 响应发送结束。
+    for _ in range(2):
+        now = _utcnow()
+        try:
             db.add(AnswerRequest(key=key, fingerprint=fingerprint, token=token,
                                  lease_until=now + LEASE_DURATION))
-            db.flush()
-        db.commit()
-        return (key, token), None
-    except IntegrityError:
-        row = db.get(AnswerRequest, key)
-        if row is None:
-            # 已知失败的领取者可能恰在本次唯一冲突后释放了 key。
-            db.rollback()
-            return begin_request(db, scope, payload)
-        if row.fingerprint != fingerprint:
-            raise HTTPException(409, "request_id 已用于不同作答")
-        if row.response is not None:
-            return None, json.loads(row.response)
+            _commit_lease(db)
+            return (key, token), None
+        except IntegrityError:
+            row = db.query(
+                AnswerRequest.fingerprint, AnswerRequest.token, AnswerRequest.response, AnswerRequest.lease_until,
+            ).filter_by(key=key).first()
+            db.rollback()  # 只保留值快照，回放大响应或返回冲突时不持有连接。
+        if row is not None:
+            break
+        # 原领取者可能恰好失败并释放了 key，重试一次。
+    else:
+        raise HTTPException(409, "该次作答状态已变化，请重试")
+
+    if row.fingerprint != fingerprint:
+        raise HTTPException(409, "request_id 已用于不同作答")
+    if row.response is not None:
+        return None, json.loads(row.response)
+    now = _utcnow()
+    if row.lease_until <= now:
         reclaimed = db.query(AnswerRequest).filter(
-            AnswerRequest.key == key, AnswerRequest.response.is_(None), AnswerRequest.lease_until <= now,
+            AnswerRequest.key == key, AnswerRequest.token == row.token,
+            AnswerRequest.response.is_(None), AnswerRequest.lease_until <= now,
         ).update({"token": token, "lease_until": now + LEASE_DURATION}, synchronize_session=False)
-        db.commit()
-        if not reclaimed:
-            raise HTTPException(409, "该次作答仍在处理中，请稍后重试")
-        return (key, token), None
+        _commit_lease(db)
+        if reclaimed:
+            return (key, token), None
+    raise HTTPException(409, "该次作答仍在处理中，请稍后重试")
 
 
 def _renew_request(engine, claim):
@@ -75,7 +93,7 @@ def _renew_request(engine, claim):
         changed = db.query(AnswerRequest).filter_by(key=key, token=token, response=None).update(
             {"lease_until": _utcnow() + LEASE_DURATION}, synchronize_session=False,
         )
-        db.commit()
+        _commit_lease(db)
         return bool(changed)
 
 
@@ -121,13 +139,12 @@ def release_request(db, claim):
     提交结果不确定时若成功缓存已存在则保留，不能把已完成请求变成新作答。
     释放本身遇到数据库故障时保留租约恢复，不掩盖原异常。
     """
-    db.rollback()
-    if claim is None:
-        return
-    key, token = claim
     try:
-        db.query(AnswerRequest).filter_by(key=key, token=token, response=None).delete(synchronize_session=False)
-        db.commit()
-    except SQLAlchemyError:
         db.rollback()
+        if claim is None:
+            return
+        key, token = claim
+        with db.begin():
+            db.query(AnswerRequest).filter_by(key=key, token=token, response=None).delete(synchronize_session=False)
+    except SQLAlchemyError:
         logging.getLogger(__name__).exception("Unable to release failed answer request")

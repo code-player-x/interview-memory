@@ -4,7 +4,7 @@
 """
 import os
 import smtplib
-from datetime import date, datetime, timezone, tzinfo
+from datetime import date, datetime, tzinfo
 from email.mime.text import MIMEText
 from typing import Iterable, Mapping, Optional
 
@@ -68,6 +68,22 @@ def render_review_email(
     return "\n".join(lines)
 
 
+def smtp_config() -> Optional[tuple[str, int, str, str]]:
+    """调度领取前和实际发送时使用相同的配置校验。"""
+    host = os.getenv("SMTP_HOST", "").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS")
+    if not (host and user and password):
+        return None
+    try:
+        port = int(os.getenv("SMTP_PORT", "465"))
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    return host, port, user, password
+
+
 def send_review_email(
     to_email: str,
     items: Iterable[Mapping],
@@ -76,17 +92,10 @@ def send_review_email(
     tz: Optional[tzinfo] = None,
 ) -> bool:
     """发送固定复习邮件；缺少 SMTP 配置或发送失败时安全返回 False。"""
-    host = os.getenv("SMTP_HOST")
-    user = os.getenv("SMTP_USER")
-    # SMTP_PASS 是历史配置名，保留兼容；文档统一使用 SMTP_PASSWORD。
-    password = os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS")
-    if not (to_email and host and user and password):
+    config = smtp_config()
+    if not to_email or config is None:
         return False
-
-    try:
-        port = int(os.getenv("SMTP_PORT", "465"))
-    except ValueError:
-        return False
+    host, port, user, password = config
     use_ssl = os.getenv("SMTP_USE_SSL", "1").strip().lower() not in {"0", "false", "no"}
     rows = list(items)
     base_url = (heatmap_link or os.getenv("APP_BASE_URL", "http://localhost:8000")).rstrip("/")

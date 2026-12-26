@@ -6,8 +6,7 @@
 
   const DEFAULT_NATIVE_SERVER_URL = "http://127.0.0.1:8000";
   const STORAGE_KEYS = {
-    serverUrl: "im_server_url",
-    authToken: "im_auth_token",
+    connection: "im_connection_v2",
     deviceName: "im_device_name",
     reminderEnabled: "im_reminder_enabled",
     reminderTime: "im_reminder_time",
@@ -18,6 +17,13 @@
   const AUTH_EVENT_THROTTLE_MS = 1200;
 
   const memStore = Object.create(null);
+  const LEGACY_CONNECTION_KEYS = ["im_server_url", "im_auth_token"];
+  let connection = null;
+  let connectionRaw = "";
+  let needsRefresh = false;
+  const REFRESH_NOTICE = "其他标签页已切换服务，请保留草稿后刷新本页";
+  let backupPending = Promise.resolve();
+  let clearDuringHydration = false;
   let lastSyncRefreshAt = 0;
   let lastAuthEventAt = 0;
   let lastBackPressAt = 0;
@@ -38,13 +44,14 @@
   }
 
   function safeStorageGet(key) {
+    if (Object.prototype.hasOwnProperty.call(memStore, key)) return memStore[key];
     try {
       if (typeof localStorage !== "undefined") {
         const v = localStorage.getItem(key);
         if (v !== null) return v;
       }
     } catch (_) {}
-    return Object.prototype.hasOwnProperty.call(memStore, key) ? memStore[key] : "";
+    return "";
   }
 
   function safeStorageSet(key, value) {
@@ -74,18 +81,120 @@
     } catch (_) {}
   }
 
+  function decodeConnection(raw) {
+    try {
+      const value = JSON.parse(raw);
+      if (typeof value.serverUrl === "string" && typeof value.authToken === "string"
+          && (!value.serverUrl || normalizeServerUrl(value.serverUrl))) {
+        return { serverUrl: normalizeServerUrl(value.serverUrl), authToken: value.authToken.trim() };
+      }
+    } catch (_) {}
+    // Never combine a damaged record with older credentials.
+    return { serverUrl: "", authToken: "" };
+  }
+
+  // Storage events are asynchronous. Recheck before dispatching a request,
+  // including a progress write that was waiting for its predecessor.
+  function syncDesktopConnection() {
+    if (!connection || isNative()) return;
+    let raw;
+    try { raw = localStorage.getItem(STORAGE_KEYS.connection) || ""; } catch (_) { return; }
+    if (raw === connectionRaw) return;
+    connectionRaw = raw;
+    const next = decodeConnection(raw);
+    needsRefresh = next.serverUrl !== connection.serverUrl;
+    if (needsRefresh) {
+      connection.authToken = "";
+      showToast(REFRESH_NOTICE, 6000);
+    } else {
+      connection = next;
+    }
+  }
+
+  function requireCurrentConnection() {
+    syncDesktopConnection();
+    if (needsRefresh) throw new Error(REFRESH_NOTICE);
+  }
+
+  function saveConnection(url, token) {
+    requireCurrentConnection();
+    const next = { serverUrl: normalizeServerUrl(url), authToken: String(token || "").trim() };
+    if (url && !next.serverUrl) throw new Error("服务地址格式不正确");
+    const raw = JSON.stringify(next);
+    // This single write is the commit point. A quota error must leave both
+    // the active connection and the native backup on the previous server.
+    try {
+      localStorage.setItem(STORAGE_KEYS.connection, raw);
+    } catch (_) {
+      throw new Error("无法保存连接配置，请检查本机存储空间和权限后重试");
+    }
+    connection = next;
+    connectionRaw = raw;
+    for (const key of LEGACY_CONNECTION_KEYS) {
+      try { localStorage.removeItem(key); } catch (_) {}
+    }
+    const prefs = isNative() && getPlugin("Preferences");
+    if (prefs?.set) {
+      // Native writes can finish out of order. Retire the old backup only
+      // after the complete replacement has reached Preferences.
+      backupPending = backupPending.then(async () => {
+        await prefs.set({ key: STORAGE_KEYS.connection, value: raw });
+        if (prefs.remove) await Promise.all(LEGACY_CONNECTION_KEYS.map(key => prefs.remove({ key })));
+      }).catch(() => {});
+    }
+  }
+
+  async function hydrateConnection(prefs) {
+    if (connection) return false;
+    const raw = safeStorageGet(STORAGE_KEYS.connection);
+    if (raw) {
+      connectionRaw = raw;
+      connection = decodeConnection(raw);
+      return false;
+    }
+    // Read each legacy pair from one store. Never fill a missing token or
+    // server from the other store, and require login when copies disagree.
+    const localUrl = safeStorageGet("im_server_url");
+    const localToken = safeStorageGet("im_auth_token");
+    let next = { serverUrl: normalizeServerUrl(localUrl), authToken: localToken };
+    if (prefs?.get) {
+      try {
+        const saved = (await prefs.get({ key: STORAGE_KEYS.connection }))?.value;
+        if (saved) {
+          next = decodeConnection(saved);
+        } else {
+          const url = (await prefs.get({ key: "im_server_url" }))?.value || "";
+          const token = (await prefs.get({ key: "im_auth_token" }))?.value || "";
+          if (!localUrl && !localToken) next = { serverUrl: normalizeServerUrl(url), authToken: token };
+          else if ((url || token) && (normalizeServerUrl(url) !== next.serverUrl || token !== localToken)) {
+            next.authToken = "";
+          }
+        }
+      } catch (_) {}
+    }
+    if (connection) return false;
+    if (clearDuringHydration || (isNative() && !next.serverUrl)) next.authToken = "";
+    connection = next;
+    if (!next.serverUrl && !next.authToken && !clearDuringHydration) return false;
+    // An upgrade may happen on a full device. Keep the original keys until
+    // the new record fits, so reading an existing configuration still works.
+    try { saveConnection(next.serverUrl, next.authToken); } catch (_) {}
+    return true;
+  }
+
   async function hydrateFromPreferences() {
-    if (!isNative()) return false;
-    const prefs = getPlugin("Preferences");
-    if (!prefs || typeof prefs.get !== "function") return false;
-    let hydrated = false;
+    const prefs = isNative() ? getPlugin("Preferences") : null;
+    let hydrated = await hydrateConnection(prefs);
+    if (!prefs?.get) return hydrated;
     for (const key of Object.values(STORAGE_KEYS)) {
+      if (key === STORAGE_KEYS.connection) continue;
       const existing = safeStorageGet(key);
-      if (existing) continue;
+      if (existing || Object.prototype.hasOwnProperty.call(memStore, key)) continue;
       try {
         const res = await prefs.get({ key });
         const val = res && typeof res.value === "string" ? res.value : "";
-        if (val) {
+        // A login or explicit clear may finish while the native read is in flight.
+        if (val && !Object.prototype.hasOwnProperty.call(memStore, key)) {
           memStore[key] = val;
           try {
             if (typeof localStorage !== "undefined") localStorage.setItem(key, val);
@@ -117,7 +226,7 @@
   }
 
   function getStoredServerUrl() {
-    return normalizeServerUrl(safeStorageGet(STORAGE_KEYS.serverUrl));
+    return connection?.serverUrl || "";
   }
 
   function getServerUrl() {
@@ -129,22 +238,22 @@
 
   function setServerUrl(url) {
     const normalized = normalizeServerUrl(url);
-    safeStorageSet(STORAGE_KEYS.serverUrl, normalized);
+    saveConnection(url, normalized === getServerUrl() ? getAuthToken() : "");
     return normalized;
   }
 
   function getAuthToken() {
-    return String(safeStorageGet(STORAGE_KEYS.authToken) || "").trim();
+    return connection?.authToken || "";
   }
 
   function setAuthToken(token) {
-    const t = token == null ? "" : String(token).trim();
-    safeStorageSet(STORAGE_KEYS.authToken, t);
-    return t;
+    saveConnection(getStoredServerUrl(), token);
+    return getAuthToken();
   }
 
   function clearAuthToken() {
-    safeStorageSet(STORAGE_KEYS.authToken, "");
+    if (!connection) clearDuringHydration = true;
+    else setAuthToken("");
   }
 
   function getDeviceName() {
@@ -269,6 +378,7 @@
       return { input, init, matched: false, matchedPath: null, targetUrl: rawUrl };
     }
 
+    requireCurrentConnection();
     const base = getServerUrl();
     const targetUrl = base ? base + matchedPath : matchedPath;
 
@@ -338,6 +448,8 @@
     if (target.fetch && target.fetch.__imWrapped) return;
 
     const wrappedFetch = async function imWrappedFetch(input, init) {
+      // app.js starts loading the first view before the native settings are ready.
+      if (isNative()) await readyPromise;
       const rewritten = rewriteFetchArgs(input, init);
       const offline = globalThis.InterviewOffline;
       const canOffline = Boolean(
@@ -348,21 +460,27 @@
         rewritten.matchedPath.startsWith("/api/") &&
         !rewritten.matchedPath.startsWith("/api/mobile/login")
       );
+      const signal = init?.signal ?? input?.signal;
+      const method = (init?.method || input?.method || "GET").toUpperCase();
       if (canOffline && offline.isOfflineMode()) {
-        return offline.handle(rewritten.matchedPath, init, rawFetchRef);
+        if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
+        const localInit = { ...init, method };
+        if (typeof Request !== "undefined" && input instanceof Request && !init?.body && input.body) {
+          localInit.body = await input.text();
+        }
+        return offline.handle(rewritten.matchedPath, localInit, rawFetchRef);
       }
       let response;
       try {
         response = await rawFetchRef(rewritten.input, rewritten.init);
       } catch (err) {
-        if (canOffline) {
-          try {
-            await offline.ensureBundle(rawFetchRef);
-            offline.setOfflineMode(true);
-            return await offline.handle(rewritten.matchedPath, init, rawFetchRef);
-          } catch (_) {}
-        }
-        throw err;
+        // A failed write may already have committed. Server IDs do not identify
+        // the same records locally, so only bootstrap reads may switch stores.
+        if (!canOffline || api._connected || method !== "GET" || signal?.aborted || err?.name === "AbortError") throw err;
+        try { await offline.ensureBundle(rawFetchRef); } catch (_) { throw err; }
+        if (api._connected || signal?.aborted) throw err;
+        offline.setOfflineMode(true);
+        return offline.handle(rewritten.matchedPath, init, rawFetchRef);
       }
       if (
         rewritten.matched &&
@@ -434,7 +552,7 @@
   async function pingServer(url) {
     const base = resolveEndpointBase(url);
     const endpoint = (base || "") + "/api/mobile/ping";
-    return fetchJsonWithTimeout(
+    const data = await fetchJsonWithTimeout(
       endpoint,
       {
         method: "GET",
@@ -445,9 +563,17 @@
       },
       url !== undefined ? 7000 : 2200
     );
+    return validateService(data);
   }
 
-  async function login(url, username, password) {
+  function validateService(data) {
+    if (data?.ok !== true || data.service !== "interview-memory") {
+      throw new Error("该地址未返回有效的面试八股文服务信息");
+    }
+    return data;
+  }
+
+  async function login(url, username, password, options = {}) {
     const base = resolveEndpointBase(url);
     const endpoint = (base || "") + "/api/mobile/login";
     const data = await fetchJsonWithTimeout(
@@ -462,30 +588,32 @@
         body: JSON.stringify({
           username: String(username || "").trim(),
           password: String(password || ""),
-          device_name: getDeviceName(),
+          device_name: String(options.deviceName || "").trim().slice(0, 60) || getDeviceName(),
         }),
       },
       8000
     );
-    if (data && data.token) {
-      setAuthToken(data.token);
-    }
+    if (!data?.token && data?.auth_required !== false) throw new Error("登录未返回有效令牌");
+    if (options.persist !== false && base === getServerUrl()) setAuthToken(data.token || "");
     return data;
   }
 
-  async function checkHealth(url) {
+  async function checkHealth(url, tokenOverride) {
     const base = resolveEndpointBase(url);
     const endpoint = (base || "") + "/api/mobile/health";
     const headers = {
       Accept: "application/json",
       "X-Device-Name": getAsciiDeviceName(),
     };
-    const token = getAuthToken();
+    const token = tokenOverride === undefined
+      ? (base === getServerUrl() ? getAuthToken() : "")
+      : tokenOverride;
     if (token) headers.Authorization = "Bearer " + token;
-    return fetchJsonWithTimeout(endpoint, { method: "GET", headers }, 8000);
+    return validateService(await fetchJsonWithTimeout(endpoint, { method: "GET", headers }, 8000));
   }
 
   async function fetchSyncProgress() {
+    requireCurrentConnection();
     const endpoint = resolveUrl("/api/sync/progress");
     const headers = {
       Accept: "application/json",
@@ -496,9 +624,13 @@
     return fetchJsonWithTimeout(endpoint, { method: "GET", headers }, 8000);
   }
 
+  // Only one write per server/scope may be in flight. Other scopes are independent.
+  const progressWrites = new Map();
   async function saveSyncProgress(scope, payload) {
+    requireCurrentConnection();
     const key = encodeURIComponent(String(scope || "memorize"));
-    const endpoint = resolveUrl("/api/sync/progress/" + key);
+    const path = "/api/sync/progress/" + key;
+    const endpoint = resolveUrl(path);
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json",
@@ -506,19 +638,29 @@
     };
     const token = getAuthToken();
     if (token) headers.Authorization = "Bearer " + token;
-    return fetchJsonWithTimeout(
-      endpoint,
-      {
-        method: "PUT",
-        headers,
-        body: JSON.stringify({
-          payload: payload || {},
-          device_name: getDeviceName(),
-          client_updated_at: new Date().toISOString(),
-        }),
-      },
-      8000
-    );
+    const body = JSON.stringify({
+      payload: payload || {},
+      device_name: getDeviceName(),
+      client_updated_at: new Date().toISOString(),
+    });
+    const previous = progressWrites.get(endpoint);
+    const write = (async () => {
+      if (previous) {
+        await previous.catch(() => {});
+        requireCurrentConnection();
+        if (progressWrites.get(endpoint) !== write) throw new Error("已有更新的学习进度待保存");
+        if (endpoint !== resolveUrl(path) || token !== getAuthToken()) {
+          throw new Error("连接已切换，已取消旧进度保存");
+        }
+      }
+      return fetchJsonWithTimeout(endpoint, { method: "PUT", headers, body }, 8000);
+    })();
+    progressWrites.set(endpoint, write);
+    try {
+      return await write;
+    } finally {
+      if (progressWrites.get(endpoint) === write) progressWrites.delete(endpoint);
+    }
   }
 
   function showToast(msg, durationMs) {
@@ -671,7 +813,7 @@
       }
 
       const parts = cfg.time.split(":");
-      const hour = Math.max(0, Math.min(23, parseInt(parts[0], 10) || 20));
+      const hour = Math.max(0, Math.min(23, parseInt(parts[0], 10)));
       const minute = Math.max(0, Math.min(59, parseInt(parts[1], 10) || 0));
       const due = typeof dueCount === "number" && dueCount > 0 ? dueCount : 0;
       const body =
@@ -907,6 +1049,7 @@
     normalizeServerUrl,
     getStoredServerUrl,
     getServerUrl,
+    saveConnection,
     setServerUrl,
     getAuthToken,
     setAuthToken,
@@ -936,6 +1079,11 @@
 
   if (typeof window !== "undefined") {
     window.InterviewMobile = api;
+    if (!isNative() && typeof window.addEventListener === "function") {
+      window.addEventListener("storage", event => {
+        if (event.key === STORAGE_KEYS.connection || event.key === null) syncDesktopConnection();
+      });
+    }
   }
   globalThis.InterviewMobile = api;
 

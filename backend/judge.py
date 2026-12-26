@@ -8,11 +8,13 @@
 
 绝不在此代填 API Key；缺失配置时静默走 heuristic。
 """
+import asyncio
+import json
 import os
 import re
-import json
 from typing import Optional, Tuple
 
+REMOTE_TIMEOUT_SECONDS = 20
 _STOPWORDS = set("的 了 是 在 和 与 及 或 一个 一种 可以 我们 你 我 他 它 这 那 有 没有 不 也 都 就 而 对 为 等 以 于 到 把 被 让 使".split())
 
 
@@ -57,8 +59,11 @@ def _parse_judgment(data, source: str):
     # 正确作答没有错误原因，部分服务用 null 表示此字段不适用。
     if is_correct and error_reason is None:
         error_reason = ""
-    if not isinstance(explanation, str) or not isinstance(error_reason, str):
-        raise ValueError("judgment text must be strings")
+    for text in (explanation, error_reason):
+        # JSON 转义可带入 PostgreSQL 不接受的 NUL 和无法编码为 UTF-8 的孤立代理码位。
+        if not isinstance(text, str) or "\x00" in text:
+            raise ValueError("invalid judgment text")
+        text.encode("utf-8")
     return is_correct, explanation, error_reason, source
 
 
@@ -107,7 +112,7 @@ async def _llm_judge(question_text: str, reference_answer: str, user_answer: str
         "仅输出 JSON：{\"is_correct\": true/false, \"explanation\": \"...\", \"error_reason\": \"...\"}"
     )
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_SECONDS) as client:
             resp = await client.post(
                 base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -143,7 +148,7 @@ async def _agent_judge(question_text: str, reference_answer: str, user_answer: s
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=REMOTE_TIMEOUT_SECONDS) as client:
             response = await client.post(
                 url,
                 headers=headers,
@@ -166,18 +171,19 @@ async def judge(
     """判题入口。返回 (is_correct, explanation, error_reason, source)。
 
     - is_correct: True/False/None（None 表示无法判定）
-    - source: 'llm' | 'heuristic' | 'pending' | 'none'
+    - source: 'agent' | 'llm' | 'heuristic' | 'pending' | 'none'
     """
     ua = (user_answer or "").strip()
     if not ua:
         return None, "未作答", "", "none"
     try:
-        agent_res = await _agent_judge(question_text, reference_answer, ua)
-        if agent_res is not None:
-            return agent_res
-        llm_res = await _llm_judge(question_text, reference_answer, ua)
-        if llm_res is not None:
-            return llm_res
+        # HTTPX 的读超时按数据块计算。持续缓慢返回数据也必须在领取租约内结束。
+        for remote in (_agent_judge, _llm_judge):
+            result = await asyncio.wait_for(
+                remote(question_text, reference_answer, ua), timeout=REMOTE_TIMEOUT_SECONDS,
+            )
+            if result is not None:
+                return result
     except Exception:
         return None, "判题服务暂不可用", "judge_error", "pending"
     try:

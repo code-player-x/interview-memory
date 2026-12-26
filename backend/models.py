@@ -32,6 +32,8 @@ class WrongBook(Base):
     first_wrong_at = Column(DateTime)
     wrong_count = Column(Integer)
     last_user_answer = Column(Text)
+    # 最近一次错答或复习反馈已覆盖的提交，用于区分同秒内的补判顺序。
+    last_submission_id = Column(Integer)
     error_reason = Column(Text)
     mastery = Column(String(20))
     updated_at = Column(DateTime)
