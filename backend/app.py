@@ -51,6 +51,7 @@ from .web_boundary import (
 from .notes_routes import router as notes_router
 from .ops_routes import router as ops_router
 from .sync_routes import router as sync_router
+from .mastery_routes import router as mastery_router
 from .timeutil import utc_to_local, utcnow_naive
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -301,9 +302,11 @@ if _EFFECTIVE_ORIGINS:
         allow_origins=_EFFECTIVE_ORIGINS,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization", "X-Device-Name"],
+        expose_headers=["X-Review-Total-Due", "X-Export-Count"],
     )
 app.include_router(ops_router)
 app.include_router(sync_router)
+app.include_router(mastery_router)
 
 
 # ----------------------------- Pydantic 模型 -----------------------------
@@ -397,11 +400,13 @@ class QuestionOut(BaseModel):
 
 class QuestionDetailOut(QuestionOut):
     reference_answer: str
+    is_mastered: bool = False
 
 
 class CategoryDetailOut(BaseModel):
     name: str
     count: int
+    mastered_count: int = 0
     icon: str
     description: str
 
@@ -639,7 +644,7 @@ _CATEGORY_ICONS = {
     "hr": "💼", "behavioral": "💼", "面经": "📝", "校招": "🎓", "社招": "💼",
     "评估": "📊", "观测": "📊", "监控": "📊", "日志": "📜",
     "记忆": "🧠", "上下文": "💬", "知识": "📚",
-    "concurrent": "🧵", "hashmap": "🔀", "map": "🗺️", "hashtable": "🔀",
+    "concurrent": "🧵", "hashmap": "🔀", "map": "🗺️", "hashtable": "🔀", "推理引擎与框架": "⚡", "kv cache 与显存优化": "💾", "分布式训练与集合通信": "🔗", "算子、cuda 与编译优化": "🎛️", "ai 平台与集群调度": "☁️", "ai infra 手撕与编程": "✍️",
 }
 
 
@@ -651,7 +656,7 @@ _CATEGORY_DESCRIPTIONS = {
     "go": "Go 语言并发与工程实践面试题",
     "golang": "Go 语言并发与工程实践面试题",
     "mongodb": "文档数据库、BSON 与数据建模面试题",
-    "c++": "C++ 语言与系统开发面试题",
+    "c++": "现代 C++、内存管理、并发与高性能底层开发面试题",
     "mysql": "关系型数据库与 SQL 优化面试题",
     "redis": "高性能缓存与分布式锁面试题",
     "kafka": "高吞吐消息队列面试题",
@@ -694,7 +699,7 @@ _CATEGORY_DESCRIPTIONS = {
     "java 虚拟机面试题": "JVM 内存模型、GC 与调优面试题",
     "spring 面试题": "Spring 框架核心原理与实战面试题",
     "消息队列面试题": "Kafka / RabbitMQ / RocketMQ 消息队列面试题",
-    "后端经典面试题合集": "后端经典面试题与算法手撕合集",
+    "后端经典面试题合集": "后端经典面试题与算法手撕合集", "推理引擎与框架": "vLLM、SGLang、TensorRT-LLM、批处理调度与量化推理面试题", "kv cache 与显存优化": "PagedAttention、RadixAttention、显存估算与分级缓存优化面试题", "分布式训练与集合通信": "TP/PP/FSDP/ZeRO/EP 并行策略与 NCCL/RDMA 通信排障面试题", "算子、cuda 与编译优化": "CUDA 核函数优化、FlashAttention、Triton、TVM/MLIR 与 Roofline 调优", "ai 平台与集群调度": "高并发推理网关、Cache-Aware 路由、K8s/Slurm GPU 调度与容错", "ai infra 手撕与编程": "PyTorch 核心模块、Attention/量化与 CUDA/Triton 算子手撕代码题",
 }
 
 
@@ -820,22 +825,46 @@ def list_questions(
     level: int = 0,
     tags: str = "",
     order: str = "asc",
+    mastery: str = "all",
     db: Session = Depends(get_db),
 ):
-    """题库列表：支持关键词搜索、分类/难度/多标签筛选、分页，返回 {total, items}。
+    """题库列表：支持关键词搜索、分类/难度/多标签/斩题状态筛选、分页，返回 {total, items}。
 
     difficulty: 精确匹配 1~5；level: 1=简单(≤2) 2=中等(=3) 3=困难(≥4)；tags: 逗号分隔多标签。
+    mastery: 'all'(默认) | 'unmastered'(未斩) | 'mastered'(已斩) | 'wrong'(仅错题)。
     order: 'asc' (按 id 升序 = 按学习顺序, 默认) 或 'desc' (最新在前).
     """
     q = _filtered_questions(db, keyword, category, difficulty, level, tags)
+    mode_m = (mastery or "all").strip().lower()
+    if mode_m == "unmastered":
+        mastered_sq = db.query(models.QuestionMastery.question_id)
+        q = q.filter(~models.Question.id.in_(mastered_sq))
+    elif mode_m == "mastered":
+        mastered_sq = db.query(models.QuestionMastery.question_id)
+        q = q.filter(models.Question.id.in_(mastered_sq))
+    elif mode_m == "wrong":
+        wrong_sq = db.query(models.WrongBook.question_id)
+        q = q.filter(models.Question.id.in_(wrong_sq))
     total = q.count()
     _sort = models.Question.id.asc() if order == "asc" else models.Question.id.desc()
     qs = q.order_by(_sort).offset(offset).limit(limit).all()
+    page_ids = [x.id for x in qs]
+    mastered_ids = (
+        {
+            row[0]
+            for row in db.query(models.QuestionMastery.question_id)
+            .filter(models.QuestionMastery.question_id.in_(page_ids))
+            .all()
+        }
+        if page_ids
+        else set()
+    )
     return {"total": total, "items": [{
         "id": x.id, "platform": x.platform, "category": x.category,
         "tags": x.tags, "difficulty": x.difficulty, "question_text": x.question_text,
         "keywords": x.keywords or "",
-        "reference_answer": x.reference_answer or ""
+        "reference_answer": x.reference_answer or "",
+        "is_mastered": x.id in mastered_ids,
     } for x in qs]}
 
 
@@ -845,7 +874,13 @@ def get_question(qid: int, db: Session = Depends(get_db)):
     q = db.query(models.Question).filter(models.Question.id == qid).first()
     if not q:
         raise HTTPException(status_code=404, detail="题目不存在")
-    return _question_out(q, include_reference_answer=True)
+    out = _question_out(q, include_reference_answer=True)
+    out["is_mastered"] = bool(
+        db.query(models.QuestionMastery.id)
+        .filter(models.QuestionMastery.question_id == qid)
+        .first()
+    )
+    return out
 
 
 # ----------------------------- 图片上传 & 题目更新（答案配图） -----------------------------
@@ -909,10 +944,18 @@ def list_category_details(db: Session = Depends(get_db)):
         .group_by(QUESTION_CATEGORY)
         .all()
     )
+    mastered_rows = (
+        db.query(QUESTION_CATEGORY, func.count(models.QuestionMastery.id))
+        .join(models.QuestionMastery, models.QuestionMastery.question_id == models.Question.id)
+        .group_by(QUESTION_CATEGORY)
+        .all()
+    )
+    mastered_map = {(r[0] or "未分类"): int(r[1] or 0) for r in mastered_rows}
     return sorted(
         [{
             "name": r[0] or "未分类",
             "count": r[1],
+            "mastered_count": mastered_map.get(r[0] or "未分类", 0),
             "icon": _category_icon(r[0]),
             "description": _category_description(r[0]),
         } for r in rows],
@@ -980,6 +1023,7 @@ def practice_next(
     categories: str = "",
     seen_ids: str = "",
     offset: int = 0,
+    exclude_mastered: bool = True,
     db: Session = Depends(get_db),
 ):
     """刷题模式取题。
@@ -994,7 +1038,7 @@ def practice_next(
     """
     recent_ids = [int(token) for part in seen_ids.split(",")
                   if (token := part.strip()).isascii() and token.isdigit() and len(token) <= 19]
-    return _next_question(db, category, categories, mode, offset, recent_ids)
+    return _next_question(db, category, categories, mode, offset, recent_ids, exclude_mastered=exclude_mastered)
 
 
 class PracticeHistory(BaseModel):
@@ -1003,22 +1047,32 @@ class PracticeHistory(BaseModel):
 
 @app.post("/api/practice/next", summary="随机刷题（长历史列表）")
 def practice_next_with_history(payload: PracticeHistory, category: str = "", categories: str = "",
+                               exclude_mastered: bool = True,
                                db: Session = Depends(get_db)):
-    return _next_question(db, category, categories, "random", 0, payload.seen_ids)
+    return _next_question(db, category, categories, "random", 0, payload.seen_ids, exclude_mastered=exclude_mastered)
 
 
-def _next_question(db, category, categories, mode, offset, recent_ids):
+def _next_question(db, category, categories, mode, offset, recent_ids, exclude_mastered: bool = True):
     q = db.query(models.Question)
     cat_list = [c.strip() for c in categories.split(",") if c.strip()] if categories else []
     if cat_list:
         q = q.filter(QUESTION_CATEGORY.in_(cat_list))
     elif category:
         q = q.filter(QUESTION_CATEGORY == category)
+    unfiltered_total = q.count() if exclude_mastered else 0
+    if exclude_mastered:
+        mastered_sq = db.query(models.QuestionMastery.question_id)
+        q = q.filter(~models.Question.id.in_(mastered_sq))
     ordered = q.order_by(models.Question.id.asc())
+    empty_msg = (
+        "该范围内题目已全部斩完，可在「已斩题」中恢复"
+        if exclude_mastered and unfiltered_total > 0
+        else "该范围内没有题目，换一个分类试试"
+    )
     if mode == "sequential":
         total = q.count()
         if not total:
-            raise HTTPException(status_code=404, detail="该范围内没有题目，换一个分类试试")
+            raise HTTPException(status_code=404, detail=empty_msg)
         idx = offset % total
         question = ordered.offset(idx).first()
         if question is None:
@@ -1027,7 +1081,7 @@ def _next_question(db, category, categories, mode, offset, recent_ids):
 
     available = [row.id for row in q.with_entities(models.Question.id)]
     if not available:
-        raise HTTPException(404, "该范围内没有题目，换一个分类试试")
+        raise HTTPException(404, empty_msg)
     seen = set(recent_ids)
     candidates = [qid for qid in available if qid not in seen]
     new_round = not candidates
@@ -1499,21 +1553,32 @@ def _md_item(idx: int, q, wb, zh: dict) -> list:
 
 # ----------------------------- 待复习 & 复习反馈 -----------------------------
 @app.get("/api/review/due", summary="待复习列表")
-def get_due(db: Session = Depends(get_db)):
+def get_due(response: Response, limit: int = 0, db: Session = Depends(get_db)):
     active_mode_sq = (
         db.query(models.Settings.schedule_mode)
         .order_by(models.Settings.id)
         .limit(1)
         .scalar_subquery()
     )
-    due = db.query(models.ReviewSchedule, models.Question, models.WrongBook, active_mode_sq).join(
+    due_q = db.query(models.ReviewSchedule, models.Question, models.WrongBook, active_mode_sq).join(
         models.Question, models.Question.id == models.ReviewSchedule.question_id,
     ).outerjoin(
         models.WrongBook, models.WrongBook.question_id == models.ReviewSchedule.question_id,
     ).filter(
         models.ReviewSchedule.status == "pending",
         models.ReviewSchedule.next_review_at <= utcnow_naive(),
-    ).order_by(models.ReviewSchedule.next_review_at, models.ReviewSchedule.id).all()
+    ).order_by(
+        func.coalesce(models.ReviewSchedule.stage, 1).asc(),
+        models.ReviewSchedule.next_review_at.asc(),
+        models.ReviewSchedule.id.asc(),
+    )
+    if limit and limit > 0:
+        total_due = int(due_q.count())
+        due = due_q.limit(limit).all()
+    else:
+        due = due_q.all()
+        total_due = len(due)
+    response.headers["X-Review-Total-Due"] = str(total_due)
     result = []
     for r, q, wb, active_mode in due:
         result.append({
@@ -1623,12 +1688,17 @@ def review_feedback(question_id: int, payload: ReviewFeedback, db: Session = Dep
     if wb:
         wb.mastery = "mastered" if status == "done" else "reviewing"
         wb.updated_at = rs.last_reviewed_at
+    if not remembered:
+        db.query(models.QuestionMastery).filter(
+            models.QuestionMastery.question_id == question_id
+        ).delete(synchronize_session=False)
     db.commit()
     result = {
         "stage": rs.stage, "status": rs.status,
         "version": rs.version or 0,
         "next_review_at": rs.next_review_at.isoformat() if rs.next_review_at else "",
         "schedule_mode": normalize_schedule_mode(rs.schedule_mode),
+        "suggest_master": bool(remembered and ((rs.stage or 1) >= 4 or rs.status == "done")),
     }
     if mode == "sm2":
         result["interval_days"] = rs.interval_days
@@ -1783,6 +1853,7 @@ def delete_question(qid: int, db: Session = Depends(get_db)):
     db.query(models.WrongBook).filter(models.WrongBook.question_id == qid).delete()
     db.query(models.ReviewSchedule).filter(models.ReviewSchedule.question_id == qid).delete()
     db.query(models.QuestionNote).filter(models.QuestionNote.question_id == qid).delete()
+    db.query(models.QuestionMastery).filter(models.QuestionMastery.question_id == qid).delete()
     db.delete(q)
     db.commit()
     return {"status": "deleted", "id": qid}

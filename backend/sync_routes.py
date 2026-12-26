@@ -145,6 +145,12 @@ def mobile_health(db: Session = Depends(get_db)):
             "review_due": _count_review_due(db, now),
             "submissions": int(db.query(func.count(models.Submission.id)).scalar() or 0),
             "notes": int(db.query(func.count(models.QuestionNote.id)).scalar() or 0),
+            "mastered": int(
+                db.query(func.count(models.QuestionMastery.id))
+                .join(models.Question, models.Question.id == models.QuestionMastery.question_id)
+                .scalar()
+                or 0
+            ),
             "todos_open": int(
                 db.query(func.count(models.Todo.id))
                 .filter(models.Todo.deleted == False, models.Todo.done == False)

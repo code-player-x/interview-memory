@@ -162,3 +162,11 @@ class StudyProgress(Base):
     device_name = Column(String(100), default="")
     version = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime, nullable=False, default=utcnow_naive)
+
+
+class QuestionMastery(Base):
+    """斩题状态：已掌握题目移出练习/背题默认池，支持随时单题或批量复活。"""
+    __tablename__ = "question_mastery"
+    id = Column(Integer, primary_key=True)
+    question_id = Column(Integer, nullable=False, unique=True, index=True)
+    mastered_at = Column(DateTime, nullable=False, default=utcnow_naive)

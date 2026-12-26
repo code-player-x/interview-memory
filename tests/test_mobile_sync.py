@@ -113,6 +113,7 @@ def test_mobile_ping_and_health_without_auth(cross_backend_db, monkeypatch, tmp_
                 "review_due": len(due_items),
                 "submissions": 1,
                 "notes": 1,
+                "mastered": 0,
                 "todos_open": 2,
             }
             assert h["counts"]["review_due"] == 1
