@@ -12,6 +12,83 @@ if str(CURATION_DIR) not in sys.path:
 from curate_full_v2 import collapse_accidental_leading_repeat  # noqa: E402
 
 
+def test_reediting_moved_question_keeps_first_archive(tmp_path, monkeypatch):
+    import curate_full_v2 as curator
+
+    authored = tmp_path / "authored"
+    authored.mkdir()
+    archive = tmp_path / "review_archive"
+    archive.mkdir()
+    first = archive / "second_pass_originals.jsonl"
+    later = archive / "third_pass_extra_originals.jsonl"
+    original = {"id": "q3821", "title": "How does FlashAttention work?", "answer": "first"}
+    row = {"domain": "llm-basics", "item": original, "destination": "ai-cuda", "merged_into": None}
+    first.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    (authored / "ai-cuda.jsonl").write_text(
+        json.dumps(dict(original, answer="intermediate")) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(curator, "ROOT", tmp_path)
+    monkeypatch.setattr(curator, "AUTHORED", authored)
+    monkeypatch.setattr(curator, "DOMAINS", {"ai-cuda": "CUDA"})
+    monkeypatch.setattr(curator, "ALL_MERGED_INTO", {})
+    monkeypatch.setattr(curator, "should_drop", lambda item, name: False)
+    monkeypatch.setattr(curator, "destination_for", lambda name, item: name)
+    monkeypatch.setattr(curator, "curate_item", lambda item: dict(item, answer="latest"))
+
+    for _ in range(2):
+        assert curator.curate_domains()["ai-cuda"][0]["answer"] == "latest"
+        assert json.loads(first.read_text(encoding="utf-8")) == row
+        assert later.read_bytes() == b""
+
+
+def test_repeated_renames_preserve_original_and_published_titles(tmp_path, monkeypatch):
+    import curate_full_v2 as curator
+    from scripts.sync_questions_v2 import historical_titles
+
+    authored = tmp_path / "authored"
+    authored.mkdir()
+    original = {"id": "q1", "title": "原题", "answer": "原答"}
+    (authored / "agent.jsonl").write_text(json.dumps(original) + "\n", encoding="utf-8")
+    monkeypatch.setattr(curator, "ROOT", tmp_path)
+    monkeypatch.setattr(curator, "AUTHORED", authored)
+    monkeypatch.setattr(curator, "DOMAINS", {"agent": "Agent"})
+    monkeypatch.setattr(curator, "ALL_MERGED_INTO", {})
+    monkeypatch.setattr(curator, "should_drop", lambda item, name: False)
+    monkeypatch.setattr(curator, "curate_item", dict)
+    archive = tmp_path / "review_archive" / "second_pass_originals.jsonl"
+    for title in ("第一版", "第二版", "第三版", "第三版"):
+        monkeypatch.setattr(curator, "ALL_TITLE_REWRITES", {"q1": title})
+        assert curator.curate_domains()["agent"][0]["title"] == title
+    row = json.loads(archive.read_text(encoding="utf-8"))
+    assert row["item"] == original
+    assert row["previous_titles"] == ["第一版", "第二版"]
+    assert historical_titles(authored)["q1"] == {"原题", "第一版", "第二版"}
+
+
+def test_topic_corrections_replay_without_changing_identity_or_sources():
+    from curate_full_v2 import TOPIC_FIXES, curate_item, destination_for
+
+    remaining = set(TOPIC_FIXES)
+    for path in (CURATION_DIR / "authored").glob("[!_]*.jsonl"):
+        for item in map(json.loads, path.read_text(encoding="utf-8").splitlines()):
+            qid = item["id"]
+            if qid not in TOPIC_FIXES:
+                continue
+            remaining.remove(qid)
+            fix = TOPIC_FIXES[qid]
+            assert path.stem == fix.get("domain", path.stem), qid
+            assert destination_for(path.stem, item) == path.stem, qid
+            # Replaying only the final fields also guards against legacy
+            # overrides silently bringing back the previous answer.
+            previous = dict(item)
+            for field, value in fix.items():
+                if field != "domain":
+                    assert item[field] == value, (qid, field)
+                    previous[field] = "旧内容"
+            assert curate_item(previous) == item, qid
+    assert not remaining
+
+
 def test_collapse_only_an_exact_adjacent_leading_repeat():
     repeated = (
         "开头这句话足够长，用来模拟抓取器重复拼接的正文。"

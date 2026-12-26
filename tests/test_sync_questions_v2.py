@@ -1,5 +1,6 @@
 """Synchronization preserves IDs and learning data, with rollback and retry proof."""
 import contextlib
+import json
 import sqlite3
 from pathlib import Path
 
@@ -91,6 +92,33 @@ def test_historical_title_bootstrap_preserves_question_id(corpus_db, monkeypatch
     assert report["added"] == 0 and report["matched"] == 1
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT question_text FROM questions WHERE id=10").fetchone() == ("新题面",)
+
+
+def test_unmapped_previous_edition_keeps_learning_records(tmp_path, monkeypatch):
+    archive = tmp_path / "review_archive"
+    archive.mkdir()
+    row = {"item": {"id": "q1", "title": "采集题面"}, "previous_titles": ["旧版题面"]}
+    (archive / "originals.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    question = dict(source_id="q1", platform="questions_v2", category="新分类", tags="",
+                    difficulty=2, question_text="新版题面", reference_answer="新答案", keywords="")
+    monkeypatch.setattr(sync, "load_questions", lambda *a, **k: iter([question]))
+    path = tmp_path / "unmapped.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.executescript("""
+            CREATE TABLE questions (id INTEGER PRIMARY KEY, platform TEXT, category TEXT, tags TEXT,
+                difficulty INTEGER, question_text TEXT, reference_answer TEXT, keywords TEXT, created_at TEXT);
+            CREATE TABLE question_notes (question_id INTEGER, content TEXT);
+            INSERT INTO questions(id,platform,question_text) VALUES (42,'questions_v2','旧版题面');
+            INSERT INTO question_notes VALUES (42,'我的笔记');
+        """)
+    source = tmp_path / "authored"
+    result = sync.sync_database(path, source, write=True)
+    assert result["matched"] == 1 and result["added"] == 0 and result["obsolete_ids"] == []
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT id,question_text FROM questions").fetchall() == [(42, "新版题面")]
+        assert conn.execute("SELECT * FROM question_notes").fetchall() == [(42, "我的笔记")]
+        assert conn.execute("SELECT * FROM question_source_map").fetchall() == [("q1", 42)]
+    assert not sync.sync_database(path, source, write=True)["written"]
 
 
 def test_ambiguous_titles_fail_without_writes(corpus_db):

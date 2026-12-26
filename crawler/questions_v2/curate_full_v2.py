@@ -103,6 +103,25 @@ ALL_OVERRIDES = OVERRIDES | EXTRA_OVERRIDES | MANUAL_ANSWER_OVERRIDES | RECLASSI
 ALL_FIELD_FIXES = FIELD_FIXES | EXTRA_FIELD_FIXES | RECLASSIFICATION_FIELD_FIXES
 
 
+def load_topic_fixes() -> dict[str, dict]:
+    """Keep review reasons and references separate from scraped question sources."""
+    fixes = {}
+    allowed = {"title", "answer", "framework", "kaodian", "followup", "domain"}
+    with (ROOT / "reviewed_topic_fixes.jsonl").open(encoding="utf-8") as stream:
+        for row in map(json.loads, stream):
+            qid, changes = row["id"], row["changes"]
+            if qid in fixes or not changes or not changes.keys() <= allowed:
+                raise ValueError(f"Invalid or duplicate topic correction: {qid}")
+            if "domain" in changes and changes["domain"] not in DOMAINS:
+                raise ValueError(f"Unknown destination for {qid}")
+            fixes[qid] = changes
+    return fixes
+
+
+TOPIC_FIXES = load_topic_fixes()
+ALL_MOVE_TO.update({qid: fix["domain"] for qid, fix in TOPIC_FIXES.items() if "domain" in fix})
+
+
 def write_crlf(path: Path, content: str) -> None:
     """Preserve the corpus' existing CRLF convention to keep diffs reviewable."""
     path.write_bytes(content.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
@@ -320,6 +339,7 @@ ALL_TITLE_REWRITES = (
     | MANUAL_TITLE_REWRITES
     | RECLASSIFICATION_TITLE_REWRITES
     | AUDIT_TITLE_REWRITES
+    | {qid: fix["title"] for qid, fix in TOPIC_FIXES.items() if "title" in fix}
 )
 
 
@@ -640,7 +660,12 @@ def curate_item(item: dict) -> dict:
         and qid not in ALL_FIELD_FIXES
     ):
         apply_feishu_answer(item, FEISHU_ANSWERS[qid])
-    return clean_editorial_fields(item)
+    item = clean_editorial_fields(item)
+    # Apply the newest review after legacy rewrites and formatting, including
+    # corrections to code samples. A destination is not a question field.
+    if qid in TOPIC_FIXES:
+        item.update({key: value for key, value in TOPIC_FIXES[qid].items() if key != "domain"})
+    return item
 
 
 def destination_for(domain: str, item: dict) -> str:
@@ -697,11 +722,18 @@ def curate_domains() -> dict[str, list[dict]]:
             if item["id"] in ALL_TITLE_REWRITES:
                 item["title"] = ALL_TITLE_REWRITES[item["id"]]
             qid = item["id"]
-            archive_key = "extra" if qid in archived["extra"] or name not in AI_DOMAINS else "ai"
+            # Reuse the original archive after a move in either direction.
+            # The current category only decides where to archive a new ID.
+            if qid in archived["extra"]:
+                archive_key = "extra"
+            elif qid in archived["ai"]:
+                archive_key = "ai"
+            else:
+                archive_key = "ai" if name in AI_DOMAINS else "extra"
             removed = qid in ALL_MERGED_INTO or should_drop(item, name)
             updated = None if removed else curate_item(item)
             destination = destination_for(name, item)
-            if removed or updated != item or destination != name:
+            if removed or updated != raw_item or destination != name:
                 archive_row = archived[archive_key].setdefault(qid, {
                     "domain": name, "item": raw_item,
                     "merged_into": ALL_MERGED_INTO.get(qid),
@@ -711,6 +743,15 @@ def curate_domains() -> dict[str, list[dict]]:
                 # disposition follows the current deterministic review rules.
                 archive_row["merged_into"] = ALL_MERGED_INTO.get(qid)
                 archive_row["destination"] = None if removed else destination
+                # A database may contain a published title between the scraped
+                # original and today's revision, without a source-ID mapping.
+                previous_title = raw_item["title"].strip()
+                if (updated is not None and previous_title
+                        and previous_title != updated["title"].strip()
+                        and previous_title != archive_row["item"]["title"].strip()):
+                    aliases = archive_row.setdefault("previous_titles", [])
+                    if previous_title not in aliases:
+                        aliases.append(previous_title)
             if removed:
                 continue
             if destination == name:

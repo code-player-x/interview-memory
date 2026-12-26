@@ -1,83 +1,10 @@
 # Java
 
-> 题目数量：**53** ｜ 渲染时间：自动 ｜ 源：authored/java.jsonl
+> 题目数量：**52** ｜ 渲染时间：自动 ｜ 源：authored/java.jsonl
 
 ---
 
-## 1. 如何用Spring AI Alibaba实现一个生产级RAG系统？
-
-> 原题 ID：`q1926`
-
-**高频程度**：★★★★
-
-**考察点**：考察生产级 RAG 流水线的分阶段设计与工程化要点。
-
-**回答框架**：
-
-1) 文档接入与切分：DocumentReader + 语义/Token 切分，保留 metadata（来源/权限/版本），chunk 300~800 token、重叠 10%~20%；2) 向量化与存储：选 Embedding 模型与 VectorStore，建 HNSW/IVF 索引、做多租户隔离；3) 检索：向量召回 TopK，可叠加 BM25 混合召回与 Rerank；4) 生成：Prompt 组装 + 引用标注 + 结构化输出；5) 可观测与评估：召回率/命中率、降级与缓存。
-
-**参考回答**：
-
-用 Spring AI Alibaba 搭建生产级 RAG，核心是把「文档接入→切分→向量化→检索→重排→Prompt 组装→LLM 生成→评估与可观测」做成可配置、可降级、可观测的流水线，而不是简单调一次向量库查询。
-
-生产级 RAG 可以类比成「开卷考试」：向量库是图书馆，检索是找资料，重排是挑最相关的几页，Prompt 是答题纸，LLM 是考生。Spring AI Alibaba 提供 ChatClient、EmbeddingModel、VectorStore、Advisor、DocumentReader/Transformer/Writer 等抽象，把这条链路标准化。
-
-1) 文档接入与切分：用 DocumentReader 读取 PDF/Word/网页/数据库，按 TokenTextSplitter 或语义切分，保留 metadata（来源、标题、时间、权限、版本）。切分粒度通常 300~800 token，重叠 10%~20%，避免语义截断。
-
-2) 向量化与存储：EmbeddingModel 选 DashScope text-embedding-v3 或本地 BGE，VectorStore 可用 AnalyticDB、Milvus、PGVector、Redis。生产上要建 HNSW/IVF 索引，并做多租户隔离（tenant_id 过滤）。
-
-3) 检索：先做向量相似度召回 TopK（如 20），再叠加关键词 BM25 做混合检索，解决专有名词、编号、缩写召回差的问题。
-
-4) 重排：用 Rerank 模型（如 gte-rerank、bge-reranker）对 TopK 精排，取 TopN（3~5）送给 LLM，显著提升准确率。
-
-5) Prompt 组装与生成：用 Advisor 把检索结果注入 System/User 消息，要求模型「只依据上下文回答，无依据则说不知道」，并附引用来源。ChatClient 支持流式输出、多轮记忆、工具调用。
-
-6) 生产化：加缓存（问题→答案、embedding 缓存）、限流熔断、异步索引、增量更新、权限过滤、敏感词过滤、幻觉检测、RAGAS 评估（faithfulness、answer relevancy、context precision/recall）、Trace 可观测（Micrometer/OpenTelemetry）。
-
-7) 降级：向量库不可用时降级到关键词检索；LLM 超时降级到模板回答；重排失败直接跳过。
-
-适用场景：企业知识库问答、客服、文档助手、代码问答。不适合强实时、强事务、纯结构化查询场景。
-
-**常见追问**：RAG 检索效果差，你会优先调哪一环？
-
----
-
-## 2. 如何将《SpringAI 智能面试平台+RAG知识库》实战项目写进简历？
-
-> 原题 ID：`q1968`
-
-**高频程度**：★★★
-
-**考察点**：考察把 AI 项目写进简历的表达方法：痛点→方案→量化结果。
-
-**回答框架**：
-
-1) 一句话定位：用户、场景、价值；2) 技术方案：分层写清接入层、RAG 链路（切分/向量/召回/重排/Prompt）、业务能力（出题/追问/评分）；3) 量化结果：准确率、时延、成本、替代人工的比例；4) 突出个人负责的难点与取舍，避免罗列技术栈。
-
-**参考回答**：
-
-把项目写成‘业务痛点→技术方案→量化结果’的闭环，突出RAG链路与SpringAI工程化能力，而非罗列技术栈。
-
-简历上写这个项目，核心是让面试官一眼看到你‘用AI解决了一个真实业务问题’，而不是‘我学过SpringAI’。建议按四段式组织：
-
-1）项目一句话定位：例如‘基于SpringAI + RAG的智能面试平台，为HR提供岗位定制化出题、简历追问与自动评分，替代人工初筛’。点明用户、场景、价值。
-
-2）技术方案（体现架构能力）：
-- 接入层：Spring Boot + SpringAI，统一封装ChatClient、EmbeddingModel、VectorStore，屏蔽不同大模型厂商差异；
-- RAG链路：文档解析（PDF/Word）→ 分块（按语义/标题，chunk 500~800 token，overlap 10%~20%）→ Embedding → 向量库（如Milvus/PgVector/Redis）→ 检索（向量+BM25混合召回）→ Rerank → 拼Prompt → LLM生成；
-- 面试业务：题库/简历/岗位JD入库，按岗位检索出题；多轮追问用会话记忆（ChatMemory）；评分用结构化输出（JSON Schema/Function Calling）。
-
-3）量化结果：检索命中率从X%提升到Y%、人工初筛耗时下降Z%、面试题生成采纳率、QPS/响应延迟（如P95<2s）、成本（token消耗下降）。没有真实数据就用合理估算并说明口径。
-
-4）个人贡献：明确‘我负责了什么’，如设计分块与混合检索策略、解决幻觉与引用溯源、做流式输出（SSE）与降级。
-
-通俗类比：RAG就像‘开卷考试’——LLM是考生，向量库是参考书，检索是翻书找答案，Rerank是挑出最相关的几页，Prompt是告诉考生‘只根据这几页回答并标注出处’。SpringAI则是把‘找书、翻书、答题’这套流程标准化成可插拔的组件。
-
-**常见追问**：如果没有线上量化数据，简历上怎么写结果？
-
----
-
-## 3. 工业级实战：深入理解 Spring 官方的 AI 抽象层，掌握如何通过统一的声明式接口对接通义千问、OpenAI 等主流模型？
+## 1. 工业级实战：深入理解 Spring 官方的 AI 抽象层，掌握如何通过统一的声明式接口对接通义千问、OpenAI 等主流模型？
 
 > 原题 ID：`q1979`
 
@@ -87,38 +14,21 @@
 
 **回答框架**：
 
-1) 底层 ChatModel/EmbeddingModel 是最小契约，各厂商各写实现；2) 中层 ChatClient 是声明式 Fluent API，业务面向它编程；3) 上层 Advisor 类似 Filter/AOP，可织入记忆、RAG、日志、限流、内容安全；4) 换模型只改配置，依赖注入与自动配置统一治理。
+区分 Spring AI 模型契约、客户端、Advisor 与供应商适配。
 
 **参考回答**：
 
-Spring AI 通过统一的声明式接口（ChatClient/ChatModel + Advisor + 结构化输出）屏蔽各家大模型差异，让业务代码只依赖抽象、切换模型只改配置。
+Spring AI 用 ChatModel 表达对话模型契约，EmbeddingModel 处理向量生成。ChatClient 提供链式调用接口，Advisor 可在调用前后接入检索、记忆和观测等逻辑。
 
-Spring AI 的核心思想是『把大模型调用当成 Spring 里的一种普通资源』，用大家熟悉的依赖注入、自动配置、AOP 思路来治理 AI 调用。
+以 Spring AI 1.x 为例，OpenAI 使用 `org.springframework.ai:spring-ai-starter-model-openai`。通义千问可用独立的 Spring AI Alibaba 项目提供的 `com.alibaba.cloud.ai:spring-ai-alibaba-starter-dashscope`。按版本兼容矩阵选择依赖与模型配置，凭据由外部配置提供。
 
-1) 分层抽象：
-- 底层 ChatModel/EmbeddingModel/ImageModel 接口：定义 call(Prompt)->ChatResponse 这类最小契约，OpenAI、通义千问（DashScope）、Ollama、Azure OpenAI 各写一个实现类。
-- 中层 ChatClient：声明式、流式（Flux）的 Fluent API，类似 WebClient/RestClient 的定位，业务代码面向它编程。
-- 上层 Advisor：类似 Servlet Filter / AOP 拦截器，可在调用前后织入记忆（ChatMemory）、RAG 检索（QuestionAnswerAdvisor）、日志、限流、内容安全。
-
-2) 统一声明式接口的体现：
-- 依赖 starter（如 spring-ai-openai-spring-boot-starter、spring-ai-dashscope-spring-boot-starter），通过 application.yml 配置 api-key、base-url、model 名，自动装配出对应 ChatModel Bean。
-- 业务里注入 ChatClient，写 chatClient.prompt().user("...").call().content()，切换厂商时只改 pom 依赖和配置，代码零改动。
-- 结构化输出：.entity(MyRecord.class) 让框架把模型返回的 JSON 反序列化成 Java 对象，内部用 BeanOutputConverter 生成 JSON Schema 提示词并解析。
-
-3) 通俗类比：
-- ChatModel 像 JDBC Driver，各家厂商各写驱动；ChatClient 像 JdbcTemplate/MyBatis，业务只写 SQL 式声明；Advisor 像 MyBatis 插件/Spring 拦截器，横切逻辑统一插拔。
-- 换模型就像换数据库连接串，不用重写 DAO。
-
-4) 适用场景：
-- 需要多模型容灾/比价/合规切换（国内用通义，海外用 OpenAI）。
-- 需要统一做 RAG、对话记忆、可观测性、限流的中台型 AI 应用。
-- 不适合：需要用到某厂商独有能力（如特定 function call 细节、私有参数）时，抽象层可能覆盖不到，需要下沉到原生 SDK。
+常见单模型场景注入 `ChatClient.Builder` 并构建客户端，再通过 `client.prompt().user(input).call().content()` 取文本或使用 stream。多个模型同时存在时分别装配客户端。结构化输出还需校验反序列化结果。切换提供方时要验证工具调用、流式事件、结构化输出和限额差异，不能只凭接口一致承诺零改动。
 
 **常见追问**：Advisor 的执行顺序是怎么控制的？
 
 ---
 
-## 4. Java 工程师应如何系统掌握语言、JVM 与并发基础？
+## 2. Java 工程师应如何系统掌握语言、JVM 与并发基础？
 
 > 原题 ID：`q2227`
 
@@ -136,8 +46,8 @@ Spring AI 的核心思想是『把大模型调用当成 Spring 里的一种普�
 
 ‘精通Java核心技术，熟悉JVM原理、多线程编程’通常包含三层：
 1) Java核心：集合、泛型、反射、IO/NIO、异常、Lambda/Stream，理解其实现与复杂度，例如HashMap的数组+链表+红黑树、扩容与hash扰动。
-2) JVM原理：类加载（双亲委派、加载-验证-准备-解析-初始化）、运行时数据区（堆、栈、方法区/元空间、程序计数器、本地方法栈）、对象创建与内存布局、GC（可达性分析、分代收集、G1/CMS/ZGC、STW）、JIT与逃逸分析。
-3) 多线程：JMM（主内存/工作内存、happens-before、volatile的可见性与禁止重排序）、synchronized锁升级、AQS与ReentrantLock、CAS与原子类、线程池参数与拒绝策略、并发容器（ConcurrentHashMap、CopyOnWriteArrayList）、CompletableFuture。
+2) JVM原理：类加载（双亲委派、加载-验证-准备-解析-初始化）、运行时数据区（堆、栈、方法区/元空间、程序计数器、本地方法栈）、对象创建与内存布局、GC（可达性分析、分代收集、G1、ZGC 和历史上的 CMS（JDK 14 移除）、STW）、JIT与逃逸分析。
+3) 多线程：JMM（主内存/工作内存、happens-before、volatile的可见性与禁止重排序）、synchronized 的监视器实现（HotSpot 从 JDK 15 起默认禁用偏向锁）、AQS与ReentrantLock、CAS与原子类、线程池参数与拒绝策略、并发容器（ConcurrentHashMap、CopyOnWriteArrayList）、CompletableFuture。
 通俗类比：JVM像一家餐厅，堆是仓库（对象存放，GC是保洁），栈是每个服务员的点菜单（线程私有），方法区/元空间是菜谱和规则；多线程像多个服务员同时工作，JMM规定他们如何共享白板信息，锁是包间钥匙，volatile是‘最新公告必须立刻同步’。
 适用场景：高并发服务、缓存、异步任务、大数据处理；排查CPU飙高、内存泄漏、频繁Full GC、死锁、线程池打满等问题。
 
@@ -145,7 +55,7 @@ Spring AI 的核心思想是『把大模型调用当成 Spring 里的一种普�
 
 ---
 
-## 5. Java 后端如何把 JVM、数据库与分布式系统知识用于工程决策？
+## 3. Java 后端如何把 JVM、数据库与分布式系统知识用于工程决策？
 
 > 原题 ID：`q2228`
 
@@ -159,11 +69,11 @@ Spring AI 的核心思想是『把大模型调用当成 Spring 里的一种普�
 
 **参考回答**：
 
-从JVM内存模型与GC、MySQL存储引擎与事务日志、分布式事务一致性协议、高可用架构四个层面，讲清底层原理、数据流、取舍与扩展性。
+订单接口尾延迟升高时，先对齐请求链路、GC 日志、慢 SQL 与下游超时。若停顿占主导，再评估收集器和内存余量。若是数据库锁等待，先缩短事务并检查索引。跨服务则先确定扣款与通知各自能否延迟，再选择提交或补偿方案。
 
 一、JVM底层原理
 1. 内存结构：堆（新生代Eden+S0/S1、老年代）、方法区（JDK8后元空间，本地内存）、虚拟机栈、本地方法栈、程序计数器。对象分配优先TLAB，大对象直接进老年代，长期存活对象晋升。
-2. GC原理：可达性分析（GC Roots：栈引用、静态变量、常量、JNI引用）。分代收集：Minor GC复制算法，Full GC标记-清除/整理。常见收集器：CMS（并发标记清除，碎片、Concurrent Mode Failure）、G1（Region化，可预测停顿，SATB）、ZGC（染色指针+读屏障，亚毫秒停顿）。
+2. GC 原理：从 GC Roots 出发分析可达性。G1 按 Region 疏散，停顿目标是软目标。CMS 已在 JDK 14 移除。ZGC 通过屏障和并发重定位降低停顿，JDK 21 引入分代模式，要同时评估 CPU 与内存成本。
 3. 类加载：加载-验证-准备-解析-初始化，双亲委派打破场景（SPI、Tomcat）。
 4. 调优取舍：吞吐量vs停顿时间，堆大小与GC频率，元空间OOM排查。
 
@@ -171,7 +81,7 @@ Spring AI 的核心思想是『把大模型调用当成 Spring 里的一种普�
 1. InnoDB架构：Buffer Pool（LRU改进，分young/old区，防全表扫描污染）、Change Buffer、Log Buffer、自适应哈希。
 2. 索引：B+树，聚簇索引叶子存行数据，二级索引存主键，回表；覆盖索引、最左前缀、索引下推。
 3. 事务与日志：redo log（WAL，物理日志，循环写，crash-safe）、undo log（逻辑日志，MVCC+回滚）、binlog（Server层，逻辑日志，主从复制）。两阶段提交：prepare redo -> write binlog -> commit redo，保证主从一致。
-4. 隔离级别：读未提交、读已提交（RC）、可重复读（RR，默认，MVCC+间隙锁防幻读）、串行化。MVCC：ReadView + undo版本链，RC每次读生成ReadView，RR事务首次读生成。
+4. InnoDB 默认隔离级别为 RR。普通一致性读通过 Read View 和 undo 版本链读取快照，RC 每次一致性读取得新视图，RR 通常复用首次一致性读建立的视图。锁定范围读则可用 next-key 锁阻止区间插入，混用快照读与当前读可能看到不同结果。
 5. 锁：记录锁、间隙锁、临键锁、插入意向锁，死锁检测。
 
 三、分布式事务
@@ -201,7 +111,7 @@ MySQL: 连接器 -> 分析器 -> 优化器 -> 执行器 -> InnoDB(Buffer Pool + 
 
 ---
 
-## 6. 优先成熟方案，不要盲目追新：企业级落地优先选择Spring AI、LangChain4j等成熟框架，不要自己从零实现核心逻辑？
+## 4. 优先成熟方案，不要盲目追新：企业级落地优先选择Spring AI、LangChain4j等成熟框架，不要自己从零实现核心逻辑？
 
 > 原题 ID：`q2233`
 
@@ -233,7 +143,7 @@ MySQL: 连接器 -> 分析器 -> 优化器 -> 执行器 -> InnoDB(Buffer Pool + 
 
 ---
 
-## 7. java内存泄漏原理？
+## 5. java内存泄漏原理？
 
 > 原题 ID：`q2498`
 
@@ -270,7 +180,7 @@ Java 有垃圾回收，但 GC 判断对象能否回收的标准是“可达性�
 
 ---
 
-## 8. Java 对象头中的 Mark Word 如何表示锁状态？锁实现如何演进？
+## 6. Java 对象头中的 Mark Word 如何表示锁状态？锁实现如何演进？
 
 > 原题 ID：`q2512`
 
@@ -280,50 +190,19 @@ Java 有垃圾回收，但 GC 判断对象能否回收的标准是“可达性�
 
 **回答框架**：
 
-1) 对象头=Mark Word + Klass Pointer，Mark Word 复用存储 hashCode/分代年龄/锁状态/偏向线程；2) 低 2~3 位编码：001 无锁、101 偏向锁、00 轻量级锁、10 重量级锁、11 GC 标记；3) 升级路径：无锁→偏向（首次 CAS 记录线程）→轻量级（撤销偏向、栈上 Lock Record + CAS 自旋）→重量级（自旋失败或竞争激烈，指向 ObjectMonitor 并挂起）；4) 本质是按竞争程度选择同步代价，且单向不可降级。
+按 HotSpot 版本解释对象头、轻量级锁和监视器。
 
 **参考回答**：
 
-Java对象头的Mark Word用最低2~3位标记锁状态，并随锁竞争从无锁→偏向锁→轻量级锁→重量级锁单向升级，本质是用空间换时间、按竞争程度选择同步代价。
+传统 HotSpot 对象头由 Mark Word 和类型信息等构成。Mark Word 的位可复用于身份哈希、GC 年龄和锁状态。常见传统布局低两位 01 表示普通未锁，00 表示轻量级锁相关状态，10 表示关联膨胀的监视器，具体布局与标记位含义要结合版本和锁模式。
 
-一、对象头与Mark Word
-HotSpot中普通对象由对象头、实例数据、对齐填充组成。对象头包含Mark Word和Klass Pointer。32位JVM的Mark Word为32bit，64位为64bit。它复用同一块内存保存不同运行态信息：hashCode、GC分代年龄、锁状态、偏向线程ID、偏向时间戳等。
-
-二、锁状态编码
-以64位为例，Mark Word低3位含义：
-- 001：无锁，同时存hashCode、分代年龄、是否偏向锁标志0；
-- 101：偏向锁，存偏向线程ID、Epoch、分代年龄、偏向标志1；
-- 00：轻量级锁，存指向线程栈中Lock Record的指针；
-- 10：重量级锁，存指向ObjectMonitor的指针；
-- 11：GC标记，用于GC。
-
-三、为什么需要锁升级
-锁的代价不同：偏向锁几乎零开销，轻量级锁用CAS自旋避免阻塞，重量级锁依赖OS互斥量会挂起线程。JVM假设大多数锁不存在竞争或竞争很短，因此先尝试低成本方案，竞争加剧再升级，避免一上来就陷入内核态。
-
-四、升级过程
-1. 无锁→偏向锁：线程首次进入同步块，通过CAS把Mark Word的偏向线程ID改为自己。成功则后续同一线程进入无需CAS。
-2. 偏向锁→轻量级锁：另一线程尝试获取偏向锁时，到达安全点撤销偏向锁，升级为轻量级锁。
-3. 轻量级锁：线程在栈帧中建Lock Record，用CAS把Mark Word指向该记录。失败则自旋重试。
-4. 轻量级锁→重量级锁：自旋超过阈值或竞争线程多，膨胀为ObjectMonitor，未抢到锁的线程进入EntryList阻塞，由OS调度。
-
-五、通俗类比
-- Mark Word像门牌：无锁是空房；
-- 偏向锁是“已租给A”，A进出自由；
-- 轻量级锁是A临时外出，B来试钥匙，试几次不行就等；
-- 重量级锁是排队叫号，没叫到的人去休息室睡觉，由管理员唤醒。
-
-六、适用场景
-- 偏向锁适合单线程反复进入同步块；
-- 轻量级锁适合竞争少、临界区短；
-- 重量级锁适合竞争激烈、临界区长。
-
-JDK 15后偏向锁默认禁用并逐步移除，因为维护成本高、现代应用竞争模式变化。
+旧实现还可能使用偏向锁和指向线程栈锁记录的指针。JDK 15 默认关闭偏向锁。JDK 21 引入新轻量级锁机制，JDK 23 改为默认，结合对象头状态位和线程的锁栈维护持有信息。竞争等情况可使锁膨胀，空闲监视器也可被回收。不能把旧版偏向、轻量、重量描述成所有版本必须经历的单向流程。
 
 **常见追问**：JDK 15 之后为什么默认关闭偏向锁？
 
 ---
 
-## 9. synchronized 与 ReentrantLock 如何比较和选型？
+## 7. synchronized 与 ReentrantLock 如何比较和选型？
 
 > 原题 ID：`q2514`
 
@@ -345,11 +224,11 @@ ReentrantLock 位于 java.util.concurrent.locks 包，是基于 AQS（AbstractQu
 通俗类比：synchronized 像酒店房卡自动续住，你进房间（加锁）后系统自动记录，出门（代码块结束）自动退房；ReentrantLock 像手动门禁，你刷卡进门后必须自己记得刷卡出门，忘了就会一直占着房间，别人进不来。
 
 二、与 synchronized 的核心对比
-1. 实现层面：synchronized 是 JVM 内置关键字，由 monitorenter/monitorexit 字节码和对象头 Mark Word 实现，JVM 会做锁升级（偏向锁→轻量级锁→重量级锁）；ReentrantLock 是 JDK 层面的 API，基于 AQS 的 CAS + CLH 队列实现。
-2. 释放方式：synchronized 自动释放（异常也会释放）；ReentrantLock 必须在 finally 中 unlock()，否则死锁。
+1. 实现层面：synchronized 块使用 monitorenter/monitorexit，同步方法通过 ACC_SYNCHRONIZED 标志实现。HotSpot 的具体锁形态随版本变化，JDK 15 起默认禁用偏向锁。ReentrantLock 基于 AQS 的 CAS 和等待队列。
+2. 释放方式：synchronized 自动释放（异常也会释放）；ReentrantLock 必须在 finally 中 unlock()，否则锁可能一直被占用，其他线程长期阻塞。
 3. 可中断：lockInterruptibly() 允许等待锁的线程被中断，synchronized 不行。
 4. 超时：tryLock(long, TimeUnit) 可避免无限等待，synchronized 不行。
-5. 公平性：ReentrantLock 可构造公平锁（new ReentrantLock(true)），按等待顺序获取；synchronized 是非公平的。
+5. 公平性：ReentrantLock 可构造公平锁（new ReentrantLock(true)），有竞争时倾向等待较久者，无参 tryLock 可插队；synchronized 是非公平的。
 6. 条件变量：ReentrantLock 可创建多个 Condition，实现精准唤醒（如生产者消费者按队列空/满分别等待）；synchronized 只有一个 wait/notify 集合。
 7. 性能：JDK6 后 synchronized 优化后两者性能接近，低竞争下 synchronized 更简单；高竞争或需要高级功能时 ReentrantLock 更合适。
 
@@ -361,9 +240,11 @@ ReentrantLock 位于 java.util.concurrent.locks 包，是基于 AQS（AbstractQu
 否则优先用 synchronized，代码更简洁、不易出错。
 
 四、简单例子
+```java
 ReentrantLock lock = new ReentrantLock();
 lock.lock();
 try { /* 临界区 */ } finally { lock.unlock(); }
+```
 
 公平锁：new ReentrantLock(true)；条件变量：Condition notEmpty = lock.newCondition();
 
@@ -371,7 +252,7 @@ try { /* 临界区 */ } finally { lock.unlock(); }
 
 ---
 
-## 10. 年轻代和老年代分别如何回收？不同 JVM 收集器的算法有什么差异？
+## 8. 年轻代和老年代分别如何回收？不同 JVM 收集器的算法有什么差异？
 
 > 原题 ID：`q2527`
 
@@ -394,7 +275,7 @@ try { /* 临界区 */ } finally { lock.unlock(); }
 
 并发标记用于估算老年代对象存活情况；发生最后保障性的 Full GC 时则可能执行全堆压缩。
 
-Parallel GC 同样采用分代设计，面向吞吐量，并可并行压缩老年代。ZGC 等低延迟收集器的阶段与实现又不同，不能套用同一组“新生代/老年代算法”答案。
+Parallel GC 在停顿中并行复制年轻代存活对象、压缩老年代，偏重吞吐。旧版 CMS 对老年代并发标记清除，可能产生碎片。ZGC 通过染色指针与屏障并发标记和重定位，降低停顿但需要额外资源。JDK 21 引入分代 ZGC，讨论年轻代和老年代前要先确认版本及模式。
 
 因此面试时应先说明 JDK 版本和收集器，再比较吞吐量、停顿、并发开销、堆规模与碎片处理。
 
@@ -406,7 +287,7 @@ Parallel GC 同样采用分代设计，面向吞吐量，并可并行压缩老�
 
 ---
 
-## 11. ThreadLocal 内存泄露问题是怎么导致的？
+## 9. ThreadLocal 内存泄露问题是怎么导致的？
 
 > 原题 ID：`q3393`
 
@@ -420,13 +301,13 @@ Parallel GC 同样采用分代设计，面向吞吐量，并可并行压缩老�
 
 **参考回答**：
 
-ThreadLocal 本身不泄露，泄露的是 ThreadLocalMap 中 key 为 null 的 Entry 所引用的 value，因为线程长期存活导致 value 无法回收。
+长寿命线程的 ThreadLocalMap 可持续强引用 value。即使弱引用 key 被回收，未清理的 Entry 仍可能滞留 value；若 key 一直可达，忘记 remove 还可能让后续任务读到上一任务的数据。
 
 ThreadLocal 为每个线程维护一份独立变量副本，底层是 Thread 内部的 ThreadLocalMap，key 是 ThreadLocal 对象（弱引用），value 是业务值（强引用）。
 
 原理：
 1. 每个 Thread 对象里有一个 threadLocals 字段，类型为 ThreadLocal.ThreadLocalMap。
-2. ThreadLocalMap 的 Entry 继承 WeakReference>，即 key 是弱引用，value 是强引用。
+2. ThreadLocalMap 的 Entry 继承 `WeakReference<ThreadLocal<?>>`，即 key 是弱引用，value 是强引用。
 3. 当外部对 ThreadLocal 的强引用消失后，GC 会回收 key，Entry 的 key 变成 null，但 value 仍被 Entry 强引用。
 4. 如果线程一直存活（如线程池中的核心线程），这个 Entry 和 value 就无法被回收，造成内存泄露。
 
@@ -436,15 +317,13 @@ ThreadLocal 为每个线程维护一份独立变量副本，底层是 Thread 内
 
 正确做法：使用完 ThreadLocal 后必须调用 remove()，尤其在线程池场景。remove 会删除 Entry 并断开 value 强引用。
 
-【同源补充】来自同源题「ThreadLocal 的原理与内存泄漏问题？」
-ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
-每个线程有 ThreadLocalMap，key 是 ThreadLocal 弱引用，value 是线程局部变量。若 ThreadLocal 被回收而线程未结束，value 仍强引用导致泄漏。解决：用完调 remove() 清理。线程池场景尤需注意。
+可在任务边界用 `try { local.set(value); runTask(); } finally { local.remove(); }` 清理，保证异常退出也能释放引用。
 
 **常见追问**：ThreadLocalMap 的 key 为什么设计成弱引用？
 
 ---
 
-## 12. 项目中如何创建线程池，为什么不建议直接使用 Executors？
+## 10. 项目中如何创建线程池，为什么不建议直接使用 Executors？
 
 > 原题 ID：`q3394`
 
@@ -454,36 +333,21 @@ ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
 
 **回答框架**：
 
-1) 用 ThreadPoolExecutor 明确 core/max、队列、拒绝策略、线程工厂；2) 参数按任务类型定：CPU 密集≈核数+1，IO 密集按 QPS×耗时估算并发；3) 队列用有界避免堆积；4) Executors 的风险：newFixedThreadPool/newSingleThreadExecutor 用无界队列可能 OOM，newCachedThreadPool/newScheduledThreadPool 线程数无上限可能耗尽资源。
+按工作负载限制线程、排队和拒绝策略。
 
 **参考回答**：
 
-线程池应通过 ThreadPoolExecutor 手动构造，明确核心/最大线程数、队列、拒绝策略和线程工厂；Executors 的快捷工厂方法会使用无界队列或无限线程，容易导致 OOM 或资源耗尽。
+先判断任务类型、下游并发预算和可接受的排队时间。通过 ThreadPoolExecutor 明确核心与最大线程数、空闲回收时间、队列容量、线程命名和拒绝策略。监控活跃线程、队列等待、任务耗时和拒绝率。
 
-背景：项目里通常会有异步任务、批量 IO、定时任务等场景，需要统一管理线程资源。我们的做法是封装一个 ThreadPoolExecutorFactory，基于 ThreadPoolExecutor 手动创建，并交给 Spring 管理生命周期。
+固定线程池和单线程执行器通常使用无界队列，生产持续快于消费时可能积压大量任务。缓存线程池用直接交接队列并允许极高的线程上限，可能耗尽线程资源。ScheduledThreadPoolExecutor 采用无界延迟队列，通常按核心线程数运行，调高 maximumPoolSize 对它没有实际扩容价值。大量延时或取消任务需控制留存并评估移除策略。
 
-核心参数决策：
-1) corePoolSize / maximumPoolSize：按任务类型区分。CPU 密集型任务设为 CPU 核数 + 1；IO 密集型任务按 QPS、单任务平均耗时和可接受延迟估算，例如 QPS=200、平均耗时 50ms，则并发约 10，再留 2~3 倍余量。
-2) workQueue：使用有界队列，如 ArrayBlockingQueue(200) 或 LinkedBlockingQueue(200)，避免任务无限堆积。
-3) threadFactory：自定义命名，如 order-task-%d，并设置 daemon=false，便于日志排查和优雅停机。
-4) rejectedExecutionHandler：核心业务用 CallerRunsPolicy 做背压，非核心任务用 AbortPolicy 并记录监控，避免拖垮主流程。
-5) allowCoreThreadTimeOut(true) 或合理设置 keepAliveTime，回收空闲线程。
-
-为什么不用 Executors：
-- Executors.newFixedThreadPool 和 newSingleThreadExecutor 使用 LinkedBlockingQueue 无界队列，最大线程数等于核心线程数，任务堆积时不会扩容，最终 OOM。
-- Executors.newCachedThreadPool 使用 SynchronousQueue，最大线程数为 Integer.MAX_VALUE，任务突增时会创建大量线程，导致 CPU 上下文切换和 OOM。
-- Executors.newScheduledThreadPool 的 maximumPoolSize 也是 Integer.MAX_VALUE，同样有风险。
-- 这些工厂方法隐藏了关键参数，无法按业务设置队列长度、拒绝策略和线程命名，不利于监控和故障定位。
-
-实际例子：我们曾用 newFixedThreadPool 处理订单导出，流量高峰时队列堆积几十万任务，内存飙升，后来改为 ThreadPoolExecutor，核心 8、最大 16、队列 500、CallerRunsPolicy，并加监控，问题解决。
-
-复盘：线程池不是越简单越好，必须结合任务特性、下游容量和失败策略来设计；同时要暴露活跃线程数、队列长度、拒绝次数等指标，配合动态调参。
+例如批量导出可采用有界队列，容量不足时返回稍后再试或改为持久化排队。工厂方法可以使用，前提是默认资源策略符合负载。
 
 **常见追问**：拒绝策略你会怎么选？CallerRunsPolicy 有什么副作用？
 
 ---
 
-## 13. 策略模式的应用场景...顺带问了spring三大特性？
+## 11. 策略模式的应用场景...顺带问了spring三大特性？
 
 > 原题 ID：`q3546`
 
@@ -517,8 +381,8 @@ ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
 6. 与 Spring 结合的标准写法：
    - 定义接口 PayStrategy { String channel(); void pay(...); }
    - 每个实现类加 @Component，channel() 返回唯一标识；
-   - 用构造器注入 List 或 Map（Spring 会自动把 beanName 作为 key 注入 Map）；
-   - 初始化时转成 Map，调用时 map.get(channel).pay()，彻底去掉 if/else。
+   - 用构造器注入 `List<PayStrategy>` 或 `Map<String, PayStrategy>`，后者用 bean 名作键。
+   - 使用业务渠道作键时，可遍历列表构建映射并检查重复键。路由时先核对渠道是否存在，再调用相应策略。
 注意：若用自定义 channel() 而非 beanName，需在 @PostConstruct 里手动构建映射，避免 key 冲突。
 7. 与工厂模式的区别：工厂关注「创建哪个对象」，策略关注「用哪种行为」；实际常组合使用（工厂产出策略）。
 
@@ -534,7 +398,7 @@ ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
    - 实现：Spring AOP 基于运行时动态代理（JDK 接口代理 / CGLIB 子类代理），AspectJ 支持编译期/加载期织入；
    - 典型：@Transactional、@Cacheable、自定义注解 + 环绕通知做接口耗时统计。
 3. Bean 管理（生命周期与作用域）：
-   - 生命周期：实例化 → 属性填充 → Aware 回调 → BeanPostProcessor 前置 → @PostConstruct/InitializingBean → 后置处理（AOP 代理常在此生成）→ 使用 → @PreDestroy/DisposableBean 销毁；
+   - 生命周期：实例化 → 属性填充 → Aware 回调 → BeanPostProcessor 前置处理（相应处理器在此调用 @PostConstruct）→ InitializingBean.afterPropertiesSet() → 后置处理（AOP 代理常在此生成）→ 使用 → @PreDestroy/DisposableBean 销毁；
    - 作用域：singleton（默认）、prototype、request、session、application、websocket；
    - 与策略模式的关系：策略实现类通常声明为 singleton，无状态、线程安全；若策略持有可变状态则需 prototype 或改为无状态设计。
 
@@ -544,7 +408,7 @@ ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
 
 ---
 
-## 14. JVM了解吗，有什么组成？
+## 12. JVM了解吗，有什么组成？
 
 > 原题 ID：`q3579`
 
@@ -554,37 +418,21 @@ ThreadLocalMap、弱引用 key、value 泄漏、remove()、线程池
 
 **回答框架**：
 
-1) 类加载子系统：加载-验证-准备-解析-初始化，双亲委派；2) 运行时数据区：线程私有（程序计数器、虚拟机栈、本地方法栈）与线程共享（堆、方法区/元空间），外加直接内存；3) 执行引擎：解释器、JIT（C1/C2）、GC；4) 本地接口与本地方法库：JNI 调用 C/C++。
+区分 JVM 规范运行区与 HotSpot 物理实现。
 
 **参考回答**：
 
-JVM 是运行 Java 字节码的虚拟计算机，主要由类加载子系统、运行时数据区、执行引擎和本地接口/本地方法库四部分组成。
+JVM 加载、验证、链接并初始化类，通过解释器或即时编译执行字节码，并负责自动内存管理等服务。
 
-JVM（Java Virtual Machine）本质是一个抽象计算机，屏蔽操作系统差异，让 Java 字节码“一次编译，到处运行”。
+规范中的共享区域包括堆和方法区，运行时常量池属于方法区的一部分。每线程有程序计数器、虚拟机栈等，具体实现也可能使用本地方法栈。
 
-1) 类加载子系统：负责把 .class 文件加载到内存。流程为加载、验证、准备、解析、初始化；类加载器采用双亲委派模型（Bootstrap → Extension/Platform → Application → 自定义），保证核心类不被篡改。
-
-2) 运行时数据区：
-- 线程私有：程序计数器（当前字节码行号）、虚拟机栈（栈帧：局部变量表、操作数栈、动态链接、返回地址）、本地方法栈。
-- 线程共享：堆（对象实例，分新生代 Eden/Survivor 和老年代）、方法区（JDK8 后由元空间 Metaspace 实现，存类元信息、常量、静态变量）。
-- 直接内存：NIO 的 DirectByteBuffer 使用，不受堆大小限制但受物理内存限制。
-
-3) 执行引擎：解释器逐条解释字节码；JIT 即时编译器（C1/C2）把热点代码编译为机器码；还有垃圾回收器负责自动内存管理。
-
-4) 本地接口与本地方法库：JNI 调用 C/C++ 等本地方法，如 System.currentTimeMillis()、Object.hashCode()。
-
-通俗类比：JVM 像一家餐厅。
-
-- 类加载器是采购员，把食材（class 文件）按规则买进来；
-- 运行时数据区是厨房和仓库（堆放食材、栈放当前做菜步骤）；
-- 执行引擎是厨师，边看菜谱（解释器）边把常做的菜提前练熟（JIT）；
-- 本地接口是外部供应商，需要特殊调料时打电话叫货。
+HotSpot 从 JDK 8 起用本地内存中的 Metaspace 管理大部分类元数据。静态字段的存储与堆中的类镜像相关，字符串对象也在堆上。直接缓冲区可使用堆外内存，其包装对象在堆内。直接内存、线程栈和代码缓存均会影响进程总内存，不能只看 Xmx。
 
 **常见追问**：直接内存算不算 JVM 运行时数据区？为什么容易 OOM？
 
 ---
 
-## 15. JDK 7 与 JDK 8 的 PermGen/Metaspace 和常见 GC 机制有哪些差异？
+## 13. JDK 7 与 JDK 8 的 PermGen/Metaspace 和常见 GC 机制有哪些差异？
 
 > 原题 ID：`q3580`
 
@@ -594,46 +442,19 @@ JVM（Java Virtual Machine）本质是一个抽象计算机，屏蔽操作系统
 
 **回答框架**：
 
-1) JDK7：永久代 PermGen 存类元数据，受 -XX:MaxPermSize 限制，易 OOM: PermGen space；2) JDK8：移除永久代改为本地内存的 Metaspace，由 -XX:MaxMetaspaceSize 控制；3) 字符串常量池 JDK7 已移到堆；4) 回收过程：新生代复制（Minor GC），老年代标记-清除/整理（Major/Full GC），G1 在 JDK9 成为默认。
+对比 HotSpot 永久代、元空间和收集器版本。
 
 **参考回答**：
 
-JDK7 默认 Parallel Scavenge + Parallel Old（分代、吞吐优先），JDK8 默认改为 Parallel 相同但引入 Metaspace 取代 PermGen，且 G1 成为可选/后续默认方向；回收过程仍是新生代复制、老年代标记整理/标记清除。
+JDK 7 的 HotSpot 仍使用 PermGen 存放类元数据等信息，驻留字符串已移到普通堆。JDK 8 移除永久代，主要类元数据转入本地内存的 Metaspace。不要将普通字符串对象或类镜像上的静态字段值都算作元空间。`MaxMetaspaceSize` 可设置上限，类加载器长期被引用可能让元数据持续增长。
 
-先澄清：题目写的是 Go 分类，但问的是 JDK，这里按 JVM 回答。
-
-1) JDK7 与 JDK8 的核心区别
-- 永久代 PermGen -> 元空间 Metaspace：JDK7 中类元数据、字符串常量池（JDK7 已移到堆）、静态变量等放在永久代，受 -XX:MaxPermSize 限制，容易 OOM: PermGen space；JDK8 移除永久代，类元数据放到本地内存的 Metaspace，由 -XX:MaxMetaspaceSize 控制，默认不限，只受物理内存限制。
-- 默认垃圾回收器：JDK7 默认新生代 Parallel Scavenge，老年代 Parallel Old（Server 模式）；JDK8 默认仍是 Parallel Scavenge + Parallel Old，但 G1 在 JDK7 已实验性引入，JDK8 逐步成熟，JDK9 后成为默认。
-- 字符串常量池：JDK7 已从永久代移到堆；JDK8 延续。
-- 其他：JDK8 移除 PermGen 相关参数，新增 Metaspace 参数；CMS 在 JDK8 仍可用但已标记废弃趋势。
-
-2) 具体回收过程（以分代收集为例）
-- 对象优先在 Eden 分配。Eden 满触发 Minor GC：存活对象复制到 Survivor（From/To），年龄 +1，达到阈值（默认 15，-XX:MaxTenuringThreshold）晋升老年代；大对象直接进老年代（-XX:PretenureSizeThreshold）。
-- Survivor 中相同年龄对象总和超过一半，则大于等于该年龄的直接晋升（动态年龄判定）。
-- 老年代满触发 Full GC/Major GC：Parallel Old 用标记-整理，CMS 用标记-清除（并发标记、重新标记、并发清除），会产生碎片。
-- 空间分配担保：Minor GC 前检查老年代最大连续空间是否大于新生代所有对象总和或历次晋升平均大小，不满足则可能直接 Full GC。
-
-3) 代码示例（观察 GC）
-```java
-public class GCDemo {
-  public static void main(String[] args) {
-    for (int i = 0; i < 100000; i++) {
-      byte[] b = new byte[1024 * 100]; // 100KB
-    }
-  }
-}
-```
-运行：`java -Xms20m -Xmx20m -Xmn10m -XX:+PrintGCDetails -XX:SurvivorRatio=8 GCDemo`，JDK7 会看到 ParOldGen/PermGen，JDK8 会看到 ParOldGen/Metaspace。
-
-4) 与 Go 的对比（若面试官追问 Go）
-Go 用并发三色标记 + 混合写屏障，无分代，STW 极短；JVM 分代收集，STW 相对更长。
+常见服务器配置下 JDK 7 和 8 都可采用 Parallel 系列作为默认收集器。年轻代常以复制方式处理存活对象，老年代可用并行整理。CMS 侧重并发回收，G1 按区域管理堆。JDK 9 起服务器级配置默认转向 G1，CMS 于 JDK 9 弃用、JDK 14 移除。实际使用的收集器应以启动日志为准。
 
 **常见追问**：元空间默认不限制大小，会有什么风险？
 
 ---
 
-## 16. Java 中常见的两种同步锁实现是什么？
+## 14. Java 的内置监视器与显式锁怎样获取、释放并处理异常？
 
 > 原题 ID：`q3608`
 
@@ -643,7 +464,7 @@ Go 用并发三色标记 + 混合写屏障，无分代，STW 极短；JVM 分代
 
 **回答框架**：
 
-1) synchronized：JVM 关键字，基于对象监视器 monitor，monitorenter/monitorexit，异常自动释放，JDK6 后有偏向/轻量级锁等优化；2) Lock：JUC 接口，典型实现 ReentrantLock 基于 AQS，需显式 lock/unlock 并放 finally；3) Lock 支持公平锁、可中断 lockInterruptibly、超时 tryLock、多 Condition；4) 简单同步优先 synchronized。
+①对象监视器、实例锁与类锁、自动释放。②Lock 接口与基于 AQS 的 ReentrantLock，显式获取和释放。③可中断、超时、多条件等扩展能力。
 
 **参考回答**：
 
@@ -651,7 +472,7 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 
 两者都能实现互斥同步，但机制和用法不同。
 
-1) synchronized：JVM 内置关键字，基于对象监视器（monitor）实现。修饰实例方法锁当前对象，修饰静态方法锁 Class 对象，修饰代码块锁指定对象。进入时 monitorenter，退出时 monitorexit，异常也会自动释放。JDK 6 后引入偏向锁、轻量级锁、自旋、锁消除、锁粗化等优化，性能大幅提升。
+1) synchronized：JVM 内置关键字，基于对象监视器（monitor）实现。修饰实例方法锁当前对象，修饰静态方法锁 Class 对象，修饰代码块锁指定对象。同步块以 monitorenter 和 monitorexit 进出，同步方法有 ACC_SYNCHRONIZED 标志，异常退出也会释放。偏向锁属于历史优化，HotSpot 从 JDK 15 开始默认禁用。
 
 2) Lock：JUC 包提供的接口，典型实现 ReentrantLock，基于 AQS（AbstractQueuedSynchronizer）实现。需要显式 lock()/unlock()，通常配合 try-finally 保证释放。相比 synchronized 更灵活：支持公平/非公平锁、可中断获取 lockInterruptibly()、超时获取 tryLock(timeout)、多个 Condition 条件队列。
 
@@ -663,7 +484,7 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 
 ---
 
-## 17. Java 后端面试通常如何考察 JVM、并发与集合等基础能力？
+## 15. Java 后端面试通常如何考察 JVM、并发与集合等基础能力？
 
 > 原题 ID：`q3622`
 
@@ -677,7 +498,7 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 
 **参考回答**：
 
-秋招Java后端面试中底层知识（JVM、并发、集合、类加载、GC等）被高频问到，尤其大厂，因为它是区分‘会用API’和‘懂原理’的关键筛子。
+Java 后端面试常从 API 用法追问到底层实现，再用线上故障考察能否据此做判断。
 
 结论：非常经常，且是核心考察项。原因有三：
 1) 供给端：Java候选人极多，CRUD层面人人都会，面试官必须用底层知识拉开区分度；
@@ -685,7 +506,7 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 3) 可验证性：底层知识有明确对错和深度梯度，适合做技术评级。
 
 常见考察范围与典型问法：
-- JVM：内存区域划分、对象创建过程、GC算法与收集器（CMS/G1/ZGC）、GC日志分析、OOM定位；
+- JVM：内存区域划分、对象创建过程、GC算法与收集器（G1、ZGC 及 JDK 14 已移除的 CMS）、GC日志分析、OOM定位；
 - 并发：JMM、volatile/synchronized原理、AQS、CAS、线程池参数与拒绝策略、ThreadLocal内存泄漏；
 - 集合：HashMap扩容与红黑树、ConcurrentHashMap分段/CAS+synchronized演进；
 - 类加载：双亲委派、打破双亲委派（SPI、Tomcat）、热部署；
@@ -693,13 +514,13 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 
 通俗类比：底层知识像‘汽车原理’。会开车（写业务）能上路，但面试官想知道车为什么能跑、爆胎了你会不会修。大厂要的是能修车的人，不只是司机。
 
-适用场景：校招/秋招、大厂/中厂后端、基础架构岗几乎必问；小公司或业务外包岗可能更偏框架使用。回答策略：先给结论，再讲原理，最后落到‘线上问题怎么排查’，形成闭环。
+例如遇到接口延迟升高，可以对齐 GC 停顿、线程栈和线程池队列，判断是内存压力、锁竞争还是下游阻塞。
 
 **常见追问**：你有没有通过底层原理定位过线上问题？具体讲讲。
 
 ---
 
-## 18. Spring AI 在项目中主要用了哪些能力？哪些地方是你自己封装的？
+## 16. Spring AI 在项目中主要用了哪些能力？哪些地方是你自己封装的？
 
 > 原题 ID：`q3990`
 
@@ -713,9 +534,9 @@ Java 中常见的两种同步锁实现是 synchronized 关键字和 java.util.co
 
 **参考回答**：
 
-Spring AI 主要用了 ChatClient 多模型对话、Advisor 拦截、RAG 向量检索、Function Calling 和结构化输出；自封装集中在多模型路由、Prompt 模板治理、RAG 检索后处理、工具注册与可观测性。
+以企业知识库为例，Spring AI 可提供 ChatClient 多模型对话、Advisor 拦截、RAG 向量检索、Function Calling 和结构化输出；自封装集中在多模型路由、Prompt 模板治理、RAG 检索后处理、工具注册与可观测性。
 
-背景：项目是一个企业知识库问答 + 业务操作 Agent，需要接入 OpenAI、通义千问、本地 Ollama 等多模型，并支持流式输出、工具调用和权限隔离。
+假设项目是一个企业知识库问答 + 业务操作 Agent，需要接入 OpenAI、通义千问、本地 Ollama 等多模型，并支持流式输出、工具调用和权限隔离。
 
 Spring AI 原生能力：
 1) ChatClient/ChatModel：统一同步、流式对话接口，屏蔽不同厂商 API 差异。
@@ -733,13 +554,13 @@ Spring AI 原生能力：
 5) 可观测性：记录 token 消耗、首 token 延迟、工具调用链，接入 Micrometer + OpenTelemetry。
 6) 会话记忆：基于 ChatMemory 封装多轮会话隔离与过期清理。
 
-决策与复盘：初期直接用 ChatClient，后期发现多模型切换和 Prompt 散落导致维护困难，于是抽象路由层和 Prompt 中心；RAG 最初只做向量检索，效果差，加入 BM25 混合检索和 rerank 后准确率明显提升。
+当模型切换逻辑分散时，可以抽出路由层统一配置。若向量检索遗漏精确的工单号或产品名，可对比 BM25 混合检索及重排序，用同一标注集评估召回率、答案正确率和额外延迟。
 
 **常见追问**：多模型路由的降级判断依据是什么？
 
 ---
 
-## 19. 常见的垃圾回收算法有哪些？
+## 17. JVM 中标记清除、标记整理和复制算法各有什么取舍？分代收集与它们是什么关系？
 
 > 原题 ID：`q4016`
 
@@ -749,20 +570,23 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 标记-清除：标记存活后清除未标记，简单但有碎片；2) 标记-整理：清除后把存活对象向一端移动，无碎片但开销大；3) 复制算法：内存分两块，存活对象复制到另一块，无碎片、分配快但利用率低，适合新生代；4) 分代收集：新生代复制、老年代标记-整理/清除。
+说明可达性判断，再比较清除、整理和复制，最后说明分代与收集器的关系。
 
 **参考回答**：
 
-1) 标记-清除：标记存活对象后清除未标记对象，会产生内存碎片；
-2) 标记-整理：清除后把存活对象向一端移动，无碎片但开销大；
-3) 复制算法：把内存分两块，存活对象复制到另一块，适合新生代；
-4) 分代收集：新生代用复制（Minor GC），老年代用标记-整理/清除（Major/Full GC）。
+以 JVM 的追踪式垃圾收集为例，先从 GC Roots 出发识别可达对象，再考虑如何回收和组织空间。
+
+- 标记清除回收不可达对象占用的空间，通常无需移动存活对象，但可能留下不连续的空闲区间。
+- 标记整理把存活对象搬到较连续的位置，减少碎片，需要付出搬迁和引用更新成本。
+- 复制或疏散把存活对象复制到目标空间，再整体回收原区域。存活比例低时搬迁成本较小，但需要预留目标空间。
+
+分代依据对象寿命分布组织回收，可以结合以上多种机制。不同收集器的区域划分、并发阶段和停顿行为不同。以 G1 为例，混合回收可以包含一些老年代区域。涉及老年代不代表一定是 Full GC，排查时要看收集器和 GC 日志。
 
 **常见追问**：为什么新生代适合复制算法？
 
 ---
 
-## 20. G1、CMS、ZGC 三种垃圾回收器有什么区别？
+## 18. G1、CMS、ZGC 三种垃圾回收器有什么区别？
 
 > 原题 ID：`q4017`
 
@@ -772,19 +596,21 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) CMS：以最短停顿为目标，并发标记清除，有碎片、对 CPU 敏感、有 Concurrent Mode Failure；2) G1：堆分 Region、可预测停顿模型（MaxGCPauseMillis）、SATB 并发标记、JDK9 后默认，兼顾吞吐与延迟；3) ZGC：染色指针+读屏障，几乎全并发、停顿 < 10ms（亚毫秒级），支持超大堆，适合低延迟大内存。
+1) 目标与工作方式。2) 支持版本。3) 吞吐、停顿、内存的取舍。
 
 **参考回答**：
 
-- CMS 以获取最短停顿为目标，并发标记清除，但会产生碎片、对 CPU 敏感；
-- G1 把堆划分为 Region，可预测停顿模型，兼顾吞吐与延迟，JDK9 后默认；
-- ZGC 是低延迟回收器（停顿 < 10ms），基于染色指针和读屏障，支持超大堆，几乎全并发。
+CMS（Concurrent Mark Sweep）主要对老年代做并发标记和清除，减少停顿，但需要并发 CPU 资源，可能产生碎片或因回收跟不上分配而退化。它已在 JDK 14 中移除，主要用于理解旧系统。
+
+从 JDK 9 起，G1 是 HotSpot 服务端配置的默认收集器。G1 把堆分成 Region，并发标记后选择部分区域做疏散回收，年轻代和混合回收都有停顿。暂停目标用于指导选择，不能视为硬实时承诺。
+
+ZGC 将标记和重定位等大部分工作并发执行，通过染色指针和屏障配合应用访问，面向低尾延迟。实际停顿、吞吐和所需内存余量与版本和负载相关。选型时用真实分配速率和存活集比较 P99 停顿、CPU 及吞吐。
 
 **常见追问**：ZGC 的停顿为什么与堆大小基本无关？
 
 ---
 
-## 21. 对象从创建到可以被 GC 的过程是怎样的？
+## 19. 对象从创建到可以被 GC 的过程是怎样的？
 
 > 原题 ID：`q4018`
 
@@ -794,21 +620,21 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 类加载检查；2) 分配内存（指针碰撞或空闲列表，TLAB 优先）；3) 初始化零值；4) 设置对象头（Mark Word + 类型指针）；5) 执行构造函数；6) 存活判定用可达性分析（GC Roots 引用链），不可达对象经过 finalize 最多一次后回收。
+1) 类与实例初始化。2) 典型分配。3) 根可达性。4) 区分回收与关闭。
 
 **参考回答**：
 
-1) 类加载检查；
-2) 分配内存（指针碰撞或空闲列表）；
-3) 初始化零值；
-4) 设置对象头（Mark Word、类型指针）；
-5) 执行  构造函数。对象存活判定用可达性分析（GC Roots 引用链），经历回收标记、finalize 最多一次后回收。
+执行 new 时先确保相关类满足加载、链接及初始化要求。典型 HotSpot 路径会分配内存，可优先使用线程本地分配缓冲区，设置对象头并保证实例字段有默认值，再执行构造过程，包括父类构造、实例初始化和构造器逻辑。具体分配可被 JIT 优化。
+
+GC 从活动线程中的有效引用、静态引用和 JNI 引用等根出发判断可达性。对象即使互相循环引用，只要不再从根可达，也可能被回收。软、弱等特殊引用有各自的处理规则。
+
+满足收集条件不代表立即释放。finalize 已被弃用并计划移除，不能作为必经步骤或及时清理的保证。文件、连接等资源应使用显式关闭或 try-with-resources。
 
 **常见追问**：finalize 为什么被废弃？现在用什么替代？
 
 ---
 
-## 22. 什么是双亲委派模型？为什么需要它？
+## 20. 什么是双亲委派模型？为什么需要它？
 
 > 原题 ID：`q4019`
 
@@ -818,17 +644,21 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 收到加载请求先委派父加载器，父加载器无法完成才自己加载；2) 层级自顶向下：Bootstrap→Extension/Platform→Application→自定义；3) 好处：避免类重复加载、防止核心类库被篡改（沙箱安全）；4) 打破场景：SPI（线程上下文类加载器）、Tomcat 的 WebApp 隔离、OSGi。
+1) 先查已加载类。2) 向父加载器委派，失败后本地查找。3) 说明版本与类身份边界。
 
 **参考回答**：
 
-类加载器收到加载请求时，先委派父加载器加载，父加载器无法完成才自己加载。自顶向下：Bootstrap→Extension→Application。好处：避免类重复加载、防止核心 API 被篡改（如自定义 java.lang.String 不会被加载）。
+默认 ClassLoader.loadClass 会先检查该加载器是否已加载目标类，再委派父加载器。没有父加载器时尝试引导加载器。父链找不到类时才调用自己的 findClass，必要时再解析。
+
+传统层级包含引导、扩展和应用类加载器。JDK 9 起内置层级改为引导、平台和应用类加载器。沿父链复用共享 API 能减少重复定义并保持类型一致。
+
+类身份由二进制类名和定义它的类加载器共同决定。不同加载器可以隔离同名业务类。容器和插件框架可能对部分业务类采用子优先策略，仍需明确共享接口由谁加载。
 
 **常见追问**：Tomcat 为什么要打破双亲委派？
 
 ---
 
-## 23. Java 中四种引用类型及其区别？ThreadLocal 的弱引用边界是什么？
+## 21. Java 中四种引用类型及其区别？ThreadLocal 的弱引用边界是什么？
 
 > 原题 ID：`q4020`
 
@@ -838,24 +668,24 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 强引用：普通 new，只要有引用链就不回收；2) 软引用：内存不足时回收，适合缓存；3) 弱引用：下次 GC 必回收，如 ThreadLocal 的 key；4) 虚引用：最弱，仅用于跟踪对象被回收（配合 ReferenceQueue），常用于堆外内存清理。
+①强、软、弱、虚引用的可达性与清理。②ThreadLocalMap 弱引用 key、强引用 value。③线程复用时在 finally 中调用 remove。
 
 **参考回答**：
 
 - Java 的强引用会阻止对象被回收；
 - 软引用通常在内存紧张时才会被清理；
-- 弱引用在下一次 GC 后即可失效；
+- 当 GC 判定对象仅为弱可达时，才会清除相应弱引用。
 - 虚引用不能通过引用取得对象，常配合 `ReferenceQueue` 跟踪回收并协调堆外资源。
 
 选择时要考虑缓存命中、可预测性和资源释放，不能把软/弱引用当通用缓存框架。
 
-`ThreadLocalMap` 中弱引用的是 `ThreadLocal` key，value 仍被线程持有的 map 强引用。在线程池中，key 被回收后若不调用 `remove()`，value 可能存活到后续 map 清理或线程结束，因此使用完成应显式 `remove()`，尤其是大对象或敏感上下文。
+`ThreadLocalMap` 中弱引用的是 `ThreadLocal` key，value 仍被线程持有的 map 强引用。在线程池中，若使用结束时不调用 `remove()`，value 可能存活到后续 map 清理或线程结束，因此使用完成应显式 `remove()`，尤其是大对象或敏感上下文。
 
 **常见追问**：为什么在线程池任务中仅依赖 ThreadLocal key 被 GC 不足以防止 value 泄漏？
 
 ---
 
-## 24. Java 中常见 OutOfMemoryError 类型有哪些？如何排查？
+## 22. Java 中常见 OutOfMemoryError 类型有哪些？如何排查？
 
 > 原题 ID：`q4021`
 
@@ -865,7 +695,7 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 类型：堆溢出（对象过多/泄漏）、元空间溢出（类过多、动态代理）、栈溢出（死递归、栈过小）、直接内存溢出（NIO）、GC overhead limit exceeded；2) 排查：-XX:+HeapDumpOnOutOfMemoryError 导出 dump 后用 MAT 看 dominator tree，jstat 看 GC 趋势，jmap/jstack 看内存与线程。
+①按报错区分堆、元空间、直接内存、原生线程和 GC 开销问题。②深递归通常触发 StackOverflowError，与 OutOfMemoryError 区分。③结合 GC 日志、堆转储、线程数量和本地内存定位。
 
 **参考回答**：
 
@@ -879,7 +709,7 @@ Spring AI 原生能力：
 
 ---
 
-## 25. synchronized 的实现与锁优化如何随 JDK 版本变化？
+## 23. synchronized 的实现与锁优化如何随 JDK 版本变化？
 
 > 原题 ID：`q4022`
 
@@ -889,21 +719,19 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 底层是对象头 Mark Word 中的锁状态与 monitor；2) 锁升级：无锁→偏向锁（CAS 记录线程）→轻量级锁（栈上 Lock Record + CAS 自旋）→重量级锁（ObjectMonitor，线程挂起）；3) 编译层面是 monitorenter/monitorexit；4) 还有锁消除、锁粗化等 JIT 优化。
+区分语言语义、字节码和版本化锁优化。
 
 **参考回答**：
 
-`synchronized` 在字节码层对应 `monitorenter`/`monitorexit`，实例锁依赖对象关联的 monitor，JVM 会根据竞争情况采用不同的轻量或重量级实现。JIT 还可能进行锁消除、锁粗化等优化。
+synchronized 在同一监视器上提供互斥和可重入性，解锁与后续成功加锁之间建立可见性关系。同步代码块通常编译为 monitorenter 和 monitorexit，同步方法通过 ACC_SYNCHRONIZED 标志表达。
 
-不要把“无锁→偏向→轻量→重量”的固定升级链当作所有 JDK 的长期事实：偏向锁已在较新的 JDK 中被移除，具体对象头和优化策略随版本、VM 和竞争模式变化。
-
-工程上应先保证临界区正确、避免长时间持锁，再用 JFR/线程栈/压测定位实际竞争。
+HotSpot 的实现可采用轻量级加锁，竞争时可能关联 ObjectMonitor。JIT 还能在条件允许时做锁消除和粗化。JDK 6 时代常见偏向锁优化，JDK 15 起默认关闭偏向锁。JDK 21 提供新的轻量级锁实现，JDK 23 默认采用。对象头和锁栈的使用随实现变化，空闲监视器也可以被回收。性能应按部署 JDK 和实际竞争情况评估。
 
 **常见追问**：为什么讨论 synchronized 时应同时说明 JDK 版本和竞争工作负载？
 
 ---
 
-## 26. volatile 的内存语义是什么？
+## 24. volatile 的内存语义是什么？
 
 > 原题 ID：`q4023`
 
@@ -913,21 +741,21 @@ Spring AI 原生能力：
 
 **回答框架**：
 
-1) 可见性：写立即刷主存、读从主存读；2) 有序性：通过内存屏障禁止特定重排序（写前插 StoreStore、写后插 StoreLoad 等）；3) 不保证原子性，i++ 仍不安全；4) 底层在 x86 上是 lock 前缀指令；5) 典型用途：状态标志位、双重检查锁单例。
+1) volatile 写读建立同步关系。2) 安全发布和单次读写原子性。3) 复合操作竞争。
 
 **参考回答**：
 
-volatile 保证：
+对某个 volatile 字段的写 happens-before 同一字段后续的 volatile 读。写之前的普通操作可通过这条同步关系和程序顺序传递给读线程。编译器和处理器的重排序必须遵守这些语义，具体屏障或指令依赖 JVM 与架构。
 
-1) 可见性——写立即刷主存、读从主存取；
-2) 有序性——通过内存屏障禁止特定重排序；
-3) 不保证原子性。底层是 lock 前缀指令（x86 下）实现。典型用途：状态标志、双重检查单例。
+例如写线程先执行 data = 42，再写 volatile 标志 ready = true。没有其他写入干扰时，读线程读到 ready 为 true 后再读 data，应看到 42。
+
+单次 volatile 读或写具有原子性，但 count++ 包含读、加和写，多个线程仍会丢更新。可用 AtomicInteger.incrementAndGet 或同一把锁完成复合更新。
 
 **常见追问**：为什么双重检查单例里 volatile 是必需的？
 
 ---
 
-## 27. 什么是 happens-before 原则？
+## 25. 什么是 happens-before 原则？
 
 > 原题 ID：`q4024`
 
@@ -937,17 +765,21 @@ volatile 保证：
 
 **回答框架**：
 
-1) 定义：A happens-before B 表示 A 的结果对 B 可见，是判断数据竞争与可见性的规则；2) 常见规则：程序顺序、volatile 写读、锁解锁-加锁、线程 start/join、传递性；3) 意义：把底层内存屏障抽象为可推理的规则，程序员不必直接关心屏障。
+1) 偏序。2) 同步边。3) 用传递性证明可见性。4) 未排序的冲突访问。
 
 **参考回答**：
 
-happens-before 是判断数据竞争的内存可见性规则：若 A happens-before B，则 A 的结果对 B 可见。规则包括：程序顺序、volatile 写读、锁解锁-加锁、线程 start/join、传递性。它避免了程序员直接关心底层内存屏障。
+happens-before 是 Java 内存模型中用于推导可见性与排序约束的偏序关系。它不要求所有动作都按某个全局物理时刻排序。
+
+同一线程的程序顺序、同一监视器的解锁与后续加锁、同一 volatile 字段的写与后续读，都能建立关系。调用 start 先于新线程中的动作，线程中的动作先于其他线程成功检测到其终止，例如 join 确认线程结束。
+
+这些关系可传递。若线程 A 先设置普通字段再释放锁，B 随后获得同一把锁再读，就可推导出可见性。两个线程访问同一变量、至少一方写入且彼此没有 happens-before 排序时，会形成数据竞争。
 
 **常见追问**：happens-before 和时间上的先后是同一回事吗？
 
 ---
 
-## 28. 字符串常量池在 JDK 中是如何演进的？
+## 26. 字符串常量池在 JDK 中是如何演进的？
 
 > 原题 ID：`q4025`
 
@@ -957,21 +789,21 @@ happens-before 是判断数据竞争的内存可见性规则：若 A happens-bef
 
 **回答框架**：
 
-1) JDK6 及之前常量池在永久代；2) JDK7 移到堆中；3) JDK8 永久代被元空间取代，常量池仍在堆；4) String.intern() 入池，已有则返回已有引用；5) 演进目的是降低永久代 OOM 风险、便于 GC。
+1) intern 的规范引用。2) HotSpot 的位置变化。3) 区分类元数据。
 
 **参考回答**：
 
-- JDK6 及之前字符串常量池在永久代；
-- JDK7 移到堆中；
-- JDK8 永久代被元空间取代，常量池仍在堆。
+字符串驻留让内容相等的字符串可以复用一个规范引用。String.intern() 若能找到等值的已驻留字符串，就返回它的引用，否则将当前字符串作为规范对象返回。字符串字面量与常量表达式中的字符串也遵守驻留规则。
 
-String.intern() 会把字符串入池，池中已有则返回已有引用。这样的演进减少了永久代 OOM 风险。
+在 HotSpot 中，JDK 7 将驻留字符串对象从永久代移到普通 Java 堆。JDK 8 移除永久代后，字符串对象仍在堆中。不要将它与每个类或接口的运行时常量池混淆，后者还包含数值常量、符号引用等。
+
+对大量高基数动态字符串调用 intern 可能带来查表、内存和 GC 成本，应基于重复率和分配数据评估。
 
 **常见追问**：大量使用 intern() 会有什么副作用？
 
 ---
 
-## 29. 常用 JVM 调优参数有哪些？
+## 27. 常用 JVM 调优参数有哪些？
 
 > 原题 ID：`q4026`
 
@@ -981,25 +813,22 @@ String.intern() 会把字符串入池，池中已有则返回已有引用。这�
 
 **回答框架**：
 
-1) 堆：-Xms/-Xmx（建议设为相等）、-Xmn/-XX:NewRatio；2) 元空间：-XX:MetaspaceSize/-XX:MaxMetaspaceSize；3) 回收器：-XX:+UseG1GC、-XX:MaxGCPauseMillis；4) 诊断：-XX:+HeapDumpOnOutOfMemoryError、GC 日志；5) 栈：-Xss。调优先看 GC 日志与监控再定策略。
+内存边界、收集器、停顿目标和诊断。
 
 **参考回答**：
 
-- -Xms/-Xmx 设置堆初始/最大；
-- -Xmn 新生代大小；
-- -XX:MetaspaceSize 元空间；
-- -XX:+UseG1GC 选择回收器；
-- -XX:MaxGCPauseMillis 目标停顿；
-- -XX:+HeapDumpOnOutOfMemoryError；
-- -Xss 线程栈大小。
+常用 HotSpot 参数包括以下几组。
 
-调优先看 GC 日志再定策略。
+- `-Xms`、`-Xmx` 控制初始和最大堆，`-Xss` 控制线程栈大小。要为本地内存和线程留预算。
+- `-XX:MetaspaceSize` 影响类元数据首次触发回收的高水位，`-XX:MaxMetaspaceSize` 才是容量上限。`-XX:MaxDirectMemorySize` 约束相关直接缓冲区分配。
+- 可按版本选择 `-XX:+UseG1GC` 等收集器。G1 的 `-XX:MaxGCPauseMillis` 是目标而非硬保证，固定年轻代可能限制自适应调节。
+- JDK 9 起可用 `-Xlog:gc*` 观察 GC，按需要启用 `-XX:+HeapDumpOnOutOfMemoryError`，提前规划转储空间和访问权限。先测基线再逐项调整。
 
 **常见追问**：-Xms 和 -Xmx 不设相等会有什么问题？
 
 ---
 
-## 30. 方法区（元空间）存什么？和永久代区别？
+## 28. 方法区（元空间）存什么？和永久代区别？
 
 > 原题 ID：`q4027`
 
@@ -1009,17 +838,23 @@ String.intern() 会把字符串入池，池中已有则返回已有引用。这�
 
 **回答框架**：
 
-1) 方法区是 JVM 规范中的概念，存类结构、运行时常量池、静态变量等；2) JDK7 及以前由永久代实现（在 JVM 内存内、有固定上限、易 OOM）；3) JDK8 起由元空间实现（本地内存、默认无上限、GC 条件不同）；4) JDK7 已将字符串常量池与静态变量移到堆。
+1) 规范方法区。2) 永久代与元空间。3) 元数据与堆对象。4) 类加载器泄漏。
 
 **参考回答**：
 
-方法区是规范，JDK8 之前实现是永久代（在 JVM 内存、有 GC、易 OOM），之后是元空间（使用本地内存、默认无上限、GC 条件不同）。存类结构、运行时常量池、静态变量（JDK7 后静态变量/常量池移到堆）。
+方法区是 JVM 规范定义的共享运行时区域，保存每个类的结构信息，包括运行时常量池、字段与方法描述、方法代码等。规范不要求采用特定物理内存布局。
+
+早期 HotSpot 使用永久代保存大量类元数据。JDK 8 起移除永久代，类元数据主要使用本地内存中的 Metaspace。类对应的 java.lang.Class 镜像、字符串对象等仍属于 Java 堆中的对象。
+
+元空间受本地内存和 MaxMetaspaceSize 等限制。若不断生成新类或旧类加载器被长生命周期对象持有，相关类无法卸载，可能出现 OutOfMemoryError: Metaspace。排查时应观察已加载类数量和加载器引用链。
+
+每个类的运行时常量池和字符串驻留池应分开理解。HotSpot 从 JDK 7 起将驻留字符串存放在 Java 堆。旧版永久代可用 `-XX:MaxPermSize` 限制，JDK 8 起需看 `-XX:MaxMetaspaceSize` 及进程可用的本地内存。
 
 **常见追问**：元空间也会 OOM 吗？什么场景？
 
 ---
 
-## 31. Java 对象的创建一定在堆上吗？
+## 29. Java 对象的创建一定在堆上吗？
 
 > 原题 ID：`q4028`
 
@@ -1029,17 +864,21 @@ String.intern() 会把字符串入池，池中已有则返回已有引用。这�
 
 **回答框架**：
 
-1) 绝大多数对象仍在堆上分配；2) JIT 做逃逸分析：对象未逃逸出方法时可能做标量替换、栈上分配、同步消除；3) 好处是减少堆分配与 GC 压力；4) 这是「对象不一定在堆上」的优化，但属于实现细节、不可依赖。
+1) JVM 规范中实例和数组的分配来自堆。2) JIT 可以消除不可观察的分配。3) 区分标量替换、锁消除与完整对象栈分配。
 
 **参考回答**：
 
-绝大多数对象在堆上分配，但 JIT 会做逃逸分析：若对象未逃逸出方法，可能标量替换（拆成基本类型）、栈上分配、同步消除，避免堆分配与 GC 压力。这是『对象不一定在堆上』的优化。
+按 JVM 规范的抽象模型，类实例和数组的存储来自堆。局部变量保存的引用与引用指向的对象要区分开。
+
+在实际执行中，HotSpot 的 JIT 可以结合内联和逃逸分析，发现某个对象的身份无需被外部观察。例如创建 Point(x, y) 后仅计算 x+y，编译器可能直接使用两个标量，整个对象分配都被消除。标量可能留在寄存器或栈槽里。对于没有共享的对象，相关同步也可能被消除。
+
+未逃逸只是优化的有利条件，不保证发生优化，也不能据此断言 HotSpot 一定把完整对象分配到栈上。解释执行、不同编译层级与代码形态都可能改变实际分配行为。
 
 **常见追问**：逃逸分析的优化为什么不能作为编程假设？
 
 ---
 
-## 32. 哪些条件会触发特定 JVM 收集器的 Full GC 或降级路径？如何诊断？
+## 30. 哪些条件会触发特定 JVM 收集器的 Full GC 或降级路径？如何诊断？
 
 > 原题 ID：`q4029`
 
@@ -1049,19 +888,19 @@ String.intern() 会把字符串入池，池中已有则返回已有引用。这�
 
 **回答框架**：
 
-1) 老年代空间不足；2) 元空间不足；3) 显式 System.gc()（建议禁用以避免）；4) 新生代晋升平均大小大于老年代剩余空间（分配担保失败）；5) CMS 并发模式失败；6) G1 的 Mixed GC 失败。Full GC 停顿长，应通过调参和减少对象提升来规避。
+按收集器区分完整回收与退化路径。
 
 **参考回答**：
 
-Full GC 或退化回收的触发条件与收集器密切相关：老年代/元空间压力、显式 `System.gc()`、晋升失败、分配失败等都可能参与；CMS 的 concurrent mode failure、G1 的 evacuation failure 或其他退化路径也有各自条件。不能把某个收集器的术语套到所有 JVM。
+Parallel 等收集器在老年代分配或晋升无法满足时可能发起 Full GC。G1 若并发回收赶不上分配、疏散空间不足或巨型对象需要的连续区域不足，可能发生疏散失败甚至回退到 Full GC。CMS 的 concurrent mode failure 是旧版收集器概念，CMS 在 JDK 14 已移除。
 
-排查应先确认 JDK、GC 算法、堆/元空间参数和 GC 日志，再查看触发原因、停顿、晋升、存活对象和分配速率。治理可能是修复泄漏、降低对象分配、调整堆/region/并发参数或换收集器，必须基于实际日志验证。
+元空间压力、显式 `System.gc()` 请求也可能触发回收，实际是否完整停顿取决于收集器和参数。ZGC 等并发收集器可能出现分配停顿，不宜套用传统分代 Full GC 的判据。按 GC 日志的原因、前后存活量、晋升、分配速率和类加载数区分容量不足、短期峰值和泄漏。
 
 **常见追问**：为什么看到一次 Full GC 后，第一步应先确认具体收集器和 GC 日志原因？
 
 ---
 
-## 33. 线程池的核心参数与执行流程？
+## 31. 线程池的核心参数与执行流程？
 
 > 原题 ID：`q4031`
 
@@ -1071,17 +910,21 @@ Full GC 或退化回收的触发条件与收集器密切相关：老年代/元�
 
 **回答框架**：
 
-1) 七个参数：corePoolSize、maximumPoolSize、keepAliveTime、unit、workQueue、threadFactory、handler；2) 流程：任务来→核心线程未满则新建→核心满则入队→队满则开非核心线程→达最大则拒绝；3) 拒绝策略有 Abort/Discard/DiscardOldest/CallerRuns；4) 队列类型直接影响行为，建议有界队列。
+列出七个构造参数、提交顺序和四种拒绝策略。
 
 **参考回答**：
 
-参数：corePoolSize 核心线程、maximumPoolSize 最大、keepAliveTime 空闲存活、workQueue 队列、threadFactory、handler 拒绝策略。流程：任务来→核心线程满→入队→队满→开非核心线程→达最大→执行拒绝策略（Abort/Discard/DiscardOldest/CallerRuns）。
+ThreadPoolExecutor 的七个参数为核心线程数 corePoolSize、最大线程数 maximumPoolSize、空闲回收时间 keepAliveTime、时间单位 unit、工作队列 workQueue、线程工厂 threadFactory 和拒绝处理器 handler。
+
+正常运行时，工作线程不足核心数就尝试创建线程，否则优先入队。队列满时继续尝试创建线程至最大值，再失败或线程池已关闭则拒绝。空闲超时默认主要作用于非核心线程，也可配置允许核心线程超时。
+
+AbortPolicy 抛异常，CallerRunsPolicy 在未关闭时由提交线程执行，DiscardPolicy 丢弃任务，DiscardOldestPolicy 在未关闭时移除队首后重试。无界队列会让最大线程数通常难以发挥作用。
 
 **常见追问**：为什么用无界队列时 maximumPoolSize 会失效？
 
 ---
 
-## 34. 常见的线程池拒绝策略有哪些？
+## 32. Java ThreadPoolExecutor 在什么情况下拒绝任务？四种内置拒绝策略如何处理？
 
 > 原题 ID：`q4032`
 
@@ -1091,20 +934,24 @@ Full GC 或退化回收的触发条件与收集器密切相关：老年代/元�
 
 **回答框架**：
 
-1) AbortPolicy：抛 RejectedExecutionException（默认）；2) DiscardPolicy：静默丢弃；3) DiscardOldestPolicy：丢弃队首最老任务后重试提交；4) CallerRunsPolicy：由提交任务的线程自己执行，形成负反馈背压；5) 也可自定义（落库、报警、降级）。
+从拒绝时机讲四个内置策略，再说明丢弃与 Future 的风险。
 
 **参考回答**：
 
-1) AbortPolicy：抛 RejectedExecutionException（默认）；
-2) DiscardPolicy：静默丢弃；
-3) DiscardOldestPolicy：丢弃队首最老任务重试；
-4) CallerRunsPolicy：由提交任务的线程自己执行，起到负反馈限流作用。也可自定义。
+Java ThreadPoolExecutor 关闭后提交任务，或线程和工作队列都无法接收新任务时，会调用拒绝处理器。
+
+- AbortPolicy 是默认策略，抛出 RejectedExecutionException，让提交者感知失败。
+- CallerRunsPolicy 在池尚未关闭时由提交线程执行任务，能形成反压，也可能阻塞事件循环。已经关闭时丢弃任务。
+- DiscardPolicy 直接丢弃当前任务，不主动通知调用者。
+- DiscardOldestPolicy 在尚未关闭时移除工作队列的队首，再尝试提交当前任务，仍可能再次被拒绝。队首由队列排序规则决定，优先队列中未必是最早入队的任务。
+
+若用 submit 得到 Future，静默丢弃又未取消任务可能使等待者一直等下去。关键任务应让失败可见，明确超时、取消、补偿和拒绝指标。
 
 **常见追问**：CallerRunsPolicy 在什么情况下会拖垮调用方？
 
 ---
 
-## 35. AQS（AbstractQueuedSynchronizer）的核心思想？
+## 33. AQS（AbstractQueuedSynchronizer）的核心思想？
 
 > 原题 ID：`q4034`
 
@@ -1114,17 +961,23 @@ Full GC 或退化回收的触发条件与收集器密切相关：老年代/元�
 
 **回答框架**：
 
-1) 用一个 volatile int state 表示同步状态，配合 CAS 修改；2) 一个 CLH 变体的双向队列存放阻塞线程；3) 获取失败入队并 park，释放时 unpark 后继；4) 支持独占（ReentrantLock）与共享（Semaphore/CountDownLatch）两种模式；5) 用模板方法把「是否可获取」留给子类实现。
+1) 子类定义 state 的含义。2) 框架管理等待队列。3) 独占和共享。
 
 **参考回答**：
 
-AQS 用一个 volatile int state 表示同步状态，配一个 CLH 队列存放阻塞线程。获取资源失败入队并 park；释放时 unpark 队首。ReentrantLock（独占）、Semaphore/CountDownLatch（共享）都基于它实现。
+AQS 提供`volatile int state` 同步状态，可用 CAS 更新，并维护 CLH 变体的双向 FIFO 等待队列。子类通过 tryAcquire、tryRelease 或共享版本定义准入规则，框架处理失败后的排队、线程挂起、唤醒、中断和超时。
 
-**常见追问**：为什么 AQS 要把 state 和队列都做成模板方法？
+获取失败的线程可能进入队列并 park。释放使资源可用时，框架通知合适的等待者重新竞争。被唤醒不代表已经获得锁，公平性也由具体获取策略决定。
+
+例如 ReentrantLock 用状态记录重入次数并跟踪独占所有者，Semaphore 表示可用许可数，CountDownLatch 表示剩余计数。后两者使用共享获取机制，但允许通过的条件不同。
+
+在支持独占条件等待的同步器中，ConditionObject 另有条件队列。await 释放锁并等待，signal 将相应节点转入同步队列，线程重新获得锁后才从等待返回。
+
+**常见追问**：公平锁如何在尝试获取资源前判断是否已有更早的等待者？
 
 ---
 
-## 36. ConcurrentHashMap 在 JDK7 和 JDK8 的实现区别？
+## 34. ConcurrentHashMap 在 JDK7 和 JDK8 的实现区别？
 
 > 原题 ID：`q4035`
 
@@ -1134,17 +987,21 @@ AQS 用一个 volatile int state 表示同步状态，配一个 CLH 队列存放
 
 **回答框架**：
 
-1) JDK7：分段锁 Segment（继承 ReentrantLock），默认 16 段，锁粒度到段；2) JDK8：废弃 Segment，改为 Node 数组 + 链表/红黑树；3) 写操作 CAS 初始化 + synchronized 只锁桶头节点；4) 读操作基本无锁（Node 的 val 与 next 用 volatile）；5) 并发度显著提升，且链表过长会树化。
+1) JDK 7 按段协调写。2) JDK 8 按桶协调。3) 冲突与迁移。4) 组合操作原子性。
 
 **参考回答**：
 
-JDK7 用分段锁 Segment（继承 ReentrantLock），默认 16 段减小锁粒度；JDK8 废弃 Segment，用 Node 数组 + 链表/红黑树，写用 CAS + synchronized（只锁桶头节点），读无锁（volatile），并发度更高。
+JDK 7 的 ConcurrentHashMap 将表分为多个 Segment，Segment 继承 ReentrantLock，每段维护自己的桶数组，默认并发级别为 16。写入通常在对应段加锁，不同段可以并行修改。
+
+JDK 8 的主实现改为一张 Node 数组。空桶可用 CAS 安装节点，非空普通桶更新时通常同步在首节点上并复查桶状态。普通 put 向已有 8 个节点的链表追加新键时会尝试树化，表长度小于 64 时优先扩容。扩容时通过转发节点标记已迁移桶，多个线程可协作迁移。
+
+普通 get 通常无需持有写锁。并发能力取决于键分布，热点桶仍会竞争。需要一次性完成“检查再写入”时应使用 putIfAbsent 或 compute 等合适的原子接口。
 
 **常见追问**：JDK8 的 ConcurrentHashMap 扩容时怎么保证并发安全？
 
 ---
 
-## 37. 什么是 CAS？ABA 问题如何解决？
+## 35. 什么是 CAS？ABA 问题如何解决？
 
 > 原题 ID：`q4036`
 
@@ -1154,17 +1011,21 @@ JDK7 用分段锁 Segment（继承 ReentrantLock），默认 16 段减小锁粒�
 
 **回答框架**：
 
-1) CAS 是原子指令：比较内存值与预期值，相等则写入新值；2) 依赖 CPU 的 cmpxchg 与 JNI/Unsafe 实现；3) ABA 问题：值从 A→B→A，CAS 无法察觉中间变化；4) 解决：加版本号（AtomicStampedReference）或用时间戳标记。
+1) 原子条件更新。2) A→B→A 导致误判。3) 原子比较引用和版本。
 
 **参考回答**：
 
-CAS（Compare-And-Swap）是一条原子指令：比较内存值与预期值，相等则更新。ABA 问题是中间值从 A→B→A 导致 CAS 误判。解决：加版本号（AtomicStampedReference）或时间戳。
+CAS 把比较和条件更新合成一个原子操作。若当前值与预期值相等就写入新值，否则报告失败，调用方可重新读取并计算。具体机器指令由平台与运行时决定。
+
+ABA 指线程看到值为 A，暂停期间其他线程把它改为 B 又改回 A，随后 CAS 仍可能成功。若算法依赖“中途从未变化”，例如无锁栈中旧节点被移除又重新插入、其后继关系已变，单比较引用就不够。
+
+可把引用和版本一起保存在 AtomicStampedReference 中，每次修改同时更新版本并在 CAS 时一起检查。需要考虑版本回绕和节点复用。若业务只关心当前值，ABA 未必构成错误。
 
 **常见追问**：除了版本号，还有什么方式能规避 ABA？
 
 ---
 
-## 38. Java 中阻塞队列有哪些？使用场景？
+## 36. Java 中阻塞队列有哪些？使用场景？
 
 > 原题 ID：`q4038`
 
@@ -1174,19 +1035,21 @@ CAS（Compare-And-Swap）是一条原子指令：比较内存值与预期值，�
 
 **回答框架**：
 
-1) ArrayBlockingQueue：有界数组、支持公平；2) LinkedBlockingQueue：链表、默认近似无界（易堆积）；3) SynchronousQueue：不存储、直接交付，用于 CachedThreadPool；4) PriorityBlockingQueue 优先级、DelayQueue 延迟、LinkedTransferQueue 传递；5) 主要用于生产者-消费者解耦与背压。
+比较阻塞队列的结构、容量与适用负载。
 
 **参考回答**：
 
-ArrayBlockingQueue（有界数组）、LinkedBlockingQueue（链表，默认无界）、SynchronousQueue（不存储，直接交付，用于 CachedThreadPool）、PriorityBlockingQueue（优先级）、DelayQueue（延迟）、LinkedTransferQueue。
+ArrayBlockingQueue 是有界数组 FIFO，可用于需要确定积压上限的生产消费模型。LinkedBlockingQueue 用链表，可指定容量，不指定时容量上限极大，应防止积压。
 
-常用于生产者-消费者。
+SynchronousQueue 没有存储槽，生产方与消费方直接交接。PriorityBlockingQueue 按优先级出队，通常无固定容量上限，同优先级不保证 FIFO。DelayQueue 只允许取走已到期元素，适合延时任务，也要限制待处理数量。LinkedBlockingDeque 支持两端操作。
+
+put 和 take 可阻塞，offer 与 poll 可用于立即尝试或有界等待。选择时同时考虑队列满时的背压和取消策略。
 
 **常见追问**：线程池里用无界 LinkedBlockingQueue 有什么隐患？
 
 ---
 
-## 39. CompletableFuture 解决了什么问题？
+## 37. CompletableFuture 解决了什么问题？
 
 > 原题 ID：`q4039`
 
@@ -1196,17 +1059,21 @@ ArrayBlockingQueue（有界数组）、LinkedBlockingQueue（链表，默认无�
 
 **回答框架**：
 
-1) Future 只能阻塞 get，无法组合；2) CompletableFuture 提供 thenApply/thenAccept/thenRun 串联，thenCombine/applyToEither 聚合，allOf/anyOf 编排多任务；3) exceptionally/handle/whenComplete 处理异常；4) 可传入自定义线程池避免占用 ForkJoinPool 公共池。
+说明串联、组合、异常与执行器边界。
 
 **参考回答**：
 
-CompletableFuture 提供声明式异步编排：thenApply/thenAccept/thenRun 串联，thenCombine/applyToEither 聚合，exceptionally/handle 异常处理，支持自定义线程池。相比 Future 只能阻塞 get，它支持回调与组合，适合多任务编排。
+Future 主要表示待完成结果，直接 get 可能阻塞。CompletableFuture 可以把后续计算注册为阶段。thenApply 转换结果，thenCompose 连接返回另一个异步阶段的操作，thenCombine 合并两个结果。
+
+allOf 等所有任务完成，结果为 Void，各自的值需另取。anyOf 随最先完成的任务结束，可能是异常。exceptionally 可提供失败回退，handle 同时处理正常与异常结果，whenComplete 常用于记录状态。
+
+非 Async 回调可能在完成前序任务的线程中运行。Async 版本可显式传执行器，阻塞任务宜隔离线程资源。组合完成或超时不会自动停止所有底层外部操作，仍需设计取消和超时。
 
 **常见追问**：CompletableFuture 用默认线程池会有什么风险？
 
 ---
 
-## 40. volatile 和 synchronized 能互相替代吗？
+## 38. volatile 和 synchronized 能互相替代吗？
 
 > 原题 ID：`q4040`
 
@@ -1216,17 +1083,21 @@ CompletableFuture 提供声明式异步编排：thenApply/thenAccept/thenRun 串
 
 **回答框架**：
 
-1) volatile 保证可见性与有序性，但不保证原子性；2) synchronized 同时保证原子性、可见性、有序性（互斥）；3) i++、check-then-act 这类复合操作必须用锁或原子类；4) 两者不是替代关系，而是互补。
+1) 可见性与互斥。2) 标志位与复合更新。3) 同一监视器的要求。
 
 **参考回答**：
 
-不能。volatile 保证可见性+有序性但不保证原子性（如 i++ 非原子）；synchronized 保证原子性+可见性+有序性（互斥）。单读单写标志位用 volatile 足够；复合操作（i++、check-then-act）必须用锁或原子类。
+volatile 适合发布状态，如单独的停止标志。读写同一 volatile 字段能建立可见性和排序关系，单次读或写是原子的，但两个线程仍可能同时读到相同的旧计数，再分别写回相同的新值。
+
+synchronized 让使用同一监视器的临界区互斥执行，释放和后续获取同一监视器也建立可见性关系。要把余额检查、扣款及流水状态更新作为一组动作，相关访问都应遵守同一同步协议。
+
+若只需更新单个计数，可以用 AtomicInteger.incrementAndGet。给引用加 volatile 也不会自动让引用所指对象内部的多步修改变成原子操作。
 
 **常见追问**：volatile 修饰的 long/double 有什么特别之处？
 
 ---
 
-## 41. Java 线程的状态有哪些？
+## 39. Java 线程的状态有哪些？
 
 > 原题 ID：`q4041`
 
@@ -1236,19 +1107,21 @@ CompletableFuture 提供声明式异步编排：thenApply/thenAccept/thenRun 串
 
 **回答框架**：
 
-1) NEW 新建未启动；2) RUNNABLE 可运行（含就绪与运行）；3) BLOCKED 等监视器锁；4) WAITING 无期限等待（wait/join/park）；5) TIMED_WAITING 带超时等待（sleep/带超时 wait）；6) TERMINATED 结束；7) 注意 BLOCKED 与 WAITING 的阻塞原因不同。
+1) 生命周期。2) 区分监视器竞争、条件等待和超时等待。3) 判断线程转储。
 
 **参考回答**：
 
-Thread.State：NEW、RUNNABLE（含就绪+运行）、BLOCKED（等监视器锁）、WAITING（wait/join/park 无期限）、TIMED_WAITING（sleep/带超时 wait）、TERMINATED。
+Java 的 Thread.State 有六个取值。NEW 是尚未启动，RUNNABLE 包括正在运行和等待调度，TERMINATED 表示执行结束。
 
-注意 BLOCKED 和 WAITING 是不同的阻塞原因。
+BLOCKED 专指等待进入或重新进入 synchronized 监视器。WAITING 是无期限等待，例如 Object.wait()、Thread.join() 或 LockSupport.park()。TIMED_WAITING 表示有时间限制的等待，例如 sleep 或带超时的 wait。
+
+线程被 notify 后仍需重新取得监视器，期间可能从 WAITING 转为 BLOCKED。竞争 ReentrantLock 时若经 park 挂起，常表现为 WAITING。分析现场应结合调用栈，Java 的 RUNNABLE 也不等于一直占用 CPU。
 
 **常见追问**：线程处于 WAITING 状态时 CPU 占用是高还是低？
 
 ---
 
-## 42. 原子类（AtomicInteger 等）的实现原理？
+## 40. 原子类（AtomicInteger 等）的实现原理？
 
 > 原题 ID：`q4042`
 
@@ -1258,19 +1131,21 @@ Thread.State：NEW、RUNNABLE（含就绪+运行）、BLOCKED（等监视器锁�
 
 **回答框架**：
 
-1) 底层用 Unsafe 的 CAS 自旋更新 volatile 变量，如 incrementAndGet 循环 compareAndSet；2) 优点是免锁、高并发；3) 缺点是高竞争下自旋空转、CPU 浪费；4) LongAdder 用分片 Cell 分散热点进一步降竞争，统计求和时再聚合。
+1) 区分 API 原子语义和 JVM 实现。2) 说明原子加与函数更新的差异。3) 解释分片计数的边界。
 
 **参考回答**：
 
-底层用 Unsafe 的 CAS 循环（自旋）更新 volatile 变量。
+AtomicInteger 为单个 int 提供原子读改写。典型 OpenJDK 的 incrementAndGet 可以调用底层原子加操作，再根据返回的旧值得到新值。JIT 可利用平台指令或其他等价机制，不能假定每次都在 Java 代码中手写 CAS 循环。
 
-例如 incrementAndGet 循环 compareAndSet 直到成功。优点是免锁高并发，缺点是高竞争下自旋开销大。LongAdder 用分片 Cell 进一步降低竞争。
+对于 updateAndGet 这类自定义更新，常见做法是读取旧值、计算新值、尝试条件更新，失败则重试。更新函数可能被执行多次，应避免不能重复的副作用。
+
+竞争很高的统计计数可评估 LongAdder，用分散更新降低热点争用。但并发更新时 sum 不保证是原子快照，不能直接用它分配唯一序号。
 
 **常见追问**：LongAdder 为什么比 AtomicLong 更适合高并发计数？
 
 ---
 
-## 43. wait/notify 为什么必须在 synchronized 内调用？
+## 41. wait/notify 为什么必须在 synchronized 内调用？
 
 > 原题 ID：`q4043`
 
@@ -1280,17 +1155,23 @@ Thread.State：NEW、RUNNABLE（含就绪+运行）、BLOCKED（等监视器锁�
 
 **回答框架**：
 
-1) wait/notify 操作的是对象监视器 Monitor，必须先持有该对象锁，否则抛 IllegalMonitorStateException；2) wait 会释放锁并进入等待队列；3) notify 唤醒后线程需重新竞争锁才能继续；4) 因此必须写在 synchronized 块内，通常配合 while 循环判断条件防止虚假唤醒。
+1) 同一对象的监视器。2) 循环检查条件。3) wait 释放并重新获得锁。4) 通知不等于交接。
 
 **参考回答**：
 
-wait/notify 操作的是对象监视器（Monitor），必须在持有该对象锁时调用，否则抛 IllegalMonitorStateException。wait 会释放锁并进入等待队列，notify 唤醒后需重新竞争锁才能继续。
+调用 obj.wait()、obj.notify() 或 obj.notifyAll() 的线程必须持有 obj 的监视器。仅进入另一个对象的 synchronized 块并不够，否则会抛出 IllegalMonitorStateException。
+
+等待方应在 synchronized (obj) 中用 while 检查共享条件，不满足就调用 obj.wait()。它会释放 obj 的监视器并进入等待，但不会释放线程持有的其他对象锁。
+
+通知方也应在同一监视器保护下改变条件并发出通知。notify 选择一个等待者，notifyAll 通知所有等待者，通知本身不会立即释放锁。等待线程重新获取监视器后才能继续，因可能虚假唤醒或条件已被其他线程改变，必须重检条件。
+
+例如 A 在锁外检查到条件不满足，B 随即在锁内更新条件并通知，此时无人等待。若 A 随后获得锁就直接 wait，先前的通知不会为它保留。把检查和 wait 放在同一个同步块中，B 就无法在两者之间插入通知。
 
 **常见追问**：为什么 wait 要用 while 而不是 if 包住？
 
 ---
 
-## 44. Gradle Version Catalog 如何治理大型多模块项目的依赖版本？
+## 42. Gradle Version Catalog 如何治理大型多模块项目的依赖版本？
 
 > 原题 ID：`q1981`
 
@@ -1308,21 +1189,21 @@ wait/notify 操作的是对象监视器（Monitor），必须在持有该对象�
 
 **参考回答**：
 
-大型多模块项目常见的问题是版本散落在各个 build.gradle 里、依赖冲突、升级成本高、不同团队重复声明。Gradle 7.0 之后引入了 Version Catalog，默认文件是 gradle/libs.versions.toml，通过 versions、libraries、bundles、plugins 四段声明，构建脚本里用 libs.xxx 做类型安全访问。
+大型多模块项目常见的问题是版本散落在各个 build.gradle 里、依赖冲突、升级成本高、不同团队重复声明。Gradle 7.0 引入实验性的 Version Catalog，7.4 转为稳定功能，默认文件是 gradle/libs.versions.toml，通过 versions、libraries、bundles、plugins 四段声明，构建脚本里用 libs.xxx 做类型安全访问。
 
-我讲几个核心用法。
+**版本目录的组织方式**
 
-- 第一是版本集中：在 versions 段定义 spring 和 kotlin 的版本号，在 libraries 段通过 version.ref 引用，这样升级一个数字就全项目生效，PR 里也能清晰审阅。
+- 第一是版本集中：在 versions 段定义 spring 和 kotlin 的版本号，在 libraries 段通过 version.ref 引用，这样修改一处就能更新所有引用该版本的声明，PR 里也能清晰审阅。
 - 第二是 bundle 批量引用：比如把 spring-core 和 spring-context 组成 spring bundle，依赖里一行 implementation(libs.bundles.spring) 就能引入一组库。
 - 第三是 BOM 对齐：用 platform(libs.spring.bom) 或者 enforcedPlatform 统一下传递依赖版本，前者可以被覆盖，后者是强制的，这个区别在排查冲突时很关键。
-- 第四是多目录拆分为团队所用：在 settings.gradle.kts 的 dependencyResolutionManagement 里用 from(files(...)) 创建额外的 catalog，比如给测试域单独建 testLibs，实现按域拆分。
-- 第五是冲突解决策略，我一般遵循一个优先级：优先用 platform 或 BOM 对齐，其次用 constraints 声明版本约束，最后才用 resolutionStrategy 强制版本，避免到处写 force 把真实冲突掩盖掉。难点与决策上我讲三点：版本冲突优先用 BOM 对齐；动态版本和 SNAPSHOT 虽然 catalog 支持，但会破坏可复现性，建议 CI 里配合 dependencyLocking 锁定；迁移成本上我建议先建 catalog 再逐模块替换，用脚本扫描硬编码坐标保证编译通过。复盘：集中之后升级一个版本号就全项目生效、PR 可审计，但要注意 IDE 同步、别名命名规范用 kebab-case，以及 catalog 与插件版本耦合时可能出现的循环问题。
+- 第四是按团队或领域拆分目录：在 settings.gradle.kts 的 dependencyResolutionManagement 里用 from(files(...)) 创建额外的 catalog，比如给测试域单独建 testLibs，实现按域拆分。
+- 冲突处理：目录集中管理声明，最终解析版本还受依赖图、平台和约束影响。优先用 BOM 对齐，再补 constraints。通过 dependencyInsight 排查版本来源，必要时启用依赖锁定。迁移可逐模块替换硬编码坐标，并在 CI 对比解析结果。
 
 **常见追问**：platform 和 enforcedPlatform 的差别？什么时候必须用 enforcedPlatform？
 
 ---
 
-## 45. 抽象类和接口的区别？
+## 43. 抽象类和接口的区别？
 
 > 原题 ID：`q3505`
 
@@ -1339,69 +1220,61 @@ wait/notify 操作的是对象监视器（Monitor），必须在持有该对象�
 抽象类和接口都是面向对象中用于抽象、解耦和多态的手段，但设计意图不同。
 
 - 第一，语义与关系：抽象类表示同一类事物的模板，强调 is-a，比如动物是抽象类，猫和狗继承它，共享 name、age 这些状态和 eat 这类通用行为；接口表示一种能力或契约，强调 can-do，比如会飞是接口，鸟、飞机、超人都能实现它，但它们并不属于同一继承体系。
-- 第二，语法限制（以 Java 为例）：继承数量上，类只能 extends 一个抽象类，但可以 implements 多个接口；成员变量上，抽象类可以有普通字段、静态字段和任意访问修饰符，接口的字段默认是 public static final 也就是常量；方法上，抽象类可以同时包含抽象方法和具体方法，接口在 Java 8 之前只能有 public abstract 方法，Java 8 增加了 default 和 static 方法，Java 9 又增加了 private 方法用于抽取内部复用；构造器上，抽象类有构造器供子类 super 调用，接口没有构造器；修饰符上，抽象方法可以是 protected 或 public，接口方法默认是 public。
+- 第二，语法限制（以 Java 为例）：继承数量上，类只能 extends 一个抽象类，但可以 implements 多个接口；成员变量上，抽象类可以有普通字段、静态字段和任意访问修饰符，接口的字段默认是 public static final 也就是常量；方法上，抽象类可以同时包含抽象方法和具体方法，接口在 Java 8 之前只能有 public abstract 方法，Java 8 增加了 default 和 static 方法，Java 9 又增加了 private 方法用于抽取内部复用；构造器上，抽象类有构造器供子类 super 调用，接口没有构造器；修饰符上，抽象类中的抽象方法可为包级可见、protected 或 public，不能是 private。接口的抽象方法隐含 public。
 - 第三，设计选择依据：如果多个子类需要共享状态（字段）和复用通用实现，或者需要定义带构造流程的模板方法，用抽象类更合适；如果只是定义一组能力契约，让不相关的类型都能具备，或者需要多继承行为，用接口更合适。现代设计的倾向是接口优先、组合优于继承：用接口定义契约，用组合或默认方法复用实现，这样耦合更低、更容易测试和替换。另外在 Go 里没有类和继承，只有接口和结构体嵌入，接口是隐式实现的，这实际上把接口的契约作用发挥得更纯粹。
 
 **常见追问**：那 Java 8 的 default 方法会不会让接口和抽象类的界限模糊了？
 
 ---
 
-## 46. 公平锁和非公平锁哪个性能更好？为什么？
+## 44. 公平锁和非公平锁哪个性能更好？为什么？
 
 > 原题 ID：`q3623`
 
 **高频程度**：★★★★★
 
-**考察点**：面试官考察数据库原理与调优：索引结构/B+树、事务隔离与 MVCC、锁与死锁、慢 SQL 优化与执行计划；能否从‘为什么慢’推导到具体改法是关键。
+**考察点**：考察 Java ReentrantLock 的公平策略、获取和释放路径及吞吐与等待延迟的取舍。
 
 **回答框架**：
 
-① 源码层面：ReentrantLock的非公平锁在lock()方法中直接调用compareAndSetState(0,1)尝试获取锁，失败才进入acquire()；公平锁则先检查hasQueuedPredecessors()，确保没有前驱节点
-2. 论文参考：非公平锁的性能优势在《Java并发编程实战》中有详细讨论，也符合操作系统中的锁优化策略（如自旋锁、偏向锁）。
-3. 踩坑：非公平锁可能导致线程饥饿，但实际中由于线程调度和锁持有时间短，饥饿概率较低。另外，公平锁在锁释放时唤醒下一个线程，但该线程可能因为CPU调度延迟而未能及时获取锁，导致锁空闲，进一步降低性能。
-4. 权衡：在需要严格顺序或避免饥饿的场景（如任务调度），公平锁更合适；在追求高吞吐量的场景（如Web服务器），非公平锁更优。
-5. 误以为公平锁性能更好，因为公平锁避免了竞争，实际上竞争减少但上下文切换和唤醒开销更大。
-6. 认为非公平锁一定导致饥饿，实际上在大多数场景下饥饿很少发生，且可以通过tryLock带超时来缓解。
-7. 忽略锁的实现细节，如ReentrantLock默认是非公平锁，而synchronized在JDK1.6后也采用非公平锁策略。
+比较竞争加锁时是否检查排队前驱，再说明共同的释放路径、tryLock 例外及选型。
 
 **参考回答**：
 
-通常非公平锁性能更好，因为它避免了线程唤醒后重新排队和上下文切换的开销，允许新线程直接抢占，提高了吞吐量。在Java中，ReentrantLock支持公平锁和非公平锁。公平锁严格按照FIFO顺序获取锁，非公平锁允许插队。性能差异主要源于：
+Java 的 `ReentrantLock` 默认非公平，可用 `new ReentrantLock(true)` 启用公平策略。在有竞争的短临界区，非公平策略通常有更高吞吐量，公平策略往往使等待时间更稳定。差距取决于负载和调度，不能给出固定倍数。
 
-1. 公平锁：当锁释放时，会唤醒等待队列头部的线程。被唤醒的线程需要从内核态返回到用户态，并重新竞争锁。如果此时有新的线程尝试获取锁，由于公平锁的机制，新线程会直接进入队列等待，不会抢占。但被唤醒的线程可能因为调度延迟未能及时获取锁，导致锁空闲时间增加。
-2. 非公平锁：当锁释放时，会先尝试快速获取锁（CAS），如果成功则直接执行，无需唤醒等待线程。这减少了线程上下文切换和唤醒开销。同时，新来的线程可以直接抢占锁，提高了吞吐量。但可能导致等待队列中的线程饥饿。
+- **加锁**。非公平策略允许新到的线程在锁空闲时直接 CAS 尝试获取，即使已有线程在排队。公平策略在竞争时会考虑是否已有等待者，优先让等待最久的线程获取。当前持有线程仍可以重入。无参 `tryLock()` 即使在公平锁上也允许插队。
+- **解锁**。两种策略共享释放逻辑，持有者递减重入计数，完全释放后由 AQS 按需通知队列中的等待者。唤醒只使线程有机会继续竞争，实际运行还要等调度。非公平策略下，正在运行的新线程可能先拿到锁，缩短空闲窗口，也可能使早到线程反复等待。
 
-实际测试表明，非公平锁的吞吐量通常比公平锁高一个数量级。
+吞吐优先可先评估非公平锁。需要抑制长期等待时可评估公平锁，同时测吞吐和尾部等待延迟。锁的公平性不保证线程调度严格按 FIFO 执行。
 
-例如，在高度竞争的场景下，非公平锁的吞吐量可能是公平锁的5-10倍。 但公平锁能保证线程获取锁的顺序，避免饥饿，适用于对公平性有要求的场景。
-
-**常见追问**：高并发下死锁如何排查与避免？ 分库分表后跨分片查询和分布式事务怎么处理？
+**常见追问**：公平 ReentrantLock 的无参 tryLock() 也遵守排队顺序吗？怎样测试吞吐与等待延迟？
 
 ---
 
-## 47. 常用哪些内存分析工具定位内存泄漏和 GC 问题？
+## 45. 常用哪些内存分析工具定位内存泄漏和 GC 问题？
 
 > 原题 ID：`q3397`
 
 **高频程度**：★★★
 
-**考察点**：考察对「用到过内存分析工具吗」的掌握，重点看能否讲清：内存分析工具的核心目标是回答三个问题：内存被谁占了、为什么没释放、GC 为什么频繁或停顿长
+**考察点**：根据内存增长趋势、GC 日志和堆快照定位对象保留链。
 
 **回答框架**：
 
-命令行/JDK 自带：jps 看 Java 进程，jstat 看 GC 频率和各代使用量，jmap 导出堆快照或看直方图，jstack 看线程栈，jcmd 是更现代的聚合入口。；堆快照分析：jhat 已过时，主流是 Eclipse MAT，能看支配树、直方图、Leak Suspects、GC Roots 引用链，快速定位大对象和泄漏点。；可视化/采样：VisualVM、JProfiler、YourKit 可实时看堆、线程、CPU、GC，并支持采样或 instrumentation。；在线诊断：Arthas 的 dashboard、heapdump、memory、profiler，async-profiler 的 alloc 和 wall-clock 模式，适合生产环境低开销排查。；Native/堆外：pmap、gperftools、jemalloc、NMT、ByteBuddy Agent 等，用于 DirectByteBuffer、Netty、JNI 导致的内存问题。；频繁 Full GC 且老年代下不去：先 jstat 确认，再 jmap dump，MAT 找支配对象和 GC Roots。
+①jstat 和 GC 日志确认趋势。②jcmd 获取诊断信息，MAT 查看堆对象和引用链。③结合采样、NMT 和系统内存映射排查堆外问题。
 
 **参考回答**：
 
-用过，内存分析工具用于定位内存泄漏、内存溢出、对象生命周期异常和 GC 压力问题，常见有 jmap/jstat/jhat、MAT、VisualVM、JProfiler、Arthas、async-profiler 等。
+内存分析工具用于定位内存泄漏、内存溢出、对象生命周期异常和 GC 压力问题，常见有 jcmd、jmap、jstat、MAT、VisualVM、JProfiler、Arthas、async-profiler 等。
 
 内存分析工具的核心目标是回答三个问题：内存被谁占了、为什么没释放、GC 为什么频繁或停顿长。 常见工具分几类：
 
 1. 命令行/JDK 自带：jps 看 Java 进程，jstat 看 GC 频率和各代使用量，jmap 导出堆快照或看直方图，jstack 看线程栈，jcmd 是更现代的聚合入口。
-2. 堆快照分析：jhat 已过时，主流是 Eclipse MAT，能看支配树、直方图、Leak Suspects、GC Roots 引用链，快速定位大对象和泄漏点。
+2. 堆快照分析：jhat 在 JDK 9 已移除，主流是 Eclipse MAT，能看支配树、直方图、Leak Suspects、GC Roots 引用链，快速定位大对象和泄漏点。
 3. 可视化/采样：VisualVM、JProfiler、YourKit 可实时看堆、线程、CPU、GC，并支持采样或 instrumentation。
 4. 在线诊断：Arthas 的 dashboard、heapdump、memory、profiler，async-profiler 的 alloc 和 wall-clock 模式，适合生产环境低开销排查。
-5. Native/堆外：pmap、gperftools、jemalloc、NMT、ByteBuddy Agent 等，用于 DirectByteBuffer、Netty、JNI 导致的内存问题。
+5. Native/堆外：启动时启用 NMT，用 `jcmd <pid> VM.native_memory summary` 看 HotSpot 内存分类，结合 pmap 和进程 RSS 判断是否还需排查未被 NMT 覆盖的第三方本地分配。
 
 通俗类比：内存像仓库，对象像货物。
 
@@ -1418,21 +1291,21 @@ wait/notify 操作的是对象监视器（Monitor），必须在持有该对象�
 - OOM: Direct buffer memory：查 Netty、NIO、-XX:MaxDirectMemorySize。
 - 内存缓慢增长：用 async-profiler alloc 采样分配热点，或多次 dump 对比。 回答时最好给出一次真实排查链路：告警 -> jstat 看 GC -> jmap dump -> MAT 支配树 -> 定位到静态 Map/ThreadLocal/缓存未清理 -> 修复并加监控。
 
-**常见追问**：如何避免「只说用过 VisualVM 看内存曲线，讲不出具体排查方法和引用链分析。」？ 「把 jmap dump 当成无成本操作，不知道会 STW，生产大堆可能导致服务卡顿甚至 OOM。」在真实项目中应如何规避？
+**常见追问**：如何利用 MAT 引用链确认泄漏，并控制线上导出大堆快照时的停顿风险？
 
 ---
 
-## 48. 为什么使用 MapStruct？
+## 46. 为什么使用 MapStruct？
 
 > 原题 ID：`q1976`
 
 **高频程度**：★★★
 
-**考察点**：考察对「为什么使用 MapStruct」的掌握，重点看能否讲清：MapStruct 的核心定位是“编译期代码生成器”，而不是运行时框架
+**考察点**：编译期映射代码生成、类型检查和手工维护映射的成本。
 
 **回答框架**：
 
-性能：手写映射最快，但重复劳动多；BeanUtils.copyProperties 这类反射方案在热点路径上慢，且容易因字段名不一致而静默失败。MapStruct 生成的是编译后的字节码，调用开销接近手写代码。；类型安全：字段名、类型不匹配在编译期就报错，而不是运行时才发现。；可维护性：映射规则集中写在 @Mapper 接口里，字段增删改时编译器会提醒你更新映射，避免“漏拷贝”的隐蔽 bug。；可调试：生成的实现类在 target/generated-sources 下可见，出问题可以直接看生成代码。
+①编译期生成实现。②映射规则与类型检查。③嵌套对象及字段差异。④比较手写代码、生成代码和反射的成本。
 
 **参考回答**：
 
@@ -1445,27 +1318,36 @@ MapStruct 的核心定位是“编译期代码生成器”，而不是运行时�
 3. 可维护性：映射规则集中写在 @Mapper 接口里，字段增删改时编译器会提醒你更新映射，避免“漏拷贝”的隐蔽 bug。
 4. 可调试：生成的实现类在 target/generated-sources 下可见，出问题可以直接看生成代码。
 
-通俗类比：MapStruct 像“编译期帮你把两个箱子之间的物品清单翻译成搬运工指令”，而不是运行时派一个机器人去猜每个物品该放哪。 典型用法： @Mapper public interface UserMapper { UserMapper INSTANCE = Mappers.getMapper(UserMapper.class); UserDTO toDto(User user); User toEntity(UserDTO dto); } 编译后会生成 UserMapperImpl，里面逐字段赋值。
+典型用法如下，编译后会生成逐字段赋值的 UserMapperImpl。
 
-对于字段名不同、类型不同、集合映射、嵌套映射，可以用 @Mapping、@Mappings、@MappingTarget、@AfterMapping 等注解定制。
+```java
+@Mapper
+public interface UserMapper {
+    UserMapper INSTANCE = Mappers.getMapper(UserMapper.class);
+    UserDTO toDto(User user);
+    User toEntity(UserDTO dto);
+}
+```
+
+对于字段名不同、类型不同、集合映射、嵌套映射，可以用 可重复的 @Mapping、@MappingTarget、@AfterMapping 等注解定制。
 
 适用场景：DTO/VO/Entity 之间的转换、分层架构中的对象隔离、微服务接口参数转换、需要高性能且字段较多的映射。不适用场景：映射逻辑极其复杂、需要动态字段、或者团队更愿意用运行时反射方案快速原型。
 
-**常见追问**：如何避免「误以为 MapStruct 是运行时反射框架，和 BeanUtils 一样；实际上它是编译期生成代码，运行时没有反射开销。」？ 「以为只要加 @Mapper 就能自动映射所有字段；实际上字段名不同、类型不同、嵌套对象、集合元素类型不同时，需要显式配置，否则可能编译报错或静默忽略。」在真实项目中应如何规避？
+**常见追问**：源字段改名后，如何让编译过程尽早暴露漏映射？
 
 ---
 
-## 49. Entity 与 DTO 应如何安全、高效地映射？
+## 47. Entity 与 DTO 应如何安全、高效地映射？
 
 > 原题 ID：`q1989`
 
 **高频程度**：★★★
 
-**考察点**：考察对「学习如何在追求极致响应速度的场景下，优雅、安全地处理 Entity…」的掌握，重点看能否讲清：核心问题是：Entity 是持久化模型（带 ORM 代理、懒加载、双向关联、可变状态），DTO 是接口契约（稳定、可序列化、按需裁剪）
+**考察点**：映射字段的白名单、空值语义、敏感数据隔离及性能。
 
 **回答框架**：
 
-反例：`BeanUtils.copyProperties(entity, dto)` 在循环里对 1 万条数据映射，反射+字符串匹配，CPU 高且可能触发 lazy。；正例：MapStruct 接口 `UserDto toDto(User entity)`，编译生成 `dto.setName(entity.getName())`；或 `new UserDto(entity.getId(), entity.getName())`。；更极致：查询直接返回 DTO：`@Query("select new com.x.UserDto(u.id,u.name) from User u where ...")`，零 Entity 实例化。
+①编译期生成映射，显式选择字段并防止敏感字段外泄。②用查询投影减少读取和分配。③控制懒加载边界，避免 N+1。④按场景取舍映射方式并验证性能。
 
 **参考回答**：
 
@@ -1488,64 +1370,35 @@ MapStruct 的核心定位是“编译期代码生成器”，而不是运行时�
 - 正例：MapStruct 接口 `UserDto toDto(User entity)`，编译生成 `dto.setName(entity.getName())`；或 `new UserDto(entity.getId(), entity.getName())`。
 - 更极致：查询直接返回 DTO：`@Query("select new com.x.UserDto(u.id,u.name) from User u where ...")`，零 Entity 实例化。
 
-**常见追问**：如何避免「1) 认为“DTO 只是多此一举”，直接返回 Entity，导致懒加载异常、字段泄露、循环引用」？ 「2) 用 BeanUtils/ModelMapper 做热路径映射，忽略反射和临时对象成本」在真实项目中应如何规避？
+**常见追问**：列表查询返回 DTO 时，如何避免懒加载触发 N+1 查询和敏感字段泄露？
 
 ---
 
-## 50. Java/Android 内存泄漏的原理是什么？LeakCanary 如何定位引用链？
+## 48. Java/Android 内存泄漏的原理是什么？LeakCanary 如何定位引用链？
 
 > 原题 ID：`q2499`
 
 **高频程度**：★★★
 
-**考察点**：考察对「内存引用及LeakCanary原理」的掌握，重点看能否讲清：一、内存引用基础 Java/Android 中 GC 判断对象是否存活采用可达性分析：从 GC Roots（栈帧局部变量、静态变量、JNI 引用
+**考察点**：Java 对象可达性与 Android 生命周期泄漏诊断。
 
 **回答框架**：
 
-强引用：普通赋值，只要可达就绝不回收，是内存泄漏的根源。；软引用 SoftReference：内存不足时才回收，适合做缓存。；弱引用 WeakReference：只要发生 GC 就回收，不管内存是否充足。；虚引用 PhantomReference：无法通过它拿到对象，唯一用途是配合 ReferenceQueue 在对象被回收时收到通知。；监听阶段：对 Activity/Fragment 等生命周期对象，在 onDestroy 后创建 KeyedWeakReference（弱引用）并关联 ReferenceQueue。；触发 GC：等待一段时间后，主动调用 Runtime.gc() 并触发一次 GC，然后检查 ReferenceQueue。若弱引用已入队，说明对象已被回收，无泄漏；若仍在队列外，说明对象仍被强引用持有，疑似泄漏。
+弱引用观察、GC 请求和堆引用链诊断。
 
 **参考回答**：
 
-内存引用是对象可达性的判定依据，LeakCanary 通过弱引用+引用队列监听对象是否被回收，未回收则用 Debug.dumpHprofData 抓取堆快照并用 Shark 分析最短引用链，定位内存泄漏。
+Java/Android 中对象在业务生命周期结束后，如果仍从 GC Roots 经强引用链可达，就无法被正常回收。例如长期存在的回调持有已销毁的 Activity。弱引用本身不会阻止目标回收，但也不保证立即清除。
 
-**一、内存引用基础**
+LeakCanary 对预计应被回收的对象建立受监视的弱引用，等待一段时间，检查引用是否已清除。`Runtime.getRuntime().gc()` 或 `System.gc()` 只请求回收，不能保证即时完成。仍被保留的对象达到相应条件后，工具采集堆转储并分析从 GC Roots 到目标的引用路径，标注可疑持有关系。
 
-Java/Android 中 GC 判断对象是否存活采用可达性分析：从 GC Roots（栈帧局部变量、静态变量、JNI 引用、活跃线程等）出发，能走到的对象存活，走不到的可回收。引用类型决定回收时机：
+需结合生命周期判断是否真的泄漏，再针对监听器、任务或缓存释放引用并复测。暂时保留并不等同于永久泄漏。
 
-1. 强引用：普通赋值，只要可达就绝不回收，是内存泄漏的根源。
-2. 软引用 SoftReference：内存不足时才回收，适合做缓存。
-3. 弱引用 WeakReference：只要发生 GC 就回收，不管内存是否充足。
-4. 虚引用 PhantomReference：无法通过它拿到对象，唯一用途是配合 ReferenceQueue 在对象被回收时收到通知。
-
-通俗类比：GC Roots 是“活人名单”，引用链是“人际关系”。
-
-- 只要有人能顺着关系找到你，你就“还活着”；
-- 弱引用像“点头之交”，GC 一“大扫除”就断；
-- 虚引用像“讣告订阅”，人没了才通知你。
-
-**二、LeakCanary**
-
-原理 核心思路：一个对象如果本该被回收，却因为被强引用链意外持有而无法回收，就是泄漏。LeakCanary 用“弱引用 + 引用队列”来检测：
-
-1. 监听阶段：对 Activity/Fragment 等生命周期对象，在 onDestroy 后创建 KeyedWeakReference（弱引用）并关联 ReferenceQueue。
-2. 触发 GC：等待一段时间后，主动调用 Runtime.gc() 并触发一次 GC，然后检查 ReferenceQueue。若弱引用已入队，说明对象已被回收，无泄漏；若仍在队列外，说明对象仍被强引用持有，疑似泄漏。
-3. 抓取快照：确认泄漏后调用 Debug.dumpHprofData() 生成 hprof 堆转储文件。
-4. 分析阶段：用 Shark（LeakCanary 2.x 自研的 hprof 解析库，替代早期 HAHA）解析 hprof，从泄漏对象出发做广度优先搜索，找到到 GC Roots 的最短强引用路径，即“泄漏引用链”。
-5. 报告：输出引用链，指出哪个类/字段持有了本该释放的对象，帮助定位。
-
-**三、适用场景**
-
-开发/测试阶段检测 Activity、Fragment、View、Presenter 等生命周期对象泄漏；不适合线上全量开启，因为 dump hprof 会 STW 卡顿且文件大。
-
-**四、常见泄漏场景**
-
-非静态内部类/匿名类持有 Activity、Handler 延时消息未移除、单例持有 Context、静态集合未清理、监听器未反注册、线程/AsyncTask 未结束等。
-
-**常见追问**：如何避免「误以为弱引用对象一定立即回收：弱引用只是“GC 时回收”，若对象还被强引用链持有，弱引用不会入队，这正是检测依据。」？ 「把 LeakCanary 当成万能：它只能检测“生命周期对象”泄漏，对 Bitmap 过大、内存抖动、非生命周期对象泄漏无能为力。」在真实项目中应如何规避？
+**常见追问**：为什么弱引用暂时未清除不能直接证明发生了永久泄漏？
 
 ---
 
-## 51. Spring 中 Bean 的生命周期是怎样的？循环依赖是如何处理的？
+## 49. Spring 中 Bean 的生命周期是怎样的？循环依赖是如何处理的？
 
 > 原题 ID：`q6858`
 
@@ -1555,48 +1408,15 @@ Java/Android 中 GC 判断对象是否存活采用可达性分析：从 GC Roots
 
 **回答框架**：
 
-1) 核心结论：Bean 生命周期核心经历“实例化 -> 属性填充 -> 初始化（含 AOP 代理）-> 销毁”，循环依赖通过三级缓存提前暴露未完成初始化的早期对象/代理工厂解决；2) 生命周期关键扩展点时序；3) 三级缓存分工与为何不能只用两级；4) 无法解决的循环依赖场景与破解方案。
+校正 Aware 和 BeanPostProcessor 时序及循环依赖限制。
 
 **参考回答**：
 
-**回答：**
+典型 Spring 单例创建过程包括实例化、填充依赖、初始化和最终暴露。BeanNameAware、BeanClassLoaderAware、BeanFactoryAware 等由工厂直接回调。ApplicationContextAware 等通常在初始化前的 BeanPostProcessor 链中由 ApplicationContextAwareProcessor 处理。常见初始化回调依次包括 @PostConstruct、InitializingBean.afterPropertiesSet 和自定义 init 方法。随后执行初始化后处理器，可能返回代理。
 
-Spring 中 Singleton Bean 的生命周期可概括为 **实例化（Instantiation）→ 属性填充（Populate）→ 初始化（Initialization，含 BeanPostProcessor 与 AOP 织入）→ 使用 → 销毁（Destruction）** 五大阶段。
+容器关闭时，受管理的单例通常依次执行 @PreDestroy、DisposableBean.destroy 和自定义销毁方法。原型 Bean 的完整销毁通常由使用方负责。
 
-对于单例字段/Setter 注入导致的**循环依赖**，Spring 在 `DefaultSingletonBeanRegistry` 中通过**三级缓存**机制，将“实例化”与“属性填充”解耦，在 Bean 刚创建完半成品时就通过 `ObjectFactory` 提前暴露引用（必要时提前触发 AOP 代理），从而打破死锁。
-
-**详细展开：**
-
-**一、Spring Bean 完整生命周期核心时序：**
-1. **实例化：** 根据 `BeanDefinition` 通过反射（或工厂方法）调用构造函数创建原始对象（尚未赋值）。
-2. **属性填充（DI）：** 解析 `@Autowired` / `@Resource` 依赖并注入属性（循环依赖在此处触发）。
-3. **Aware 接口回调：** 依次回调 `BeanNameAware`、`BeanClassLoaderAware`、`BeanFactoryAware`、`ApplicationContextAware` 等，注入容器基础设施。
-4. **初始化前处理：** 执行所有 `BeanPostProcessor.postProcessBeforeInitialization()`（如 `@PostConstruct` 由 `CommonAnnotationBeanPostProcessor` 在此阶段触发）。
-5. **初始化执行：** 依次调用 `InitializingBean.afterPropertiesSet()` 和自定义的 `init-method`。
-6. **初始化后处理（AOP 核心时机）：** 执行 `BeanPostProcessor.postProcessAfterInitialization()`，**常规情况下 `AbstractAutoProxyCreator` 在此为 Bean 生成动态代理对象**。
-7. **销毁阶段：** 容器关闭时，依次触发 `@PreDestroy`、`DisposableBean.destroy()` 与自定义 `destroy-method`。
-
-**二、三级缓存解决循环依赖的底层流程（假设 A 依赖 B，B 依赖 A）：**
-Spring 维护三个 Map：
-- **一级缓存 `singletonObjects`：** 存放完全初始化好的成品单例 Bean。
-- **二级缓存 `earlySingletonObjects`：** 存放已实例化但未完成属性填充的早期 Bean（若需 AOP，则是提前生成的代理对象）。
-- **三级缓存 `singletonFactories`：** 存放 `ObjectFactory<?>` 工厂 lambda，用于延迟决定返回原始对象还是提前创建 AOP 代理。
-
-**执行链路：**
-1. A 实例化后，尚未填充属性，先将 `() -> getEarlyBeanReference(A)` 放入**三级缓存**。
-2. A 填充属性 B，触发 B 实例化并把 B 的工厂放入三级缓存；B 填充属性 A 时，依次查一级、二级缓存未命中，命中**三级缓存**中 A 的工厂。
-3. 调用工厂的 `getObject()`（若 A 需要 AOP 代理则此时提前生成代理，否则返回原始 A），将结果**升级放入二级缓存**并删除三级缓存中的 A，返回给 B。
-4. B 完成属性填充与初始化，放入**一级缓存**；随后回到 A 的流程，A 注入成品 B 并完成自身初始化，最终从二级缓存取出（保证代理对象唯一）放入**一级缓存**。
-
-**三、为什么必须有三级缓存，不能只用二级缓存？**
-- **核心原因在于 AOP 代理时机与架构原则：** Spring 坚持在正常无循环依赖时，把 AOP 代理推迟到初始化后的 `postProcessAfterInitialization` 执行。如果只用二级缓存，要么在实例化后就无脑为所有 Bean 提前创建代理（违背生命周期设计），要么不提前代理导致 B 注入的是原始 A 而一级缓存里放的是代理 A（引用不一致）。三级缓存通过 `ObjectFactory` 实现了**“无循环依赖走正常流程、真发生循环依赖时才按需提前生成代理”**；而二级缓存则保证了当 C 也循环依赖 A 时，不会重复调用工厂生成多个不同代理实例。
-
-**加分项：**
-
-- **无法解决的循环依赖场景：** ① **构造器注入循环依赖**（对象连实例化都未完成，无法放入三级缓存）；② **`prototype` 多例 Bean**（Spring 不缓存多例 Bean）；③ `@Async` 标注的方法在早期 Spring 版本中因 `AsyncAnnotationBeanPostProcessor` 不参与 `getEarlyBeanReference` 而报错。
-- **工程破解：** 构造器循环依赖可对其中一方加 `@Lazy`（注入延迟代理），或重构抽离公共服务消除环状依赖（Spring Boot 2.6+ 已默认禁止循环依赖 `allow-circular-references=false`，倒逼架构解耦）。
-
-> **⚠️ 雷区：** 切勿回答“三级缓存是为了提高查找性能”——三级缓存不是多级性能缓存，而是为了**解决“循环依赖 + AOP 动态代理”并存时的代理时机与引用一致性问题**；如果系统中完全没有 AOP 代理，两级缓存就能解决循环依赖。
+允许循环引用时，部分单例的字段或 setter 环可通过提前暴露引用解决。实例化后登记对象工厂，确实需要时取得早期引用并缓存，初始化完成再放入成品单例缓存。后处理器可能提前创建代理，若早期对象与最终代理不一致仍可能失败。构造器相互依赖时两侧都没有可提前暴露的实例。优先拆分依赖，不能假定所有 Spring Boot 配置都允许循环引用。
 
 **常见追问**：为什么 Spring Boot 2.6 开始默认关闭了循环依赖支持？如果在带有 @Async 注解的 Bean 上发生了循环依赖，为什么三级缓存有时依然会抛出 BeanCurrentlyInCreationException？
 
@@ -1604,7 +1424,7 @@ Spring 维护三个 Map：
 
 ---
 
-## 52. 从 Java 8 升级到 Java 17 有哪些重要的语言特性、GC 演进与底层性能优化改进？
+## 50. 从 Java 8 升级到 Java 17 有哪些重要的语言特性、GC 演进与底层性能优化改进？
 
 > 原题 ID：`q6859`
 
@@ -1614,37 +1434,15 @@ Spring 维护三个 Map：
 
 **回答框架**：
 
-1) 核心结论：Java 17 相比 Java 8 在语法表达力、容器感知、低延迟 GC（G1/ZGC）与堆内存效率上实现了代际跃迁；2) 核心语言特性：Record、Sealed Class、Switch 表达式与模式匹配；3) GC 演进：G1 默认化与全并发低延迟 ZGC/Shenandoah；4) JVM 底层优化与升级踩坑（模块化强封装）。
+区分版本里程碑、强封装例外和迁移验证。
 
 **参考回答**：
 
-**回答：**
+从 Java 8 升级至 17，可使用模块系统、局部变量类型推断、switch 表达式、文本块、record、instanceof 模式匹配和 sealed 类等。它们分布在多个版本，迁移前应同步更新编译目标、构建插件和依赖。
 
-从 Java 8 升级到 Java 17（LTS）是企业级后端最具性价比的“免费性能优化”：不仅在语言层面补齐了 **Record、Sealed Classes、Switch 表达式、文本块与 `instanceof` 模式匹配** 等现代语法，更重要的是在 JVM 底层带来了 **Compact Strings（堆内存直降 20%~30%）、默认 G1 GC 持续优化、亚毫秒级 ZGC 转正、容器 Cgroups 资源感知** 以及 JIT 编译器增强，往往仅升级 JDK 就能在无业务代码改动下获得 10%~20% 的吞吐或 P99 延迟改善。
+HotSpot 在 JDK 9 引入紧凑字符串，常见服务器配置默认收集器由 Parallel 转向 G1。CMS 在 JDK 14 移除，JDK 17 可按发行版和平台评估 ZGC 等低停顿方案。JDK 17 中的 ZGC 属于非分代实现。应比较相同资源下的吞吐、尾延迟和堆外开销。
 
-**详细展开：**
-
-**一、核心语言特性演进（提升可读性与类型安全）：**
-1. **Record（不可变数据载体，Java 16 正式）：** 一行代码自动生成 `final` 字段、全参构造、`equals/hashCode/toString`，极大精简 DTO/VO 样板代码。
-2. **Sealed Classes（密封类，Java 17 正式）：** 通过 `sealed ... permits ...` 严格限定允许继承的子类集合，为领域建模和后续穷尽式模式匹配奠定基础。
-3. **Switch 表达式与 `instanceof` 模式匹配：** `switch` 支持箭头语法返回值（无 `break` 穿透隐患）；`if (obj instanceof String s)` 直接完成类型判断与强转绑定。
-4. **Text Blocks（文本块 `"""`）与 `var` 局部变量类型推断：** 彻底消除多行 JSON/SQL 字符串拼接与转义噩梦。
-5. **API 增强：** 集合不可变工厂（`List.of` / `Map.of`）、标准异步 `HttpClient`、更友好的 `Helpful NullPointerExceptions`（精准指出链式调用中哪个变量为 `null`）。
-
-**二、GC 垃圾回收器的代际演进（最大收益项）：**
-1. **默认 GC 变更：** 从 Java 8 的 `Parallel GC`（追求吞吐、STW 长）改为 **`G1 GC`**，且 Java 17 的 G1 支持并行 Full GC、可中止混合回收（Abortable Mixed GC）和自动归还空闲堆内存给 OS，同时彻底移除了 `CMS GC`。
-2. **超低延迟 GC 生产可用（ZGC / Shenandoah）：** **ZGC**（Java 15 转正）基于**着色指针（Colored Pointers）+ 读屏障（Load Barrier）**实现几乎全并发的标记与整理，无论堆是 8GB 还是数 TB，STW 停顿稳定控制在 **1ms~10ms 以内**（且 Java 17 支持弹性归还内存），极大降低微服务与网关的 P99 毛刺。
-
-**三、JVM 底层性能优化与云原生适配：**
-1. **Compact Strings（紧凑字符串，Java 9+）：** `String` 底层由 `char[]`（每字符 2 字节 UTF-16）改为 `byte[] + coder` 标志位；纯 Latin-1（ASCII）字符串内存占用直接**减半**，大幅减轻 GC 压力并提升 CPU Cache 命中率。
-2. **云原生容器感知（Container Awareness）：** Java 8 早期会误读宿主机 CPU 核数与物理内存导致线程池膨胀和 OOMKilled；Java 17 原生精准感知 Docker/K8s 的 **Cgroups v1/v2** 限额，自动合理配置 GC 线程数与堆大小。
-3. **AppCDS 与 JFR 免费开源：** 应用程序类数据共享（AppCDS）加速容器冷启动；低开销生产级性能剖析工具 **JFR（Java Flight Recorder，开销 < 1%）** 完全开源内置，无需付费授权。
-
-**加分项：**
-
-- **生产升级避坑清单（真实实战经验）：** Java 17 落地了 **JPMS 强封装（Strong Encapsulation）**，默认禁止通过反射非法访问 `sun.misc.Unsafe`、`java.base` 等内部 API（如老版本 Kryo、Fastjson、Netty、Lombok），升级时需升级三方库或按需在启动参数显式添加 `--add-opens`；同时 `javax.*`（如 JAXB、Activation）已被移除，需单独引入 Jakarta 依赖。
-
-> **⚠️ 雷区：** 不要把 Java 21 的特性（如虚拟线程 Virtual Threads、分代 ZGC Generational ZGC、Switch 模式匹配正式版）误记成 Java 17 的特性——Java 17 中的 ZGC 还是**非分代 ZGC**，在极高对象分配速率场景下可能因并发回收跟不上分配速度而触发 Allocation Stall，选型时需对比 G1 与 ZGC 的吞吐/延迟压测数据。
+JDK 17 通过 JEP 403 强封装大多数 JDK 内部 API，依赖深反射的框架需升级或迁移。`sun.misc.Unsafe` 等部分关键内部 API 仍有例外，但不适合作为长期稳定契约。上线前还要核对已移除模块、GC 参数和容器资源识别。
 
 **常见追问**：Java 17 中的非分代 ZGC 和 Java 21 的分代 ZGC 在高并发小对象分配场景下表现有何不同？在什么情况下你会选择 G1 而不是 ZGC？
 
@@ -1652,7 +1450,7 @@ Spring 维护三个 Map：
 
 ---
 
-## 53. Java 中 HashMap 的底层数据结构是什么？哈希冲突处理与扩容机制是如何实现的？
+## 51. Java 中 HashMap 的底层数据结构是什么？哈希冲突处理与扩容机制是如何实现的？
 
 > 原题 ID：`q6860`
 
@@ -1662,13 +1460,13 @@ Spring 维护三个 Map：
 
 **回答框架**：
 
-1) 核心结论：JDK 8+ HashMap 采用“数组 + 链表 + 红黑树”结构，通过扰动函数减冲突、2^n 容量位运算寻址与 0.75 负载因子平衡时空；2) 哈希与冲突处理：高16位异或、尾插法与树化条件（8 & 64）；3) 扩容机制：2 倍扩容与 (e.hash & oldCap) 零重算拆分；4) 并发安全与工程实践。
+①数组、链表与红黑树。②扰动函数、null 键和桶定位。③普通 put 的树化与退化条件。④容量翻倍时的链表拆分。⑤并发安全边界。
 
 **参考回答**：
 
 **回答：**
 
-JDK 8 及之后的 `HashMap` 底层采用 **“哈希桶数组（`Node<K,V>[] table`）+ 单向链表 + 红黑树（`TreeNode`）”** 的混合数据结构。它强制数组容量为 **$2^n$**，通过高位异或扰动函数与 `(n - 1) & hash` 位运算实现 $O(1)$ 桶定位；遇到哈希冲突时采用**尾插法**挂入链表，当单个桶链表长度达到 **8** 且数组总容量达到 **64** 时转为红黑树，将极端冲突下的最坏查询复杂度从 $O(N)$ 优化至 **$O(\log N)$**。
+JDK 8 及之后的 `HashMap` 底层采用 **“哈希桶数组（`Node<K,V>[] table`）+ 单向链表 + 红黑树（`TreeNode`）”** 的混合数据结构。它强制数组容量为 **$2^n$**，通过高位异或扰动函数与 `(n - 1) & hash` 位运算实现 $O(1)$ 桶定位；遇到哈希冲突时采用**尾插法**挂入链表，普通 put 向已有 **8** 个节点的链表追加新键 且数组总容量达到 **64** 时转为红黑树，在能按哈希或键比较确定查找方向时将查询复杂度从 $O(N)$ 优化至 **$O(\log N)$**。
 
 **详细展开：**
 
@@ -1678,25 +1476,71 @@ JDK 8 及之后的 `HashMap` 底层采用 **“哈希桶数组（`Node<K,V>[] ta
 
 **二、哈希冲突处理（链表与红黑树动态转换）：**
 1. **冲突插入：** 定位到非空桶后，先比对首节点 `hash` 与 `key`（`==` 或 `equals`），命中则覆盖 value；未命中则遍历链表（JDK 8 改为**尾插法**，解决 JDK 7 头插法在并发扩容时的死循环问题）或红黑树节点。
-2. **树化条件（双门槛）：** 仅当**单桶链表长度 `>= 8`（`TREEIFY_THRESHOLD`）且数组总长度 `>= 64`（`MIN_TREEIFY_CAPACITY`）** 时才执行 `treeifyBin` 转红黑树；若数组长度 `< 64`，优先触发扩容打散冲突而非直接建树。
-3. **退化条件：** 扩容拆分或删除节点导致红黑树节点数 `<= 6`（`UNTREEIFY_THRESHOLD`）时退化回链表。8 与 6 之间留出滞回区间，防止节点在边界反复增删引发频繁树化/退化抖动。
+2. **树化条件（双门槛）：** 普通 put 追加前**单桶链表长度 `>= 8`（`TREEIFY_THRESHOLD`）且数组总长度 `>= 64`（`MIN_TREEIFY_CAPACITY`）** 时才执行 `treeifyBin` 转红黑树；若数组长度 `< 64`，优先触发扩容打散冲突而非直接建树。
+3. **退化条件：** 扩容拆分后某侧节点数 `<= 6`（`UNTREEIFY_THRESHOLD`）时该侧退化回链表。直接删除时还会考虑树形。8 与 6 之间留出滞回区间，防止节点在边界反复增删引发频繁树化/退化抖动。
 
 **三、扩容机制（`resize()`，精妙的高低位拆分）：**
 1. **触发时机：** 首次 `put` 懒初始化默认容量 16；当 `size > capacity * loadFactor`（默认负载因子 **0.75**，在空间利用率与碰撞概率间折中，依据泊松分布桶长达到 8 的概率不到千万分之一）时，按 **2 倍容量**扩容。
 2. **零重算 Rehash 优化：** 由于容量翻倍（$n \to 2n$），元素的新下标只取决于 `hash` 中新增的那 1 个比特位，即判断 **`(e.hash & oldCap) == 0`**：
    - 结果为 `0`：元素留在**原索引位置 `j`**（挂入 `loHead/loTail` 链）；
-   - 结果为 `1`：元素直接移到 **`j + oldCap`** 位置（挂入 `hiHead/hiTail` 链）。
+   - 按位与结果为 `oldCap`（非零）：元素直接移到 **`j + oldCap`** 位置（挂入 `hiHead/hiTail` 链）。
    - 全程无需重新计算 `hashCode`，且保持链表原有相对顺序。
 
 **加分项：**
 
-- **预设初始容量避坑：** 若已知需存 `expectedSize` 个元素，初始化容量不能直接传 `expectedSize`，应设为 `(int)(expectedSize / 0.75f) + 1`（或用 Guava `Maps.newHashMapWithExpectedSize`），避免存到 75% 时触发一次不必要的翻倍扩容。
-- **`HashMap` 非线程安全：** 即使 JDK 8 修复了并发扩容链表成环，多线程并发 `put` 仍会导致**数据覆盖丢失**或 `size` 计数不准；高并发场景必须使用 `ConcurrentHashMap`（JDK 8 起用 `CAS + synchronized 锁单个桶头节点` 替代分段锁）。
+- null 键的哈希为 0，映射到 0 号桶。默认容量 16、负载因子 0.75 时，通常在插入第 13 个不同键后按负载阈值扩容。
 
-> **⚠️ 雷区：** ① 很多人背“链表长度达到 8 就转红黑树”，漏掉了 **`table.length >= 64`** 的前置条件；② 作为 `HashMap` 的 Key，如果重写了 `equals()` 却没重写 `hashCode()`，会导致逻辑相等的两个对象落入不同桶而无法命中；更危险的是把可变对象当 Key 并在放入后修改参与哈希计算的字段，会造成该 Entry 永久“失踪”引发内存泄漏。
+- **预设初始容量：** JDK 19 起可用 `HashMap.newHashMap(expectedSize)` 按预计映射数创建。早期版本可按负载因子估算初始容量并注意整数溢出。
+- **并发访问：** HashMap 并非线程安全，并发修改可能丢失更新。可使用外部同步或 ConcurrentHashMap，后者在 JDK 8 的空桶上可用 CAS，普通非空桶更新时通常同步在首节点上。
+
+> **⚠️ 雷区：** ① 很多人背“链表长度达到 8 就转红黑树”，漏掉了 **`table.length >= 64`** 的前置条件；② 作为 `HashMap` 的 Key，如果重写了 `equals()` 却没重写 `hashCode()`，会导致逻辑相等的两个对象落入不同桶而无法命中；更危险的是把可变对象当 Key 并在放入后修改参与哈希计算的字段，会使该条目难以通过修改后的键定位和删除。
 
 **常见追问**：ConcurrentHashMap 在 JDK 8 中如何支持多线程协助扩容（ForwardingNode 与 transfer 步长分配），以及为什么它不允许 key 或 value 为 null？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a7d2f5c0000000005028d24)
+
+---
+
+## 52. 在必须等待三个线程全部完成后再继续的场景中，如何使用 CountDownLatch、CyclicBarrier 和 Semaphore？
+
+> 原题 ID：`q3609`
+
+**高频程度**：★★★★
+
+**考察点**：考察 CountDownLatch/CyclicBarrier/Semaphore 的语义差异与选型。
+
+**回答框架**：
+
+1) CountDownLatch：一等多的一次性倒计数门闩，最贴合「等三个线程全部完成」；2) CyclicBarrier：多等多的可循环栅栏，适合分阶段协同；3) Semaphore：许可证限流，只能靠 acquire 3 个许可间接实现且语义不贴切。
+
+**参考回答**：
+
+CountDownLatch 是「等别人做完」的一次性倒计数门闩，CyclicBarrier 是「大家到齐再一起走」的可循环栅栏，Semaphore 是「限流许可证」；等待三个线程全部完成应首选 CountDownLatch（或 CyclicBarrier），Semaphore 只能靠 acquire 三个许可来间接实现且语义不贴切。
+
+场景：主线程（或某个协调线程）必须等 3 个工作线程全部执行完才能继续。
+
+1) CountDownLatch（最贴合）
+原理：内部维护一个 AQS 的 state 作为计数器，countDown() 用 CAS 递减，减到 0 时唤醒所有在 await() 上阻塞的线程；计数到 0 后不可重置。
+用法：new CountDownLatch(3)，每个工作线程 finally 里 countDown()，主线程 await()（可带超时 await(5, TimeUnit.SECONDS)）。
+类比：考试交卷，老师等 3 个人都交完才收卷走人；交完的人可以先走，老师只关心「交齐了没」。
+适用：一等多、一次性、主线程汇总结果（如并行拉取三个下游接口后合并）。
+
+2) CyclicBarrier（也可，但语义是「互相等」）
+原理：基于 ReentrantLock + Condition，维护 count 和 generation；每个线程 await() 后 count 减 1，减到 0 时执行 barrierAction（可选），然后唤醒所有线程并重置进入下一代（可循环复用）。
+用法：new CyclicBarrier(3)，三个工作线程各自 await()，谁最后到谁触发放行；主线程若也想被通知，可把参与方设为 4（3 个工作线程 + 主线程），或让主线程也 await。
+类比：旅游团集合，导游（主线程）和 3 个游客都到齐才发车；下次还能再用。
+适用：多轮次、需要所有参与方同步后同时继续（如分阶段并行计算）。
+
+3) Semaphore（不推荐，但能实现）
+原理：AQS 共享模式维护 permits，acquire() 拿许可（无则阻塞），release() 归还。
+用法：new Semaphore(0)，每个工作线程在 finally 中执行一次 release()，主线程 acquire(3) 等三个许可。
+初始没有许可，三个工作线程各交回一个完成信号。主线程拿到三个许可只说明任务已结束，成功与否要另行收集。CyclicBarrier 中还要处理等待线程中断或超时导致其他线程收到 BrokenBarrierException。
+适用：限流、资源池（连接池、并发上限），不是为「等待完成」设计的。
+
+- 选型结论：一次性等待用 CountDownLatch；
+- 需要循环/多阶段同步用 CyclicBarrier；
+- Semaphore 用于控制并发数量而非等待完成。
+
+**常见追问**：CountDownLatch 和 CyclicBarrier 的核心区别是什么？
 
 ---

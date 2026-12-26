@@ -1,6 +1,6 @@
 # AI 平台与集群调度
 
-> 题目数量：**122** ｜ 渲染时间：自动 ｜ 源：authored/ai-platform.jsonl
+> 题目数量：**123** ｜ 渲染时间：自动 ｜ 源：authored/ai-platform.jsonl
 
 ---
 
@@ -25,7 +25,7 @@
 **详细展开：**
 
 - **1. 架构分层与核心链路：**
-  - **接入网关与流式接口：** 统一鉴权、多租户计费、SSE（Server-Sent Events）长连接保活与背压控制；集成**异步/流式内容审核**——输入侧在进推理队列前做轻量级快筛，输出侧采用“滑动窗口异步审核 + 违规即时中断 SSE”，避免逐 Token 同步审核拖垮 TPOT。
+  - **接入网关与流式接口：** 统一鉴权、多租户计费、SSE（Server-Sent Events）长连接保活与背压控制；集成**异步/流式内容审核**——输入侧在进推理队列前做轻量级快筛，输出侧采用“滑动窗口异步审核 + 违规即时中断 SSE”，降低审核开销。已发出的内容不可撤回，需事前阻断时应微缓冲待发内容，审核通过再放行。
   - **模型路由与队列层：** 维护全局 Prefix KV 索引（如 RadixTree/分布式元数据），基于 `Cache-Aware + Load-Aware` 路由将请求发往命中前缀且负载低的实例，无状态接入层配合状态化缓存亲和。
   - **推理引擎层（PD 分离 + Continuous Batching）：** 采用 Chunked Prefill + PagedAttention + PD 分离，Prefill 池吃满高算力卡，Decode 池聚焦高显存带宽与大 Batch；推理节点通过高速 RDMA（RoCE/IB）异步拉取 KV Cache。
 - **2. Prefix KV Cache 复用与保留优先级：**
@@ -44,6 +44,8 @@
 **加分项：**
 
 在千卡以上集群中，网关与推理节点之间必须将**健康检查与摘流粒度细化到“Goodput 健康度”**（不仅看 HTTP 200，还要看单实例最近 10 秒的 P95 TTFT/TPOT 与显存碎片率），实现亚秒级灰色故障隔离。
+
+容量估算还需在目标卡型上按 TTFT、TPOT 的 SLO 标定有效吞吐，并从显存扣除权重、工作区和安全余量后，用峰值在途 Token 数校验 KV 容量。
 
 > **⚠️ 雷区：** 做容量估算时最常犯两个错误：一是只算平均 QPS 不乘峰均比（2.5x~4x），导致晚高峰雪崩；二是把 Prefill 和 Decode Token 简单相加除以“峰值理论算力”，忽略了 Decode 是显存带宽受限且受 SLO 制约，必须按实测 **SLO-constrained 有效吞吐**分别估算 P 池和 D 池。
 
@@ -69,9 +71,9 @@
 
 **回答：**
 
-缓存感知路由（如 NVIDIA Dynamo Smart Router、SGLang Router）的核心思想是：**将具有相同 Prompt 前缀（System Prompt、多轮历史、共享文档）的请求尽量路由到已缓存该前缀 KV 的推理实例**，从而跳过冗余的 Prefill 计算，直接将 TTFT 降低 50%~90%。
+缓存感知路由（如 NVIDIA Dynamo Smart Router、SGLang Router）的核心思想是：**将具有相同 Prompt 前缀（System Prompt、多轮历史、共享文档）的请求尽量路由到已缓存该前缀 KV 的推理实例**，从而跳过冗余的 Prefill 计算，在长前缀命中且 Prefill 占主导时显著降低 TTFT。
 
-但若盲目总是选择“前缀命中率最高”的实例，必然导致**热点倾斜**，反而使 TTFT 和 TBOT（输出 Token 间隔时延）双双恶化，因此必须联合调度 `cache_score` 与 `load_score`。
+但若盲目总是选择“前缀命中率最高”的实例，必然导致**热点倾斜**，反而使 TTFT 和 TBOT（输出 Token 间隔，单次看 ITL、平均看 TPOT）双双恶化，因此必须联合调度 `cache_score` 与 `load_score`。
 
 **详细展开：**
 
@@ -90,6 +92,8 @@
 **加分项：**
 
 在 NVIDIA Dynamo 中，Smart Router 不仅感知 GPU HBM 内的前缀缓存，还能感知挂在共享存储/Host DRAM 中的二三级 KV 缓存，并将“远端 KV 拉取时间”也纳入 Cost 估算，从而在“本机冷算”、“跨机拉取 KV”和“排队等热节点”三者间求得全局最优。
+
+多级缓存的命中价值应扣除远端加载成本，再与排队和活跃解码负载合并。可以对候选代价做温度采样，降低并发请求同时涌向同一节点的风险。
 
 > **⚠️ 雷区：** 切忌用简单的“一致性哈希（Consistent Hashing on Prefix）”替代动态缓存感知路由——一致性哈希完全不感知实例实时负载与 KV 驱逐状态，遇到热点前缀（如热门系统提示词）时 100% 流量会死死打在单台机器上，瞬间打穿单点。
 
@@ -127,14 +131,14 @@ PD 分离（Prefill-Decode Disaggregation，如 DistServe、Splitwise、Mooncake
 - **2. P/D 节点数量与资源配比定量计算：**
 设线上流量平均输入长度为 $L_{\text{in}}$、平均输出长度为 $L_{\text{out}}$、前缀缓存命中率为 $h$（有效需计算输入 $L_{\text{eff}} = (1-h) L_{\text{in}}$）；单 Prefill 实例在 TTFT SLO 下的有效吞吐为 $T_P$（tok/s），单 Decode 实例在 TPOT SLO 下的有效吞吐为 $T_D$（tok/s）。
 
-为保证两侧不互相成为瓶颈，节点数之比满足流量守恒：
+为保证两侧不互相成为瓶颈，先按每实例吞吐求实例数之比，再分别乘每实例卡数得到卡数比例，按节点实际可容纳实例数换算节点数。流量守恒要求：
   $$\frac{N_P}{N_D} = \frac{L_{\text{eff}} / T_P}{L_{\text{out}} / T_D} = \frac{(1-h) L_{\text{in}}}{L_{\text{out}}} \cdot \frac{T_D}{T_P}$$
-  - **典型算例：** RAG/长文总结场景 $L_{\text{in}}=4000, L_{\text{out}}=400, h=0.2$，若 $T_P=32\text{K}, T_D=8\text{K}$，则 $N_P / N_D = (3200/400) \times (8/32) = 2:1$（Prefill 为重）；而推理思考（Reasoning/CoT）场景 $L_{\text{in}}=1000, L_{\text{out}}=4000$，则 $N_P / N_D \approx 1:16$（Decode 占绝对主导）。
+  - **典型算例：** RAG/长文总结场景 $L_{\text{in}}=4000, L_{\text{out}}=400, h=0.2$，若 $T_P=32\text{K}, T_D=8\text{K}$，则 $N_P / N_D = (3200/400) \times (8/32) = 2:1$（Prefill 为重）；而推理思考（Reasoning/CoT）场景（设命中率 $h=0$） $L_{\text{in}}=1000, L_{\text{out}}=4000$，则 $N_P / N_D \approx 1:16$（Decode 占绝对主导）。
   - 线上流量输入输出比随昼夜/业务波动，因此成熟平台会保留少量**弹性混部/可切换角色节点**，按滑动窗口动态微调 P/D 比例。
 - **3. 不同计算卡型的部署性价比评估：**
 核心评估指标是 **SLO 约束下的单位成本吞吐（Goodput per Dollar，或每百万 Token 综合成本 $/1M tokens）**：
   $$\text{UnitCost} = \frac{\text{卡型小时成本（折旧+电费+网络分摊）}}{\text{满足 TTFT/TPOT SLO 的实测有效吞吐} \times 3600}$$
-  - **卡型适配原则：** Prefill 池看重 **FP8/BF16 TFLOPS / 美元**（如 H100/H800、高算力国产卡）；Decode 池看重 **HBM 容量与带宽（GB/s）/ 美元**（如 H20 凭 96GB/141GB 大显存与 4TB/s 带宽，在 Decode 阶段的性价比往往远高于 H800）。通过 **Prefill 用高算力卡 + Decode 用高带宽大显存卡**的异构混配，可将整体 TCO 降低 30%~40%。
+  - **卡型适配原则：** Prefill 池看重 **FP8/BF16 TFLOPS / 美元**（如 H100/H800、高算力国产卡）；Decode 池看重 **HBM 容量与带宽（GB/s）/ 美元**（如 H20 凭 96 GB HBM3 版本的约 4 TB/s 带宽，在 Decode 阶段的性价比往往远高于 H800）。通过 **Prefill 用高算力卡 + Decode 用高带宽大显存卡**的异构混配，可将整体 TCO 降低 30%~40%。
 
 **加分项：**
 
@@ -164,7 +168,7 @@ PD 分离并非在所有场景都正收益：当集群缺乏高速 RDMA（仅靠
 
 **回答：**
 
-大模型推理中吞吐量与延迟的权衡本质上源于 **GPU 的 Roofline 特性与排队论效应**：在 Decode 阶段，增大 Batch Size 可以把一次读取全部模型权重的 HBM 带宽开销摊薄到更多请求上，从而大幅提升系统总吞吐；但同时单步迭代时间（TPOT）会随 Batch 增大而线性爬升，且高利用率下请求排队时间呈指数级恶化，直接拉爆 TTFT 与 P99 尾延迟。
+大模型推理中吞吐量与延迟的权衡本质上源于 **GPU 的 Roofline 特性与排队论效应**：在 Decode 阶段，增大 Batch Size 可以把一次读取全部模型权重的 HBM 带宽开销摊薄到更多请求上，从而大幅提升系统总吞吐；但同时单步迭代时间（TPOT）在小 Batch 时可能变化平缓，KV 读取或算力受限后才可能近似线性增长，且高利用率下请求排队时间非线性上升，直接拉爆 TTFT 与 P99 尾延迟。
 
 **详细展开：**
 
@@ -183,7 +187,7 @@ PD 分离并非在所有场景都正收益：当集群缺乏高速 RDMA（仅靠
 
 **加分项：**
 
-很多线上 P99 尾延迟突增并非平均算力不够，而是 **KV Cache 达到水位上限触发了 Preemption（抢占重算）**。通过设置合理的准入控制与 `max_num_seqs`，将峰值显存控制在 85%~90% 以内，往往只损失 3% 的极限吞吐，却能把 P99 延迟压低 50% 以上。
+很多线上 P99 尾延迟突增并非平均算力不够，而是 **KV Cache 达到水位上限触发了 Preemption（抢占重算）**。通过设置合理的准入控制与 `max_num_seqs`，将峰值显存控制在 85%~90% 以内，具体拐点用阶梯压测确定。若高并发已打满算力，应缩短草稿长度或关闭投机解码。
 
 > **⚠️ 雷区：** 做压测对比时最常见的错误是“只跑固定并发（Closed-loop）看平均延迟”——Closed-loop 会隐藏排队堆积（Coordinated Omission），且平均延迟掩盖 P99 长尾，导致压测报告好看、一上线就超时告警。
 
@@ -216,13 +220,13 @@ PD 分离并非在所有场景都正收益：当集群缺乏高速 RDMA（仅靠
 **详细展开：**
 
 - **1. 集群容错与断点续训闭环：**
-  - **秒级故障检测与精准归因：** 避免单靠 NCCL 30 分钟超时干等；通过带外健康探针（DCGM/Xid 监控）、心跳检测以及集合通信 **Flight Recorder（记录未完成集合通信的 Rank）**，在 10~30 秒内精准定位坏卡/坏节点，防止单点慢卡拖死全集群。
+  - **秒级故障检测与精准归因：** 避免单靠进程组超时（PyTorch 的 NCCL 后端通常默认 10 分钟，框架可覆盖）干等；通过带外健康探针（DCGM/Xid 监控）、心跳检测以及集合通信 **Flight Recorder（记录未完成集合通信的 Rank）**，在 10~30 秒内精准定位坏卡/坏节点，防止单点慢卡拖死全集群。
   - **自动剔除与热备替换（Elastic Training）：** 调度器将故障节点自动 Taint 隔离并送去自动化压测诊断，同时从**热备池（Warm Spare Pool）**秒级拉起健康节点顶替，触发 Rendezvous 重建通信域，无需人工介入。
   - **确定性断点续训（Exact Resume）：** Checkpoint 不仅保存模型参数与优化器状态，还必须原子化保存 **DataLoader 消费位点（Sample/Shard Offset）、全局 Step、LR Scheduler 及各 Rank RNG 随机种子**，确保恢复后数据不重不漏、Loss 曲线平滑无毛刺。
 - **2. 万亿参数异步 Checkpoint 保存（消除训练 Stall）：**
-  - **为什么同步保存不可接受：** 1T 参数模型仅 AdamW 状态就约 **14~16 TB**；直接同步写分布式文件系统（如 Lustre/OSS），即使 50 GB/s 带宽也要阻塞全集群 5 分钟以上。
+  - **为什么同步保存不可接受：** 1T 参数按十进制算，AdamW 的 FP32 双矩占 8 TB，加主权重为 12 TB，再加 BF16 参数为 14 TB，含 BF16 梯度共 16 TB（约 14.55 TiB）。若保存 14 TB 且聚合写带宽 50 GB/s，理想时间约 280 秒。
   - **两阶段异步持久化（如 Torch DCP Async / MegaScale / ByteCheckpoint）：**
-    1. **极速内存快照（GPU $\rightarrow$ Host Pinned RAM）：** 利用 PCIe 高带宽（单机 8 卡聚合 200~400 GB/s），在 `optimizer.step()` 后的空隙，用独立 CUDA Stream 将分片张量异步 `D2H` 拷贝到宿主机锁页内存，**仅需 1~3 秒即可解除 GPU 阻塞**，训练立刻进入下一步。
+    1. **极速内存快照（GPU $\rightarrow$ Host Pinned RAM）：** 利用 PCIe 高带宽（单机 8 卡聚合 200~400 GB/s），在 `optimizer.step()` 后的空隙，用独立 CUDA Stream 将分片张量异步 `D2H` 拷贝到宿主机锁页内存，可并行写出，阻塞时长取决于单卡分片量、有效带宽和主机内存余量。
     2. **后台异步落盘（Host RAM $\rightarrow$ 本地 NVMe $\rightarrow$ 远端对象存储）：** 由独立 I/O 进程/线程在后台将快照分段压缩、合并小文件后异步刷盘，并通过原子 Manifest/Success 标记文件保证一致性，绝不阻塞主训练进程。
   - **去冗余保存（Zero-Redundancy）：** 在 DP 副本间只让 `dp_rank=0` 保存共享权重，ZeRO/FSDP 分片各写各的，避免 N 倍重复写爆存储。
 - **3. Checkpoint 快速加载与恢复优化：**
@@ -241,7 +245,7 @@ PD 分离并非在所有场景都正收益：当集群缺乏高速 RDMA（仅靠
 
 ---
 
-## 6. 大模型推理核心性能指标 TTFT、TPOT、ITL、吞吐（Throughput）和 Goodput 分别如何定义及优化？为什么推理服务压测应使用 Open-loop 而非 Closed-loop？
+## 6. TTFT、TPOT、ITL、吞吐和 Goodput 如何定义与优化？推理压测中开放式与闭环负载分别适合什么场景？
 
 > 原题 ID：`q6676`
 
@@ -251,31 +255,21 @@ PD 分离并非在所有场景都正收益：当集群缺乏高速 RDMA（仅靠
 
 **回答框架**：
 
-1) 核心结论：五个指标分别从首字响应、逐字流畅度、尾抖动、绝对产出和 SLO 有效产出五个维度刻画服务；2) 逐一定义与核心优化方向；3) TPOT 与 ITL 的细微差别；4) Open-loop vs Closed-loop 压测的排队论差异。
+在同一观测边界给出五项定义、N=1 边界和优化方向，再比较固定到达率与固定并发。
 
 **参考回答**：
 
-**回答：**
+设客户端在 t₀ 发出请求，收到 N 个输出 token 的时刻分别为 t₁ 到 tₙ。先约定是否计入隐藏推理 token、网络时间和重试。只有能逐 token 观测时，才能直接使用以下时间戳。
 
-大模型推理服务不能只看传统 Web 的 RT 和 QPS，必须用 **TTFT、TPOT、ITL、Throughput 和 Goodput** 五个指标构成完整画像；其中 **Goodput（满足全部延迟 SLO 约束下的有效吞吐）** 是最贴近真实业务价值的北极星指标。压测必须采用 **Open-loop（开环）** 而非 Closed-loop（闭环），因为真实用户不会等上一个请求返回才发下一个请求，Closed-loop 会人为隐藏队列积压并严重低估尾延迟。
+- **TTFT** 为 t₁−t₀，端到端口径包含排队。优化路由、排队、提示长度、前缀复用和预填充。
+- **ITL** 这里指每一对相邻输出的到达间隔 tᵢ−tᵢ₋₁，关注尾部卡顿。可限制过大的预填充块并排查抢占与流式缓冲。
+- **TPOT** 这里指单请求首 token 后的平均耗时 `(tₙ−t₁)/(N−1)`。N=1 时没有间隔，单独记录为不适用。优化解码的访存、算子和批大小。不同工具也可能把平均间隔称为 ITL，需要说明定义及按请求还是按间隔加权。
+- **吞吐** 在同一测量窗口内统计成功完成的请求数或输出 token 总数除以窗口秒数，分别报告 requests/s 和 output tokens/s。若含输入要标明。连续批处理可能增加吞吐，也可能增大逐 token 延迟。
+- **Goodput** 例如每秒成功且同时满足 TTFT 和 TPOT 目标的请求数。事先规定短输出、超时和失败的处理，另报总到达量与失败率。准入、限流和扩容都应结合目标调节。
 
-**详细展开：**
+开放式负载按预设到达过程发请求，适合观察固定到达率下的队列和过载。闭环负载由固定并发客户端等待上次完成后再发，适合模拟这类用户或比较并发饱和点。服务变慢时闭环会自动降低到达率，容易低估独立到达流量的排队。开放式测试也要核对压测端实际发起速率、漏发和超时。
 
-- **1. 五大核心指标定义与针对性优化：**
-  - **TTFT（Time To First Token，首字延迟）：** 从请求到达至返回第 1 个输出 Token 的时间（排队 + Prefill 计算）。**优化方向：** Prefix Caching、Chunked Prefill、PD 分离、增大 Prefill 节点 TP 度与 FlashAttention。
-  - **TPOT（Time Per Output Token，单请求平均每 Token 生成时间）：** $\text{TPOT} = (T_{\text{end}} - T_{\text{first}}) / (N_{\text{out}} - 1)$，衡量整体生成速度。**优化方向：** FP8/INT4 权重量化（降低 HBM 带宽读取）、投机解码（Speculative Decoding）、CUDA Graph 与控制 Decode Batch 上限。
-  - **ITL（Inter-Token Latency，逐 Token 间隔时延）：** 相邻两个输出 Token 之间的**瞬时**时间差（第 $i$ 个与第 $i-1$ 个之间）。TPOT 是单请求内所有 ITL 的均值，会抹平单次卡顿；而 **ITL P99** 能精准抓出“流式输出突然卡顿 1 秒”（如被长 Prefill 抢占或触发 KV Swap）的糟糕体验。
-  - **Throughput（总吞吐量）：** 单位时间系统处理的总 Token 数（通常分 Input/Output tok/s），反映硬件绝对产出。**优化方向：** Continuous Batching、PagedAttention 扩充并发 Batch、量化与 MoE 高效路由。
-  - **Goodput（有效吞吐量）：** 仅统计**同时满足 TTFT 与 TPOT/ITL SLO** 的请求所贡献的吞吐（req/s 或 tok/s），防止通过无限堆大 Batch 换取“高吞吐但全员超时”的虚假繁荣。
-- **2. 为什么压测必须用 Open-loop 而非 Closed-loop？**
-  - **Closed-loop（固定并发数 $C$）：** 客户端发完 1 个请求必须等收到完整响应才发下一个。一旦服务端变慢，客户端发包速率自动跟着下降（天然自带背压），请求队列深度永远不超过 $C$，导致**协调遗漏（Coordinated Omission）**——压测测不出真实过载时的排队雪崩与 P99 飙升。
-  - **Open-loop（固定到达率 $\lambda$，如泊松/Gamma 过程）：** 无论服务端是否处理完，压测器严格按既定时间间隔持续发包。当服务端处理能力 $< \lambda$ 时，队列迅速堆积，能真实暴露服务的**吞吐拐点（Knee Point）**、最大可持续 Goodput 以及过载时的限流/背压表现。
-
-**加分项：**
-
-在评估端到端流式体验时，除了 TTFT 和 ITL，工业界（如 MLPerf Inference / ServeGen）还引入了 **Normalized Latency（总时延除以输出长度）** 与 **Stall Count（单次对话中 ITL 超过 200ms 的卡顿次数）**，能比单纯均值更准确反映用户体感。
-
-> **⚠️ 雷区：** 面试时切勿把 **TPOT 和 ITL 混为一谈**——某请求生成 100 个 Token，前 99 步每步 20ms，中间被一次长 Prefill 卡了 1000ms，此时 TPOT 仅从 20ms 涨到 30ms（看似达标），但用户的真实体验是屏幕上明显卡死 1 秒，只有监控 ITL 分布才能捕获这种毛刺。
+TTFT 高先拆排队与 Prefill，再试前缀缓存、分块预填充或 PD 分离。ITL 毛刺对照抢占次数和每步 Token 预算。平均 TPOT 高则按瓶颈评估量化、投机解码和 CUDA Graph。
 
 **常见追问**：在 Open-loop 压测下，当系统刚刚超过吞吐拐点导致队列无限增长时，应如何结合利特尔法则确定该模型的线上安全扩容水位线？
 
@@ -324,6 +318,8 @@ Kubernetes 默认调度器（`kube-scheduler`）围绕 **“队列出队 $\right
 
 Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / ResourceSlice）** 正逐步取代传统 Extended Resources + Device Plugin 模式，它允许驱动程序将完整的 GPU 型号、显存、NVLink 拓扑结构以结构化属性原生暴露给调度器，实现了控制面与节点侧的原生协同。
 
+PreEnqueue 在进入活跃队列前检查资格，过滤后无可用节点时 PostFilter 可尝试抢占，预留后失败则由 Unreserve 回滚。用注解传设备编号时还需节点侧锁和持久记录，或按版本采用 DRA 的 ResourceSlice 与 ResourceClaim。
+
 > **⚠️ 雷区：** 面试官常追问“Device Plugin 在 Filter 还是 Bind 阶段起作用？”——切记：**Device Plugin 不直接运行在 kube-scheduler 调度流水线里！** 它只在事前把资源数量上报给 kubelet（进而同步到 Node 对象供 Filter 使用），以及在 Bind 完成后、kubelet 创建容器时调用 `Allocate()` 分配具体设备。
 
 **常见追问**：在定制 Scheduler Plugin 实现 GPU 拓扑感知选卡后，如何确保 kubelet 侧的 Device Plugin 在 `Allocate()` 时严格分配调度器指定的那几张物理卡？
@@ -368,7 +364,9 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 **加分项：**
 
-压测构造请求文本时，切忌用重复的无意义字符（如 `"hello " * 1000`）做 Prompt，否则会触发极高且失真的 Prefix Caching 命中率或异常早停（EOS），应使用真实语料随机截断并在服务端强制 `ignore_eos=True`（或控制真实采样长度分布）以确保输出长度可控可复现。
+压测构造请求文本时，切忌用重复的无意义字符（如 `"hello " * 1000`）做 Prompt，否则会触发极高且失真的 Prefix Caching 命中率或异常早停（EOS），应使用真实语料随机截断并仅在定长回归时使用 `ignore_eos=True`（或控制真实采样长度分布）以确保输出长度可控可复现。
+
+若峰值预测已覆盖增长，不应再把同一余量同时计入 Growth 和安全系数。容量验收应保留真实 EOS 与输出长度分布。
 
 > **⚠️ 雷区：** 压测报告里只写“单卡极限吞吐 5000 tok/s”而**不标明对应的输入/输出长度分布和 TTFT/TPOT P99 约束**是毫无工程价值的；离开具体长度分布与 SLO 的吞吐数字完全无法用于线上容量规划。
 
@@ -404,7 +402,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
   - **海量 C 端/后台批处理（摘要、分类、客服初筛）：** **成本优先**，锁死单次调用 ROI 上限，积极采用量化、蒸馏小模型与离线批处理。
 - **2. 四大核心权衡与优化杠杆：**
   - **杠杆一：模型分级与动态路由（降本增效杠杆最大）：** 引入轻量级意图/难度分类器（Router），把 70%~80% 的简单请求路由给低成本小模型（如 7B/14B 或蒸馏专属模型），仅将 20%~30% 的复杂推理请求路由给旗舰大模型（或 MoE 大模型），整体成本直降 50%+ 且端到端平均延迟大幅下降，核心指标几乎无损。
-  - **杠杆二：低比特量化与 KV 压缩：** 优先在 Hopper/Ada 卡上落地 **FP8（W8A8）**——显存减半、吞吐提升 1.5~2x 且精度几乎无损；显存/带宽极端受限场景评估 **W4A16（AWQ/GPTQ）** 与 FP8 KV Cache，必须对敏感层（如 Attention/首尾层）保留高精度的混合精度量化。
+  - **杠杆二：低比特量化与 KV 压缩：** 优先在 Hopper/Ada 卡上落地 **FP8（W8A8）**——相较 BF16 权重主体减半，总显存还取决于 KV 和工作区，吞吐与精度应实测；显存/带宽极端受限场景评估 **W4A16（AWQ/GPTQ）** 与 FP8 KV Cache，必须对敏感层（如 Attention/首尾层）保留高精度的混合精度量化。
   - **杠杆三：无损系统与解码加速：** **Prefix Caching**（零精度损失同时降 TTFT 和算力成本）、**PD 分离 + 异构卡型**（H20 跑 Decode 降 30%+ TCO）、**投机解码 / MTP**（数学严格无损，显著压低延迟）。
   - **杠杆四：语义缓存与 Prompt 工程：** 对高频重复问答做 Semantic Cache 直接命中返回；精简冗余 System Prompt 和 RAG 召回 Chunk，直接按比例削减 Prefill 延迟与 Token 费用。
 - **3. 建立科学的评测与灰度决策闭环：**
@@ -413,6 +411,8 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 **加分项：**
 
 在 Agent 和 Reasoning（长思考）场景中，**控制输出 Token 长度（Budget Forcing / 动态思考深度）** 往往比底层算子优化带来更大的成本与延迟收益——减少 40% 无效冗余思考 Token，延迟和费用直接同比例下降 40%。
+
+投机解码需由目标模型验证，随机模式还需匹配的拒绝采样规则。低中并发更可能获益，算力饱和时额外验证可能降低吞吐。
 
 > **⚠️ 雷区：** 切忌只看通用学术榜单（如 MMLU/C-Eval 掉点 <0.3%）就贸然全量上线 INT4 量化模型——低比特量化往往在**长上下文大海捞针（Needle-in-a-Haystack）、JSON 严格格式化输出和复杂数学推理**上出现隐蔽的断崖式退化，必须用业务真实 Badcase 集做专项回归。
 
@@ -459,6 +459,8 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 线上监控统计分位数时，切忌在聚合层对各实例的 P99 做**简单求平均**（`avg(p99)` 在数学上完全错误！），必须由各实例上报 **Prometheus Histogram（合理划分桶边界）或 DDSketch / HDRHistogram**，在聚合端重新计算全局真实 P99。
 
+传统 Histogram 的分位数通常在桶内线性插值，SLO 附近的桶太宽会放大误差。可细化边界或在链路支持时使用 Native Histogram 的指数桶。
+
 > **⚠️ 雷区：** 遇到“平均延迟下降但用户投诉变慢”时，常见误区是只检查服务本身而忽略了**流量结构变化**——比如客户端重试风暴产生了大量秒级报错（500/429 快速失败），这些极短的失败请求混入总延迟统计后，会把平均延迟拉低得非常好看！因此延迟统计必须严格区分 **HTTP 200 成功请求与失败请求**。
 
 **常见追问**：在 Prometheus 中使用 Histogram 统计 TTFT 和 ITL 的 P99 时，如果桶边界（Buckets）设置得过粗，会产生什么误差，你一般会如何设计大模型推理的 Histogram 桶？
@@ -485,9 +487,9 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 凌晨 3 点线上大模型推理突然变慢或尾延迟突增，核心原则是**“先快速定界与止损，再深挖根因”**。
 
-- 前 3 分钟必须按最高优先级依次完成三个判断：**① 查近期变更（发布/配置/模型权重/路由规则）；
+- 前 3 分钟必须按最高优先级依次完成三个判断：① 查近期变更（发布/配置/模型权重/路由规则）；
 - ② 区分全局慢还是局部实例慢；
-- ③ 区分首字慢（TTFT）还是生成慢（TPOT/ITL）**，三刀切下去即可锁定 90% 的故障域。
+- ③ 区分首字慢（TTFT）还是生成慢（TPOT/ITL），三刀切下去即可锁定 90% 的故障域。
 
 **详细展开：**
 
@@ -506,7 +508,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 **加分项：**
 
-排查 TP=8 多卡实例局部变慢时，一个极易忽略的根因是**单张 GPU 触发温控降频（Thermal Throttling）或 NVLink 链路降级**——由于 TP 每层都有同步 AllReduce，只要 8 张卡里 1 张卡频率降了一半，整个实例的 TTFT 和 TPOT 都会直接翻倍；应第一时间看 DCGM 的 `clocks_throttle_reasons` 与 `nvlink_bandwidth`。
+排查 TP=8 多卡实例局部变慢时，一个极易忽略的根因是**单张 GPU 触发温控降频（Thermal Throttling）或 NVLink 链路降级**——由于 TP 每层都有同步 AllReduce，只要 8 张卡里 1 张卡频率降了一半，同步计算或访存阶段可能被最慢卡拖长，端到端延迟还取决于该阶段占比；应第一时间看 DCGM 的 `clocks_throttle_reasons` 与 `nvlink_bandwidth`。
 
 > **⚠️ 雷区：** 凌晨排障最忌讳“一上来就登录机器看单机日志或直接重启全部 Pod”——全量重启会清空所有热 Prefix Cache 并引发长达数分钟的冷启动雪崩，必须先通过监控大盘完成定界，只对确有异常的局部实例摘流或对症降级。
 
@@ -516,7 +518,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 ---
 
-## 12. 大模型推理服务中 TTFT 偏高（含 TTFT P95 上升）与 TPOT 偏高分别应如何进行全链路 Tracing 与分方向排查定位？
+## 12. 大模型服务的 TTFT 或 TPOT 升高时，如何沿单请求链路定位瓶颈？
 
 > 原题 ID：`q6682`
 
@@ -538,7 +540,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 
 - **1. 全链路 Tracing Span 拆解（OpenTelemetry + 引擎内部埋点）：**
   为每个请求注入全局 `trace_id`，拆出 7 个核心 Span：
-`T1 网关/鉴权/路由` $\rightarrow$ `T2 输入内容审核` $\rightarrow$ `T3 引擎 Waiting 排队` $\rightarrow$ `T4 Prefix 远端 KV 拉取/Tokenize` $\rightarrow$ `T5 Prefill 计算（含 PD 间 KV 传输）` $\rightarrow$ `T6 首字流式回传`（以上之和 = **TTFT**） $\rightarrow$ `T7 逐 Step Decode（每步记录 ITL、Batch Size、是否被抢占）`（均值 = **TPOT**）。
+`T1 网关/鉴权/路由` $\rightarrow$ `T2 输入内容审核` $\rightarrow$ `Tokenize` $\rightarrow$ `T3 引擎 Waiting 排队` $\rightarrow$ `T4 前缀查询与远端 KV 拉取` $\rightarrow$ `T5 Prefill 计算（含 PD 间 KV 传输）` $\rightarrow$ `T6 首字流式回传`（以上之和 = **TTFT**） $\rightarrow$ `T7 逐 Step Decode（每步记录 ITL、Batch Size、是否被抢占）`（均值 = **TPOT**）。
 - **2. TTFT 偏高（含 TTFT P95 上升）的分方向排查：**
   - **T1/T2 偏高（非引擎问题）：** 排查输入审核服务超时、Tokenizer CPU 抢占（大并发下 Python GIL 或未开启 Rust FastTokenizer）或路由层热点计算阻塞。
   - **T3 Waiting 排队时间飙升（最常见）：** 说明系统达到饱和或发生**队头阻塞**。检查 QPS 是否超拐点、是否有超长 Prompt 占满算力、KV Cache 水位是否打满导致新请求无法准入，或 Cache-Aware 路由把流量打偏到了热点实例。
@@ -552,6 +554,8 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
 **加分项：**
 
 在生产环境中，对 100% 请求打全量逐 Token Trace 开销过大，标准做法是采用 **Head-based 低采样（如 1%）+ Tail-based 智能全采（只要 TTFT > 阈值、ITL 出现毛刺或触发 Preemption，强制保留完整 Trace）**，既不影响性能又能 100% 留证。
+
+PD 分离时按实现标明首 Token 在哪一侧采样。若输出 $N>1$ 个 Token，平均 TPOT 按首尾生成时间差除以 $N-1$，单 Token 请求不计此均值。
 
 > **⚠️ 雷区：** 排查 TTFT P95 上升时，千万别只盯 GPU 算力——线上大量案例的罪魁祸首其实是**引擎外的 Tokenizer/审核/排队**或**Prefix Cache 失效**；不先用 Span 拆出 `T3 Queue Time` 和 `T5 Prefill Time`，盲目优化 CUDA Kernel 往往南辕北辙。
 
@@ -588,7 +592,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
   - **协同观测范式（举例）：** 当大盘看到 `QPS 持平` 但 `TTFT P99 上升` $\rightarrow$ 联动看 `Input Length 分布`（是否变长）+ `Prefix Hit Rate`（是否缓存失效）+ `Waiting Queue`（是否积压）+ `KV Utilization`（是否满载），4 张图并排即可秒级定界。
 - **2. Metrics、Logs、Traces 三支柱如何串联：**
   - **全局唯一上下文透传：** 请求在接入网关生成 W3C 标准 `trace_id` 和 `request_id`，通过 HTTP Header / gRPC Metadata 透传给审核、智能路由、Prefill 节点、KV 传输引擎和 Decode 节点。
-  - **Metrics $\rightarrow$ Traces（Prometheus Exemplar 跳转）：** 在记录 TTFT/ITL Histogram 指标时，为超阈值的高分位样本挂载 **Exemplar（附带 `trace_id`）**。运维人员在 Grafana 延迟毛刺尖峰上直接点击红点，即可一键跳转至对应慢请求的分布式 Trace 瀑布图。
+  - **Metrics $\rightarrow$ Traces（Prometheus Exemplar 跳转）：** 在记录 TTFT/ITL Histogram 指标时，为超阈值的高分位样本挂载 **Exemplar（附带 `trace_id`）**。运维人员可在 Grafana 通过 Exemplar 跳转到关联 Trace，前提是采集链路支持 OpenMetrics、存储启用 Exemplar 且已配置 Trace ID 映射。Exemplar 只代表部分样本，保留慢请求还需尾部采样。
   - **Traces $\rightarrow$ Logs（结构化日志关联）：** 所有组件（网关、Router、vLLM/SGLang 引擎、RDMA 传输层）输出 JSON 结构化日志，统一注入 `trace_id`、`instance_id`、`model_version`；在 Trace 中定位到耗时最长的 Span（如某实例 Prefill 慢）后，直接按 `trace_id` 一键检索该节点该时刻的异常日志与 OOM/Preemption 记录。
 
 **加分项：**
@@ -638,7 +642,7 @@ Kubernetes 新一代 **DRA（Dynamic Resource Allocation，ResourceClaim / Resou
     1. 使用 **Safetensors + Direct I/O / 异步多线程并发读**，消除 Pickle 反序列化与 Page Cache 拷贝；
     2. 利用 **P2P 分发 / 本机 NVMe / 宿主机 RAM 镜像缓存**（如 Dragonfly、Fluid、Run:ai Model Streamer）或 **RDMA 节点间直接从热实例广播权重**，绕过对象存储带宽瓶颈；
     3. 预先按部署并行度（TP=4/8）离线切分好 Sharded Checkpoint，启动时各卡直接并发读自己那份，避免加载全量再切分。
-  - **消除图编译与捕获耗时：** 将 Triton/TensorRT Engine 与 CUDA Graph 模板**预编译打包进镜像或挂载共享缓存目录**；采用分档精简 CUDA Graph 捕获（减少无用 Batch 档位），甚至利用 **Checkpoint/Restore（CRIU / GPU Snapshot 如 ServerlessLLM）** 冻结恢复。
+  - **消除图编译与捕获耗时：** 将 Triton/TensorRT Engine 与 CUDA Graph 模板**预编译打包进镜像或挂载共享缓存目录**；采用分档精简 CUDA Graph 捕获（减少无用 Batch 档位），甚至在支持的环境组合 CRIU 与 GPU 状态检查点工具恢复。ServerlessLLM 则侧重加载友好的权重布局、多级本地存储流水线、在线迁移与局部性调度。
   - **KV 预热与渐进式切流（Slow Start）：** 新实例就绪前，先通过后台脚本注入高频 System Prompt 预热 Prefix Cache 并触发首轮 CUDA 算子执行；接入网关时采用 **Slow Start（慢启动权重爬坡）**，避免冷实例一上线就被打满流量导致 TTFT 飙升。
 
 **加分项：**
@@ -676,7 +680,7 @@ NVIDIA MIG（Multi-Instance GPU，支持 A100/A30/H100/H200/B200 等数据中心
 - **1. MIG 物理切分如何保证故障隔离与确定性 QoS：**
   - **硬件全路径独占：** 芯片内部将 SM（按 GPC/Compute Slice）、显存颗粒、HBM 内存控制器、L2 Cache 分区以及片上交叉开关（Crossbar）做硬隔离。例如 H100 80GB 切分为 `1g.10gb` 时，该实例独享 1/7 算力、1/8 显存容量与约 1/8 HBM 带宽。
   - **确定性 QoS（无吵闹邻居）：** 实例 A 跑满 100% Tensor Core 或疯狂刷 HBM 带宽，**零干扰**实例 B 的 L2 命中率、HBM 延迟与算力吞吐，保证严苛的 P99 TTFT/TPOT。
-  - **硬件级故障隔离：** 每个 MIG 实例有独立的错误报告域与硬件复位通道；若某租户的 Kernel 发生非法访存（Illegal Memory Access）或触发非致命 Xid 错误，仅影响该 MIG 实例本身，其他实例上的在线推理服务不受波及。
+  - **硬件级故障隔离：** MIG 可隔离部分实例级错误，但致命硬件故障或整卡复位仍可能影响其他实例；若某租户的 Kernel 发生非法访存（Illegal Memory Access）或触发非致命 Xid 错误，仅影响该 MIG 实例本身，其他实例上的在线推理服务不受波及。
 - **2. 调度层如何感知并管理动态创建的 MIG 实例：**
   - **静态/半动态模式（NVIDIA GPU Operator + MIG Manager）：** 在 K8s 中通过给 Node 打 Label（如 `nvidia.com/mig.config=all-2g.20gb` 或 `mixed` 混合规格），节点侧 `mig-manager` 监听变更 $\rightarrow$ 排空（Drain）该卡上正在运行的容器 $\rightarrow$ 调用 NVML/nvidia-smi 销毁旧 GI/CI 并重建新规格 $\rightarrow$ 重启 `k8s-device-plugin` 将新资源（如 `nvidia.com/mig-2g.20gb: 3`）上报至 APIServer，调度器据此分配。
   - **动态按需切分（DRA / 定制调度器）：** 传统 Device Plugin 切分粒度固定且需人工改标签；新一代方案结合 **K8s DRA（Dynamic Resource Allocation）** 或云厂商弹性调度器，当 Pending Pod 申请特定规格但集群无现成碎片时，调度器自动挑选空闲整卡，下发指令动态触发节点侧 MIG 重配并绑定，提升集群利用率。
@@ -687,7 +691,7 @@ NVIDIA MIG（Multi-Instance GPU，支持 A100/A30/H100/H200/B200 等数据中心
 
 **加分项：**
 
-MIG 的核心硬伤是**“刚性切分不可超卖 + 不支持实例间 NVLink P2P 通信”**——一方面无法在负载空闲时借用隔壁实例的算力（利用率上限受限于最忙实例），另一方面一旦启用 MIG，NVLink 无法用于跨 MIG 实例的 NCCL 高速通信，因此 **70B+ 需要单机多卡 TP=4/8 的大模型绝不能用 MIG 切分**。
+MIG 分区无法随意借用相邻实例的空闲资源。通信能力还受驱动与库版本限制，例如 R570 只支持同卡 MIG 实例间 P2P，不能直接推及跨卡。对支持 MIG 的 NCCL 组合，还需不同 Rank 使用不同实例、CUDA 驱动版本满足要求并禁用 MNNVL。
 
 > **⚠️ 雷区：** 很多人误以为“MIG 可以在不中断卡上其他正常业务的情况下，把剩余空闲切片动态合并成大规格（比如把两个 1g 合并成一个 2g）”——实际上受限于硬件显存地址连续性布局约束，**很多重配操作（尤其是跨拓扑边界合并或开启/关闭 MIG 模式本身）必须清空整卡或受影响区间的运行进程**，不能做到任意无感热迁移。
 
@@ -733,7 +737,9 @@ MIG 的核心硬伤是**“刚性切分不可超卖 + 不支持实例间 NVLink 
 
 **加分项：**
 
-由于大模型在生成前不知道确切输出长度，纯 SRPT 难以精准实现，前沿调度系统（如 FastServe / Llumnix）采用 **Skip-Join 多级反馈队列**：新请求先根据已知的 Prompt 长度进入对应初始队列，Decode 过程中随着已生成 Token 数增加逐步降级到低优先级队列，实现无需预测输出长度的近似最短作业优先。
+由于大模型在生成前不知道确切输出长度，纯 SRPT 难以精准实现，前沿调度系统（如 FastServe）采用 **Skip-Join 多级反馈队列**：新请求先根据已知的 Prompt 长度进入对应初始队列，Decode 过程中随着已生成 Token 数增加逐步降级到低优先级队列，实现无需预测输出长度的近似最短作业优先。
+
+各评分项先归一化，并用至少为 1 的长度估计作分母。未知输出长度时按输入长度选择初始队列，随后按已消耗的生成预算逐级降级。
 
 > **⚠️ 雷区：** 切忌在长短混部时采用简单的 **FCFS（先来先服务）** 配合大 Batch——只要队列头部卡住 3 个 64K 长请求，后面 200 个只需 100ms 的短请求全部被迫排队数秒，即使 GPU 利用率 100%，业务 Goodput 也会跌到谷底。
 
@@ -743,7 +749,7 @@ MIG 的核心硬伤是**“刚性切分不可超卖 + 不支持实例间 NVLink 
 
 ---
 
-## 17. 大模型推理服务的核心 SLO 指标有哪些（除了 GPU 使用率之外还应重点关注哪些指标）？P50、P99 和 P999 等分位指标应如何定义和设定？
+## 17. 推理服务怎样定义 SLO、按业务统计尾延迟并设置错误预算？
 
 > 原题 ID：`q6687`
 
@@ -757,29 +763,12 @@ MIG 的核心硬伤是**“刚性切分不可超卖 + 不支持实例间 NVLink 
 
 **参考回答**：
 
-**回答：**
+推理 SLO 要覆盖可用性、用户等待、流式体验和任务完成时间。GPU 利用率只能帮助解释这些结果。
 
-GPU 使用率只是底层资源效率指标，绝不是 SLO（服务等级目标）——GPU 跑满 100% 时用户可能全部在超时排队。大模型推理的核心 SLO 必须直接锚定终端用户体感，围绕**可用性、首字响应（TTFT）、流式流畅度（TPOT/ITL）、端到端完成时长（E2E）以及有效吞吐（Goodput）**五大维度建立，并针对 P50、P99、P999 赋予不同的观测与治理职责。
-
-**详细展开：**
-
-- **1. 核心 SLO 指标清单（除 GPU 使用率外必须关注）：**
-  - **服务可用性与错误率：** 非 5xx 成功率（如 $\ge 99.95\%$）、流式中断率（SSE 中途断流/空回复比例）、有效响应完成率。
-  - **首字延迟（TTFT）：** 决定用户“发完消息等多久看到第一个字”，直接影响交互响应感。
-  - **生成速度与流畅度（TPOT & ITL）：** TPOT 决定整体打字速度（需快于人眼阅读速度，约 $\le 40\sim 50\text{ms}$，即 $\ge 20\sim 25\text{ tok/s}$）；**ITL（相邻 Token 间隔）** 决定流式输出是否“一卡一顿”。
-  - **端到端延迟（E2E Latency）：** 非流式场景（如 API 结构化抽取、Agent 工具调用）的核心体验指标。
-  - **Goodput（SLO 达标率 / 有效吞吐）：** 同时满足 TTFT 与 TPOT 目标的请求占比（如要求 $\ge 99\%$ 的请求达标）。
-- **2. P50、P99、P999 分位指标的定义与设定方法：**
-  - **定义：** $P_k$ 表示在统计时间窗口内，将所有成功请求的指标值升序排列，位于第 $k\%$ 位置的阈值（例如 P99 = 1.5s 意味着 99% 的请求 $\le 1.5\text{s}$，最慢的 1% $> 1.5\text{s}$）。
-  - **P50（中位数，典型基准线）：** 反映“大多数普通用户的常态体验”，对偶发毛刺不敏感，适合用于衡量**算法/算子优化（如量化、FlashAttention）的常规收益**。典型在线对话设定：`TTFT P50 <= 300~500ms`，`TPOT P50 <= 25~35ms`。
-  - **P99（核心契约 SLO 红线）：** 反映重度用户与高并发下的真实体验底线（一个包含 20 轮交互的 Agent 任务，单步 P99 达标率 99%，20 步全部不卡的概率仅为 $0.99^{20} \approx 81.8\%$！）。**P99 是对外承诺 SLA 与触发自动扩容/告警的核心锚点**。典型设定：`TTFT P99 <= 1.5~2.0s`（短对话，长文本按长度分桶设定如每 1K token 增加 150ms），`TPOT P99 <= 50~60ms`，`ITL P99 <= 150~200ms`。
-  - **P999（极端长尾与架构隐患探测器）：** 用于暴露极低频但破坏性极强的系统缺陷（如 GC 停顿、偶发 Preemption、慢盘/坏卡抖动、RDMA 重传）。通常不作为硬性扩容触发器（避免为 0.1% 极端异常过度堆硬件导致成本失控），而是作为**工程稳定性优化指标与容量压测验收红线**（如 `TTFT P999 <= 5s`，`ITL P999 <= 500ms`）。
-
-**加分项：**
-
-大模型请求的输入长度跨度极大（50 tokens 到 100K tokens），因此**TTFT 的 SLO 绝不能用单一全局阈值一刀切**，生产级做法是**按 Prompt 长度分桶定义分段 SLO**（例如 `<2K` 桶 TTFT P99 < 1s，`2K~16K` 桶 < 3s，`>16K` 桶按吞吐率定义如 $\ge 8000\text{ tok/s}$），并配套 **Error Budget（错误预算）** 联动发布管控。
-
-> **⚠️ 雷区：** 设定 SLO 时最容易犯的错是“在多轮/Agent 链式调用场景下，依然照搬单次 Web 接口的 P95 标准”——如果一个复杂工作流内部串行调用 10 次大模型，单次 P95 意味着用户端到端每次任务有高达 $1 - 0.95^{10} \approx 40\%$ 的概率撞上慢请求，因此 Agent 底座模型的单次 SLO 必须紧盯 **P99 甚至 P999**。
+- 统计有效请求的成功、拒绝、超时、失败与中途断流。TTFT 从发出请求到首个有效输出，含网关、排队与预填充。输出 n>1 时 TPOT 为首末 token 时间差除以 n−1，ITL 为相邻 token 间隔。20～25 token/s 对应约 50～40 ms/token，可作舒适交互的试验目标，实际按语言和产品验证。后台任务可侧重完成时长。
+- 固定统计窗口，将成功且同时满足约定时延条件的请求数除以窗口秒数，得到请求 Goodput，单位 req/s。也可统计这些请求的输出 tok/s。达标率是达标数除以有效请求总数，单位为百分比。
+- P50、P99、P999 分别表示第 50、99、99.9 百分位。可按升序取第 ceil(Np) 个观测。P50 看典型体验，P99 看长尾，P999 需足够样本才能稳定。若只对成功请求计算延迟分位，要同时报告失败和超时，并在达标率中将其计作未达标，防止慢请求失败后分位反而变好。
+- 按输入输出长度、流式对话与后台任务分桶，在目标到达率下压测。根据用户体验、容量成本和历史基线设阈值与错误预算，结合短窗突发和长窗消耗率告警。
 
 **常见追问**：对于同时服务流式对话（Chat）和后台异步工具调用（Agent Batch）的推理集群，如何利用 Error Budget（错误预算）平衡模型迭代速度与线上稳定性？
 
@@ -808,9 +797,9 @@ GPU 共享与虚拟化技术的本质区别在于**切分发生的软件/硬件�
 **详细展开：**
 
 - **1. 五大技术本质区别与核心权衡：**
-  - **MIG（硬件物理切分）：** 芯片级独占 SM、L2、HBM 控制器与显存。**隔离性最强**（算力/显存/带宽/故障全硬隔离），确定性 QoS；**缺点**是仅支持 A100/H100 等高端卡、最多 7 份、不可动态超卖且禁用实例间 NVLink，空闲算力无法借用。
-  - **vGPU（NVIDIA GRID，虚拟化层）：** 运行在 Hypervisor（KVM/VMware）层，通过 SR-IOV 将物理 GPU 虚拟成多个虚拟设备透传给 VM，支持显存硬隔离与算力时间片调度（Best-Effort/Fixed-Share）。**适用**传统多租户云主机/VDI 场景；**缺点**需昂贵商业 License 且在原生 K8s 容器生态中过重。
-  - **MPS（Multi-Process Service，并发执行层）：** 引入用户态 MPS Server 将多个进程的 CUDA Context 合并到同一硬件执行上下文，实现**多进程 Kernel 在 SM 上真正空间并行（Spatial Sharing）**，消除上下文切换开销，大幅提升小模型并发利用率，并支持 `ACTIVE_THREAD_PERCENTAGE` 限制算力占比与显存上限。**缺点**是故障隔离弱（一个进程致命错误可能连累同卡其他 MPS 进程）且不隔离 HBM 带宽与 L2。
+  - **MIG（硬件物理切分）：** 芯片级独占 SM、L2、HBM 控制器与显存。**隔离性最强**（算力/显存/带宽/故障全硬隔离），确定性 QoS；**缺点**是仅支持 A100/H100 等高端卡、最多 7 份、不可动态超卖且跨卡实例通信受驱动和平台约束，空闲算力无法借用。
+  - **vGPU（NVIDIA GRID，虚拟化层）：** 运行在 Hypervisor（KVM/VMware）层，可按硬件与虚拟化平台使用 mdev、SR-IOV 或厂商 VFIO 等路径为虚拟机提供虚拟设备，支持显存硬隔离与算力时间片调度（Best-Effort/Fixed-Share）。**适用**传统多租户云主机/VDI 场景；**缺点**需昂贵商业 License 且在原生 K8s 容器生态中过重。
+  - **MPS（Multi-Process Service，并发执行层）：** 引入用户态 MPS Server 将多个进程的 CUDA Context 合并到同一硬件执行上下文，实现**多进程 Kernel 在 SM 上真正空间并行（Spatial Sharing）**，消除上下文切换开销，大幅提升小模型并发利用率，并支持 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` 和 `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` 分别限制活跃线程和设备内存，设置的是上限，不预留独享份额。**缺点**是故障隔离弱（一个进程致命错误可能连累同卡其他 MPS 进程）且不隔离 HBM 带宽与 L2。
   - **Time-Slicing（时间切片，驱动层）：** K8s Device Plugin 仅把 1 张卡虚拟报成 $N$ 份，多个容器共享物理卡，由 GPU 硬件调度器按时间片轮转执行。**优点**是零侵入、支持全系列卡、利用率弹性高；**缺点**是**完全无显存与算力硬隔离**，任何容器申请超额显存都会直接 OOM 甚至把同卡邻居打崩。
   - **CUDA Driver/Runtime Hook（如 HAMi-core / vCUDA，用户态 API 劫持）：** 通过 `LD_PRELOAD` 拦截容器内的 `cuMemAlloc`、`cuLaunchKernel` 等 CUDA API，在用户态软实现**显存硬配额（超限直接返回 OOM 保护邻居）**与**算力限流（基于时间窗口的令牌桶控制 Kernel 下发频率）**。**优点**是无硬件型号限制、切分粒度极细（如 1% 算力、1MB 显存）、支持超卖与高利用率；**缺点**是软件层拦截无法防止硬件级 Xid 崩溃波及邻居、不隔离显存带宽，且强依赖 CUDA 版本兼容性。
 - **2. 调度层（如 HAMi）如何实现配额管理闭环：**
@@ -843,36 +832,14 @@ GPU 共享与虚拟化技术的本质区别在于**切分发生的软件/硬件�
 
 **参考回答**：
 
-**回答：**
+先区分“哪些作业获准运行”和“每个 Pod 绑定到哪个节点”。不同层次的吞吐不能直接排名。
 
-在大规模 GPU 训练与推理集群中，**K8s 原生调度器、Volcano、Kueue 和 YuniKorn** 并非简单的上下位替代关系，而是处于不同的架构层级：**Kueue 是跑在原生调度器之上的“作业级排队准入控制器”**，不替代 Pod 级选节点；而 **Volcano 和 YuniKorn 都是完整的批处理/统一调度器**，直接接管 Pod 到 Node 的全链路调度，重点补齐原生的 **Gang Scheduling（成组调度）、多租户队列与借还抢占** 能力。
+- kube-scheduler 负责过滤、打分和绑定，适合通用服务。传统逐 Pod 路径还要配合作业级资源协调，避免分布式训练只拿到部分卡。
+- Volcano 面向批作业，支持 PodGroup、Gang、队列资源分配与抢占。适合多卡训练和批处理，需要验证复杂调度规则的开销与饥饿风险。
+- Kueue 主要做工作负载准入与配额管理，可配合原生调度器。TAS 按拓扑可用性约束放置，MultiKueue 负责跨集群分发。应分别测准入等待和 Pod 绑定时延。
+- Apache YuniKorn 支持层级队列、应用级资源管理和组调度。其公开 Kubemark 基准中，提交 5 万 Pod 时，2000 节点的 YuniKorn 与默认调度器约为 204 和 49 Pod/s，4000 节点约为 115 和 48 Pod/s。这是特定版本与负载下的结果，不能直接外推到真实 GPU 作业或另外两个系统。
 
-**详细展开：**
-
-- **1. 四大调度器核心特性与调度吞吐对比：**
-  - **K8s 原生调度器（`kube-scheduler`）：**
-    - *特性：* 逐 Pod 调度、生态最稳、天然适配在线推理无状态扩缩容，但原生缺乏 Gang 调度、层级队列与跨队列资源借用。
-    - *吞吐：* 约 **100~300 Pods/s**（大集群优化后可达 500+），单 Pod 延迟低，适合在线推理但大规模分布式训练易死锁。
-  - **Volcano（CNCF 孵化，AI 批处理老牌标杆）：**
-    - *特性：* 基于 `PodGroup` 提供成熟的 **Gang Scheduling**、DRF/Proportion 多队列公平共享、Task 拓扑感知、GPU 共享与抢占回收，深度适配 PyTorchJob/MindSpore/Ray 等训练生态。
-    - *吞吐：* 采用**周期性 Session 快照（默认 1 秒一轮批量决策）**，单轮可调度数百至上千 Pod，高并发批任务调度吞吐高；但在超大规模（数千节点/数万 Pod）下，周期性全量 Snapshot 易出现内存与锁竞争瓶颈，且与原生 K8s 社区新特性（如 DRA）同步略滞后。
-  - **Kueue（K8s 官方 SIG 出品，Job-level 准入控制）：**
-    - *特性：* **完全不替代 `kube-scheduler`！** 它在 Job 层通过 `ClusterQueue / LocalQueue / Cohort` 管理多租户配额、跨队列借用（Borrowing）、优先级抢占与 **All-or-Nothing 准入**（资源够了才把 Job 的 `suspend` 设为 `false`，放行给底层原生调度器）；支持 **TAS（Topology-Aware Scheduling）**。
-    - *吞吐：* 极轻量化，Job 级决策开销极低，完全继承原生调度器的稳定性与高吞吐，且零侵入兼容现有推理/训练 CRD。
-  - **Apache YuniKorn（源自 YARN，大数据+AI 统一调度）：**
-    - *特性：* 拥有最强的**多层级树状队列（Hierarchical Queue）**与精细化配额/抢占治理，原生支持 Gang（Placeholder Pod 机制）、Spark/Flink 大数据与 AI 训练统一混部。
-    - *吞吐：* 核心调度循环采用无锁化事件驱动设计，实测在万级节点/大并发小任务下吞吐最高（可达 **数千 Pods/s**），显著领先原生与 Volcano 早期版本。
-- **2. 生产选型决策依据：**
-  - **追求极简稳定、云原生标准生态、以训练+在线推理混跑为主：** 首选 **Kueue + K8s 原生调度器**（升级无痛、社区背书最强、维护成本最低）。
-  - **重度万卡分布式训练、强依赖复杂插件（如节点内精细拓扑、国产 NPU/昇腾生态深度集成）：** 首选 **Volcano**（国内 AI Infra 落地案例最丰富）。
-  - **大数据（Spark/Flink）与 AI 共享同一套超大规模 K8s 集群、需要复杂多级部门预算树：** 首选 **YuniKorn**。
-  - **纯在线大模型推理集群（无分布式多机 Gang 需求）：** 直接用 **原生调度器 + 轻量化定制 Plugin**（聚焦快启动、拓扑亲和与热点分散）即可，避免引入重型批处理调度器增加调度延迟。
-
-**加分项：**
-
-Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆放”**：在超大规模多集群场景下，Kueue 甚至可以通过 **MultiKueue** 跨多个物理 K8s 集群做全局队列调度，把作业透明分发到有空闲 GPU 的子集群，这是单集群 Volcano 难以原生覆盖的。
-
-> **⚠️ 雷区：** 使用 **Kueue** 时一个经典误区是认为“Kueue 放行了 Job 就一定不会发生 Pod 调度卡死”——由于 Kueue 只做配额总量校验，若底层物理节点存在**显存/卡位碎片**（总空闲 8 卡但分散在 8 台机器各剩 1 卡），放行后的 8 卡 Pod 依然会在原生调度器里 Pending！因此生产中必须配合 Kueue 的 **TAS（拓扑感知）或碎片整理/预留机制**使用。
+压测应固定节点数、Pod 规模、GPU 拓扑、亲和规则与 API 限流。对齐从提交到绑定、整组就绪的时间，检查调度循环、Informer 缓存、apiserver 写入和 etcd 延迟。生产还要比较多租户公平、抢占恢复、碎片、队列长尾和维护成本。
 
 **常见追问**：在使用 Kueue + 原生调度器管理大规模 GPU 集群时，如果集群总空闲 GPU 数量足够，但由于各节点卡位碎片化导致一个 8 卡训练任务被 Kueue 放行后一直 Pending，应如何从架构上规避这种“虚假准入”问题？
 
@@ -901,7 +868,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 **详细展开：**
 
 - **1. 两级拓扑信息采集与标准化建模：**
-  - **节点内拓扑（Intra-Node）：** 由节点侧 Agent（如 Node Feature Discovery / GPU Exporter）通过 NVML（`nvmlDeviceGetTopologyCommonAncestor`）采集任意两张卡之间的互联层级并构建**距离/带宽矩阵**：`NVSwitch/NVLink (最高) > PIX (同 PCIe Switch) > PXB (跨 PCIe Switch 同 Root) > PHB (同 NUMA/CPU) > SYS (跨 NUMA QPI/UPI，最差)`，同时采集 GPU 与本地 RDMA 网卡（NIC）的 PCIe 亲和关系，上报到 Node Annotation 或 K8s DRA `ResourceSlice`。
+  - **节点内拓扑（Intra-Node）：** 由节点侧 Agent（如 Node Feature Discovery / GPU Exporter）通过 NVML（`nvmlDeviceGetTopologyCommonAncestor`）采集任意两张卡之间的互联层级并构建**距离/带宽矩阵**：`NVSwitch/NVLink (最高) > PIX (同 PCIe Switch) > PXB (跨 PCIe Switch 同 Root) > PHB (经过 PCIe 主机桥) > NODE (同 NUMA 跨主机桥) > SYS (跨 NUMA QPI/UPI，最差)`，同时采集 GPU 与本地 RDMA 网卡（NIC）的 PCIe 亲和关系，上报到 Node Annotation 或 K8s DRA `ResourceSlice`。
   - **跨节点网络拓扑（Inter-Node）：** 通过 CMDB、LLDP 交换机发现或集群初始化脚本，自动给每个 Node 注入层级拓扑标签（如 `topology.ai/nvlink-domain`、`topology.ai/leaf-switch`、`topology.ai/spine-pod`），形成一棵完整的 **Fat-Tree / Clos 网络拓扑树**。
 - **2. 调度器核心算法设计（跨节点 + 节点内两层优化）：**
   - **跨节点拓扑亲和（Gang + 最小子树覆盖）：** 针对需要 $M$ 个节点的训练任务，调度器（如 Volcano / Kueue TAS / 定制 Scheduling Framework）在 `PreFilter/Score` 阶段从底层 Leaf 交换机向上遍历拓扑树：
@@ -918,7 +885,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 工程上的成熟解法是引入**“渐进式松弛（Relaxation）+ 定期碎片整理（Descheduling/Checkpointing Migration）”**——例如允许任务优先在同 Leaf 尝试调度，超时未果且非硬约束时自动降级放宽至同 Pod/Spine，同时低优推理任务尽量向边缘碎片节点紧凑堆积，为高优训练任务腾出整片连续的 Leaf 交换机。
 
-> **⚠️ 雷区：** 做节点内卡位选择时，很多人只关注“GPU 之间的 NVLink/PCIe 距离”而忽略了 **GPU 与 RDMA 网卡（NIC）的 PCIe 亲和性**——如果选出的 GPU 0 与跨 NUMA 的 NIC 1 配对做跨机通信，GPUDirect RDMA 流量被迫绕行 CPU 间 UPI/QPI 总线，跨机 AllReduce 带宽会直接腰斩甚至暴跌 70%。
+> **⚠️ 雷区：** 做节点内卡位选择时，很多人只关注“GPU 之间的 NVLink/PCIe 距离”而忽略了 **GPU 与 RDMA 网卡（NIC）的 PCIe 亲和性**——如果选出的 GPU 0 与跨 NUMA 的 NIC 1 配对做跨机通信，GPUDirect RDMA 流量被迫绕行 CPU 间 UPI/QPI 总线，跨机 AllReduce 带宽可能显著下降。
 
 **常见追问**：在 8 卡 PCIe 服务器上，同时存在单卡推理任务和 4 卡训练任务混部，如何通过调度打分策略避免单卡推理任务把原本完整的 4 卡同 PCIe Switch 拓扑打碎？
 
@@ -936,27 +903,27 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答框架**：
 
-1) 核心结论：先用 Amdahl 定律判定优化 CUDA Kernel 边际收益极低，主瓶颈在外部 I/O 与长尾；2) 并发与异步架构：解耦推理与环境执行，构建全异步 Rollout 流水线与高并发沙箱池；3) 超时与重试策略：区分工具类型设分层超时、指数退避+熔断+幂等键防雪崩；4) 边界与训练语义：处理长尾截断与 Off-policy 偏差。
+1) 用 Amdahl 估算单轨迹收益。2) 按就绪需求估计在途数。3) 管理工具限流、超时、幂等与重试。4) 在异步饱和后重新定位瓶颈和策略滞后。
 
 **参考回答**：
 
 **回答：**
 
-在外部 Tool Calling / API 耗时占主导的 Agentic RL 训练中，**盲目优化 CUDA Kernel 几乎没有收益**。根据 Amdahl 定律，若单条 Trajectory 中 70%~85% 的端到端耗时花在等待沙箱执行、搜索或外部 API 响应上，即使把 GPU Kernel 加速 2 倍，整体 Rollout 吞吐提升也不足 15%。
+若单轨迹不可重叠的工具等待占比为 f，其余耗时全部属于可加速的 GPU 部分，将后者提速两倍的上限是 1/[f+(1−f)/2]。f 为 70% 或 85% 时，分别最多提速约 17.6% 或 8.1%。并发下的吞吐还取决于哪个资源已饱和。
 
 真正的核心抓手是**系统层面的 I/O 隐藏与尾部延迟治理**：通过全异步流水线、高并发环境池、分层超时控制与带退避/熔断的智能重试，把 GPU 空转时间（Bubble）压到最低。
 
 **详细展开：**
 
-- **定量诊断（Amdahl 视角）**：假设单步 Rollout 中 LLM 推理占 $0.5\text{s}$、工具调用占 $4.5\text{s}$（占比 90%）。将 Kernel 耗时减半仅省 $0.25\text{s}$，加速比 $S = 5 / 4.75 \approx 1.05\times$；而将工具并发度提升并异步重叠后，GPU 持续处理其他就绪样本，有效吞吐可提升 $3\sim 5\times$。
+- **定量诊断** 单步生成 0.5 秒、工具等待 4.5 秒，生成减半后总时间为 4.75 秒，单轨迹约提速 1.05 倍。若异步补位后 GPU 已经持续饱和，进一步优化 kernel 仍可提升整体吞吐。
 - **并发度与资源隔离**：
   - **按工具类型分级限流**：CPU 密集型沙箱（代码编译/单测）按核数配信号量与独立容器池；网络 I/O 型 API（检索/浏览器）用异步事件循环（`asyncio` / Go Worker）拉高并发至数千，同时配合令牌桶防止打爆下游限流（429）。
-  - **Oversubscription（超发并发）**：当在途 Rollout 数 $N_{\text{inflight}} \ge \text{BatchSize} \times (1 + T_{\text{tool}} / T_{\text{llm}})$ 时，才能用海量并发轨迹掩盖单条轨迹的等待空洞。
+  - **估算在途数** 设 B_gpu 是维持目标 GPU 吞吐所需的同时就绪轨迹数，单条轨迹平均生成时长为 G、工具等待为 W。假设两阶段交替且轨迹独立，在途轨迹可从 B_gpu·(G+W)/G 起试。工具容量、KV、长尾和训练版本差异会限制超发。
 - **异步化与 Continuous Rollout**：摒弃“同步等一个 Batch 全部多轮交互结束再训练”的模式，改为**请求级/步级异步调度**——某条轨迹发出 Tool Call 后立刻释放推理引擎槽位并换出或驻留 Prefix KV Cache，工具返回后再入队继续生成；配合 Asynchronous RL（如 Producer-Consumer 架构，Rollout 集群与 Trainer 集群解耦）消除 Barrier 长尾气泡。
 - **超时设置与失败重试策略**：
   - **分层超时**：按工具 P95/P99 分位设精细超时（如搜索 $3\text{s}$、代码单测 $15\text{s}$），同时设单轨迹总预算超时，防止个别死循环工具拖死整个 Step。
   - **区分错误类型重试**：仅对瞬时故障（5xx、网络超时、429）做 **Exponential Backoff + Full Jitter**（最多 2~3 次），对业务错误（语法报错、400、沙箱 OOM）直接将错误信息作为 Observation 喂回模型，避免无效重试；对有副作用的工具（写数据库/发请求）必须绑定幂等键或运行在快照可回滚沙箱中。
-  - **熔断与局部降级**：下游错误率超阈值触发熔断，将异常轨迹标记为 Invalid 并从 Loss Mask 中剔除，防止脏 Reward 污染梯度。
+  - **熔断与降级** 将工具故障与策略错误分开记录。若过滤失败轨迹，应检查其任务分布和奖励偏差。
 
 **加分项：**
 
@@ -987,7 +954,9 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答：**
 
-- 一个大模型推理请求从进入网关到客户端收到首个 Token（TTFT），完整穿越**四层核心链路**：**1）LLM 网关接入层**（TLS 卸载、鉴权、Token 级配额与限流）；
+一个大模型推理请求从进入网关到客户端收到首个 Token（TTFT），完整穿越**四层核心链路**：
+
+- **1）LLM 网关接入层**（TLS 卸载、鉴权、Token 级配额与限流）；
 - **2）全局调度与异构路由层**（按 SLA、上下文长度、Prefix Cache 亲和度及异构芯片算力特征选择最优集群/实例）；
 - **3）推理引擎调度层**（分词、排队、PagedAttention 显存分配、Continuous Batching 组批，若启用 PD 分离则先路由至 Prefill 节点）；
 - **4）底层加速卡执行与流式回传层**（H2D 拷贝、Prefill 前向计算、采样出首个 Token、D2H 拷贝、反分词并通过 SSE/gRPC 流式吐出）。
@@ -1010,8 +979,10 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **加分项：**
 
-- **异构统一运行时抽象**：在跨 NVIDIA GPU / 华为昇腾 / 寒武纪等异构集群中，平台通常在引擎下层抽象统一的权重格式、通信原语适配层与算子精度校准基准，防止同一请求在不同卡上出现数值漂移或协议不兼容。
-- **Speculative / Prefix 联动优化**：对热点 System Prompt 在异构池间做只读 KV 广播或分布式 KV 池（如 Mooncake/LMCache），可将长上下文 TTFT 压低 60%~80%。
+- **异构统一运行时抽象**：在跨 NVIDIA GPU / 华为昇腾 / 寒武纪等异构集群中，平台通常在引擎下层抽象统一的权重格式、通信原语适配层与算子精度校准基准，确保协议兼容并校准异构硬件的数值差异。
+- **Speculative / Prefix 联动优化**：对热点 System Prompt 在异构池间做只读 KV 广播或分布式 KV 池（如 Mooncake/LMCache），共享前缀较长且命中率高时可显著降低 TTFT。
+
+对外 TTFT 由客户端从发出请求计至首个有效内容到达。网关和引擎的局部耗时应分别标出起止点。
 
 > **⚠️ 雷区：** 面试时容易只讲引擎内部的 Prefill 计算而忽略**网关排队、Tokenizer CPU 抢占、KV 块分配阻塞以及跨机通信**；另外要注意 TTFT 统计必须以**客户端收到首个有效内容 Token**为准，而非模型刚算完 Logits 的时刻。
 
@@ -1045,16 +1016,16 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 - **分发策略：三层混合路由设计**：
   - **L1 规则层（$<1\text{ms}$）**：拦截确定性条件，包括租户 SLA 等级（VIP 强制大模型）、上下文长度（超小模型窗口直发大模型）、显式能力标签（多模态、复杂 Function Calling、严格 JSON Schema）以及已知高频模板直接走小模型或缓存。
-  - **L2 轻量路由模型（$3\sim 10\text{ms}$）**：基于 DeBERTa / BGE / 小尺寸 Qwen 分类器或 Pairwise Reward Model，输入 Prompt 特征预测 $P(\text{SmallWin} \mid x)$ 或复杂度分值 $s \in [0, 1]$。动态阈值 $\tau$ 由当前集群负载与成本预算决定：当大模型队列拥塞时适当提高 $\tau$ 泄洪，确保整体性价比。
-  - **L3 级联回退（Cascade）**：先由小模型快速生成，若输出 Token 级熵/平均 Logprob 低于阈值、触发格式校验失败或自检 Critic 判为不确定，再升级转发大模型重算。
+  - **L2 语义评分** 用标注的大小模型对照结果预测升级到大模型能带来多少收益。统一规定分数越高越值得升级，再按质量底线、成本和队列选择阈值。
+  - **L3 级联** 小模型的平均熵高于阈值、平均 logprob 低于阈值或格式检查失败时，可考虑升级。置信度需按任务校准。若需要回退，应在确认前缓冲候选，避免已发送内容无法撤回。
 - **规则 vs 模型的工程权衡**：
   - **纯规则**：延迟极低、可解释性强、冷启动快，但面对自然语言隐含推理深度（如“简短一句话却是复杂数学/逻辑陷阱”）极易误判且维护成本随业务膨胀。
   - **纯模型**：泛化强，但存在分布漂移（Distribution Shift）与误判黑盒问题。因此二者必须**分层互补**，规则管硬约束与安全兜底，模型管软语义打分。
 - **误判发现与闭环纠偏机制**：
-  - **在线影子采样（Shadow Replay）**：对路由到大模型的流量按 $1\%\sim 5\%$ 比例异步镜像给小模型推理，用强裁判模型（LLM-as-a-Judge）或业务真实指标（点击率、单测通过率、用户点踩）对比大小模型输出质量。若两者表现无显著差异，即标记为**过配误判样本（Over-routed）**。
+  - **抽样评估** 分别抽取两侧流量，对同一请求离线比较大小模型结果。以“应路由到大模型”为正类，FP 是小模型已够用却发给大模型，FN 是应升级却交给小模型。分别核算超额费用与质量损失。
   - **闭环迭代**：将过配样本与漏配样本（小模型答错导致用户重试/追问）沉淀为 Hard Negative/Positive 训练集，定期微调路由模型并结合在线 Contextual Bandit 动态校准阈值 $\tau$。
 - **成本上升但成功率未提升的归因分析**：
-  - **拆解成本公式**：总成本增量 $\Delta C = N \cdot \Delta r_{\text{large}} \cdot (c_{\text{large}} - c_{\text{small}})$，其中 $\Delta r_{\text{large}}$ 为大模型路由占比变化。
+  - **成本分解** 若请求数 N 和两类单请求费用不变，且每次只调用一个模型，则 ΔC=N·Δr·(c大−c小)，r 是大模型占比。实际应按输入、输出和命中 token 的单价分别计费。固定 N 时还要加入 N·[r新·Δc大+(1−r新)·Δc小]，反映长度和单价漂移。流量变化、级联双调用与重试另计。
   - **四维下钻定位**：1）**流量分布漂移**（某业务线新增大批长 Prompt 触发了 L1 长度规则）；2）**路由阈值或特征失效**（检查路由分值分布是否整体右移、是否存在特征缺失回退默认大模型）；3）**小模型能力升级未同步更新路由**（小模型迭代后已能覆盖原复杂题，路由仍沿用旧标签）；4）**边际收益审计**（按任务类型分桶计算 $\Delta \text{Success} / \Delta \text{Cost}$，直接定位零增益高消耗的子场景）。
 
 **加分项：**
@@ -1062,7 +1033,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 - **首字流式级联（Speculative / Early-Exit Cascade）**：在流式对话中，常规级联会拉高 TTFT；高阶做法是让小模型仅做极短 CoT/Draft 或利用路由模型预测“小模型置信度分布”，只在确实需要时触发回退，避免双倍延迟。
 - **经济模型联动**：在大模型推理 API 价格或内部算力潮汐变化时，将路由目标函数写成 $\max \text{Quality}(m) - \lambda \cdot \text{Cost}(m)$，通过调节拉格朗日乘子 $\lambda$ 实现无需重训模型的成本-质量无级调节。
 
-> **⚠️ 雷区：** 切忌仅看“路由准确率”而不区分**假阳性（简单题发大模型，浪费钱）和假阴性（难题发小模型，伤体验）**的不对称代价；另外，线上级联切记控制最大升级比例，否则高并发下小模型全量回退大模型会引发次生流量雪崩。
+> **易错点** 大模型调用率下降未必意味着路由更好，必须同时验证质量、端到端时延和每次成功任务的实际成本。
 
 **常见追问**：在对话式流式输出场景中，如果采用“先小模型推理、置信度低再回退大模型”的 Cascade 策略，你如何解决小模型已经把前半段 Token 推给用户导致无法无缝回退的问题？
 
@@ -1095,9 +1066,9 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 - **Agentic RL 与普通 LLM RL 的本质区别**：
   - **轨迹结构**：普通 RL 是一次 `Prefill + Decode`；Agentic RL 是 $K$ 轮交错的 `Prefill → Decode(Tool Call) → 外部环境执行 → Append Observation → 再 Prefill`，单条轨迹上下文动辄膨胀至 32K~128K Token。
   - **异构耦合**：普通 RL 瓶颈基本在 GPU 内部（显存带宽与算力）；Agentic RL 深度耦合外部 CPU 沙箱集群、网络 I/O 与状态隔离环境，且每条轨迹的步数和单步耗时高度不确定。
-  - **Reward 与样本结构**：环境反馈存在噪声、超时与不可微延迟，往往只有最终轮次才有稀疏 Outcome Reward，需要更高 Rollout 采样倍率（如 Group Size=16~64）才能稳定收敛。
+  - **Reward 与样本结构**：环境反馈存在噪声、超时与不可微延迟，往往只有最终轮次才有稀疏 Outcome Reward，需要更高 Rollout 采样倍率（如 Group Size=8~64，按任务难度调整）才能稳定收敛。
 - **为什么对推理 Infra 要求更高 & 核心性能瓶颈**：
-  - **瓶颈 1：极端长尾效应与 GPU 空转气泡（Straggler Bubble）**。同步 RL 中一个 Step 必须等最慢的轨迹跑完，而 Agentic 场景下轨迹轮次（3 轮 vs 50 轮）与工具耗时（$10\text{ms}$ vs $60\text{s}$）方差极大，导致 90% 的 GPU 长时间等待最后 1% 的长尾样本，有效吞吐暴跌。
+  - **瓶颈 1：极端长尾效应与 GPU 空转气泡（Straggler Bubble）**。同步 RL 中一个 Step 必须等最慢的轨迹跑完，而 Agentic 场景下轨迹轮次（3 轮 vs 50 轮）与工具耗时（$10\text{ms}$ vs $60\text{s}$）方差极大，导致多张 GPU 等待少数长尾样本，有效吞吐暴跌。
   - **瓶颈 2：KV Cache 驻留与重算的两难矛盾**。多轮交互中每轮都要复用前序几万 Token 的历史 KV，但等待工具执行的几秒到几十秒内，若将 KV 死锁在 HBM 中会迅速耗尽显存限制并发；若直接驱逐，工具返回后又得全量重算 Prefill，造成巨大算力浪费。
   - **瓶颈 3：环境沙箱吞吐与冷启动瓶颈**。成千上万并发轨迹同时执行代码编译、容器创建、文件读写，极易打爆宿主机 CPU、磁盘 IOPS 与网络带宽，反而成为整个 RL 集群的木桶短板。
   - **瓶颈 4：训推资源配比动态失衡与权重同步开销**。Agentic RL 中 Rollout 耗时占比常高达 80%~90%，且随训练步数增长模型输出变长（Length Scaling），固定训推卡数配比会导致 Trainer 长期饥饿或 Rollout 积压；同时大规模推理引擎权重热更新（NCCL Broadcast / RDMA）需要秒级完成以减少停顿。
@@ -1105,7 +1076,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 **加分项：**
 
 - **跨轨迹公共前缀复用（Tree/Radix Attention）**：在 GRPO 等组采样算法中，同一 Prompt 衍生出 $G$ 条轨迹，前几轮 System Prompt 与初始环境状态完全相同，利用 SGLang RadixAttention 或全局分布式 KV 池可共享公共前缀显存并显著降低多轮 Prefill 开销。
-- **Partial Rollout 与全异步训练**：前沿 Agentic RL Infra（如 Verl/AReaL 等演进方向）已从同步 Step 转向**流式异步 Rollout + 轨迹断点续跑（Partial Rollout）**，允许超长轨迹跨权重版本继续生成，彻底消除 Straggler 气泡。
+- **Partial Rollout 与全异步训练**：前沿 Agentic RL Infra（如 Verl/AReaL 等演进方向）已从同步 Step 转向**流式异步 Rollout + 轨迹断点续跑（Partial Rollout）**，允许超长轨迹跨权重版本继续生成，可缓解同步等待，但需限制版本差、记录行为概率并为未完成轨迹保留 KV 预算。
 
 > **⚠️ 雷区：** 切忌把 Agentic RL 瓶颈简单归结为“模型推理不够快，换更快的引擎就行”——如果不解决**同步 Barrier 长尾、KV Offload/复用策略以及沙箱并发隔离**，即使单卡推理速度翻倍，端到端训练速度仍可能纹丝不动。
 
@@ -1125,32 +1096,20 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答框架**：
 
-1) 核心结论：单实例受限于本地 NIC/PCIe，多节点并发受限于共享存储总出口带宽与元数据锁，呈线性甚至超线性恶化；必须做分层限速与错峰；2) 定量算例与扩展规律：对比 70B（~140GB）与 TB 级（1.5~3TB）在多节点并发下的耗时变化；3) 核心瓶颈拆解：NAS 聚合吞吐、元数据/小文件开销、宿主机 Page Cache 抖动与 H2D 转换；4) TB 级架构破局：P2P 分发、本地 NVMe 缓存与 RDMA 直读。
+1) 按实际副本和分片计算加载字节。2) 区分链路和共享出口瓶颈。3) 比较 mmap、直接 I/O 和 GDS。4) 通过分片、缓存和限速减少同时冷启动压力。
 
 **参考回答**：
 
-**回答：**
+单个实例冷加载 W 字节时，若读取、转换与 H2D 充分流水，耗时至少受最慢阶段限制。N 个节点同时读取相同的完整副本、均未命中缓存时，存储端还要满足 NW/B_shared。若各 rank 只读不同分片，按实际总字节计，不能重复乘卡数。
 
-从 NFS/NAS 共享存储加载大模型权重时，**单实例加载通常受限于单机网卡带宽或磁盘/PCIe 吞吐，而多节点并发加载会瞬间打满共享存储集群的聚合出口带宽与元数据服务器（MDS），耗时不仅按并发节点数线性放大，还会因网络拥塞重传、锁竞争和存储服务端 Cache 击穿而出现超线性恶化**。
+**量级** 70B BF16 约 140 GB，25 Gb/s 等于 3.125 GB/s，单流传输理论至少约 44.8 秒。20 个节点共读 2.8 TB，若共享出口为 10 GB/s，则整批至少 280 秒。带宽富余时并发可能几乎不增时，饱和后大致随总量增长，缓存失效和拥塞还可能导致更差的长尾。
 
-因此，**必须在并行加载时做并发度控制与带宽限速**；而当权重放大 10~20 倍至 TB 级时，加载时间的**增长比例往往会比权重放大倍数更大（超线性变大）**，核心瓶颈将从单纯的网卡读速全面转移至存储总带宽、宿主机内存 Page Cache 失效、反序列化开销以及 H2D 带宽。
+**加载路径**
+- 普通文件 mmap 通常经过系统页缓存，实际访问才触发缺页。按 safetensors 张量偏移读取所需分片，关注预读与内存回收。
+- O_DIRECT 可在支持的文件系统上绕过客户端页缓存，需要按要求对齐地址、长度和偏移。避免与 mmap 或缓冲读写混用同一文件范围。
+- GDS 通过受支持的驱动、设备和文件系统将数据送到 GPU。需验证实际直通或兼容回退路径，不能由打开方式推断。
 
-**详细展开：**
-
-- **单实例 vs 多节点并发的耗时差异与定量估算**：
-  - 以 70B BF16 模型（约 $140\text{GB}$）为例：单节点在 $25\text{Gbps}$（约 $3\text{GB/s}$）网络下直读 NAS 理论耗时约 $47\text{s}$；若 20 个节点同时扩容，总读取量达 $2.8\text{TB}$。假设 NAS 集群聚合读带宽上限为 $10\text{GB/s}$，单节点分摊带宽骤降至 $0.5\text{GB/s}$，理论耗时涨至 $280\text{s}$；叠加 TCP Incast 丢包重传与存储盘阵随机寻道，实际耗时会飙升至 $400\sim 600\text{s}$。
-- **为什么需要并发限速控制**：
-  - 不限速并发会触发**惊群效应（Thundering Herd）**：存储端队列打满导致所有节点同时超长尾阻塞，甚至把同一套 NAS 上其他在线服务的元数据请求拖死，出现“全部节点一起慢、迟迟无一可用”的僵局。
-  - 通过**分批滚动加载（Concurrency Window，如每批 4~8 节点）+ 单机带宽限流**，既能保护存储底座，又能让首批实例最快就绪承接流量，显著缩短服务恢复时间（MTTR）。
-- **权重放大 10~20 倍达 TB 级时的扩展规律与核心瓶颈**：
-  - **增长比例会变大（超线性恶化）**：权重较小时可部分命中 NAS 服务端内存 Cache 或宿主机 Linux Page Cache；一旦达到 $1.5\sim 3\text{TB}$，彻底突破服务端与宿主机内存容量，退化为 100% 穿透底层 HDD/SSD 的冷读，叠加长耗时下网络抖动概率上升，耗时增幅高于权重倍数。
-  - **四大核心瓶颈环节**：1）**共享存储聚合带宽与 MDS 元数据瓶颈**（成百上千个 safetensors 分片并发 `open/stat` 压垮元数据节点）；2）**宿主机内存与 Page Cache 抖动**（TB 级文件读入冲刷系统缓存，触发频繁内存回收与 OOM）；3）**CPU 反序列化与张量切分（Sharding）开销**（若未提前按 TP/EP 预切分，每卡需读全量再切片，浪费数倍 I/O）；4）**Host-to-Device（PCIe）拷贝瓶颈**（即使存到本地，单机 PCIe Gen4 x16 有效带宽约 $25\text{GB/s}$，单机灌入 $1.5\text{TB}$ 权重仍需 $60\text{s}$ 以上）。
-
-**加分项：**
-
-- **TB 级权重加载的工程破局方案**：1）**预切分 + 按需直读**：离线按目标 TP/EP 拓扑预存 `safetensors` 分片，配合 `mmap` + Direct I/O 绕过 Page Cache，并使用 Tensorizer/Safetensors 零拷贝直接流式加载至 Pinned Memory 再异步 H2D；2）**P2P 分发 / 集群本地缓存**：用 Dragonfly / Kraken / RDMA P2P 让已加载节点作为 Seed 向新节点扩散，把中心存储压力从 $O(N)$ 降为 $O(1)$；3）**GPUDirect Storage（GDS）**：结合高性能并行文件系统（Lustre/GPFS/3FS）绕过 Host CPU 与内存，实现存储到 HBM 的 DMA 直传。
-
-> **⚠️ 雷区：** 切忌以为“所有节点同时不限速开跑总吞吐最高”——在共享存储与普通以太网下，无节制并发会触发 Incast 拥塞和磁盘随机 I/O 劣化，总有效带宽反而比限并发更低；同时切忌忽略 `TP` 场景下“多卡重复读取完整未切分权重”带来的 $N$ 倍放大效应。
+1.5 TB 按单链路有效 25 GB/s 需约 60 秒。若八条独立链路分别持续 25 GB/s 且均匀分片，理想约 7.5 秒。共享 PCIe 上行、NUMA、网卡和存储出口会限制聚合带宽。TB 级启动应按 TP/EP 预分片，限制集群并发和预读窗口，结合本地 NVMe 缓存与节点间分发，分别观测元数据、读带宽、反序列化、H2D 和首请求就绪时间。
 
 **常见追问**：在 8 卡或跨机部署 TB 级 MoE 模型时，你会如何设计基于 P2P（RDMA）与本地 NVMe 二级缓存的权重分层加载架构，把冷启动时间压到 30 秒以内？
 
@@ -1168,7 +1127,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答框架**：
 
-1) 核心结论：模型上线不是“起个 vLLM 服务”，而是涵盖模型定型优化、服务工程化封装、灰度发布验证、全链路可观测与持续运维的系统工程；2) 关键环节拆解：离线评测与格式转换、量化加速、容器化部署、流量灰度与压测、监控告警；3) 最易被低估的五大环节：Chat Template/Tokenizer 对齐、长尾压测、精度回归、冷启动与弹性、降级预案；4) 落地建议。
+先说明模型上线流程，再拆解离线评测、量化、部署、灰度与监控。重点讨论模板和分词对齐、精度回归、长尾压测、冷启动与弹性，以及异常降级。
 
 **参考回答**：
 
@@ -1222,10 +1181,12 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 单纯看平均延迟和峰值吞吐很容易掉入“优化陷阱”（比如靠极限攒 Batch 拉高吞吐，却把 P99 延迟和用户体验打崩，或者激进量化省了成本却导致输出质量滑坡）。
 
-- 一次真正成功的大模型部署，必须建立**四维评估体系**：**1）SLO 约束下的有效吞吐（Goodput）；
+模型部署可以从四个维度验收。
+
+- 1）SLO 约束下的有效吞吐（Goodput）；
 - 2）线上生成质量与训推一致性；
 - 3）单位业务成本与硬件利用率；
-- 4）高可用韧性与弹性运维效率**。
+- 4）高可用韧性与弹性运维效率。
 
 **详细展开：**
 
@@ -1248,6 +1209,8 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 - **将“业务转化/留存指标”纳入部署验收**：在客服、Coding Agent、搜索增强等场景，推理延迟和生成质量最终要映射到用户采纳率（Acceptance Rate）、重试率（Regenerate Rate）和会话完成率，这是 Infra 与业务对齐的最高标准。
 - **建立成本-质量-延迟三角帕累托前沿**：上线评审时给出不同配置（如 FP8 vs BF16、TP4 vs TP8）在 Goodput、每百万 Token 成本与质量分上的对照曲线，让架构决策有据可依。
 
+`nvidia-smi` 的 GPU-Util 表示采样周期内至少有一个 Kernel 在执行的时间占比。即使大量 SM 空闲，该值也可能很高。
+
 > **⚠️ 雷区：** 切忌把 `nvidia-smi` 里的 `GPU-Util` 当成算力利用率——只要有任意一个低效 Kernel 占满时间片，GPU-Util 就会显示 100%，哪怕 Tensor Core 和显存带宽实际利用率不到 20%；必须看 MFU/MBU 与 Goodput。
 
 **常见追问**：在业务方同时要求“降低 30% 算力成本”和“P99 TTFT 不恶化”的情况下，你会优先组合哪些推理优化手段，并用哪些指标监控是否触及了质量红线？
@@ -1266,7 +1229,7 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答框架**：
 
-1) 核心结论：遵循“先定性分阶段（宏观 Trace）、再分层下钻（微观 Profile）”的 Top-Down 排查法，先区分是排队/CPU/网络瓶颈还是 GPU 执行瓶颈，再在 GPU 侧用 Roofline 区分 Compute-bound 与 Memory-bound；2) 全链路五步排查法：端到端拆解、CPU 与调度层、GPU 计算/访存层、分布式通信层；3) 核心工具链矩阵；4) 典型排障案例。
+四步排查。先拆解端到端耗时，再定位 CPU 和调度，随后分析 GPU 计算与访存，最后检查多卡通信和系统环境。每层给出工具及验证方法。
 
 **参考回答**：
 
@@ -1296,7 +1259,9 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 **加分项：**
 
 - **线上低开销持续 Profiling**：生产环境严禁直接开全量 `ncu`（开销极大且会卡死服务），标准做法是**线上常驻低开销 Metrics + 抽样 Trace，复现环境或摘流单机上用 `nsys`（配合 `--capture-range=cudaProfilerApi` 精准抓取目标 Step）与 PyTorch Profiler** 定位。
-- **关联 MFU/MBU 定量验算**：排查前先算理论下限——例如 H100 单卡 HBM 带宽 $3.35\text{TB/s}$，跑 70B FP8（$70\text{GB}$ 权重）Decode 单步理论极限为 $70 / 3350 \approx 21\text{ms}$；如果实测 $45\text{ms}$，立刻知道带宽利用率不足 50%，有明确优化空间。
+- **关联 MFU/MBU 定量验算**：排查前先算理论下限——例如单请求、短上下文且权重访存占主导时，H100 SXM 单卡 HBM 带宽 $3.35\text{TB/s}$，跑 70B FP8（$70\text{GB}$ 权重）Decode 单步理论极限为 $70 / 3350 \approx 21\text{ms}$；如果实测 $45\text{ms}$，立刻知道带宽利用率不足 50%，有明确优化空间。
+
+长上下文或大批量需加上 KV 读取和激活流量，再检查是否转为算力受限。
 
 > **⚠️ 雷区：** 切忌一上来就盲目开 `ncu` 抠某个微秒级 Kernel 的寄存器使用率，而忽略了宏观时间轴里占了 60% 耗时的 Python 调度气泡或 KV Cache 抢占重算；另外 `nsys` 抓 Profile 时切忌开全进程长时段无过滤采集，否则磁盘 I/O 本身会扭曲性能数据。
 
@@ -1312,37 +1277,27 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **高频程度**：★★★
 
-**考察点**：TTFT（Time To First Token）的精确起止定义、端到端（含排队）与引擎内部（不含排队）两种统计口径的差异与适用场景，以及生产评测中的埋点规范。
+**考察点**：TTFT 的观测边界、排队时间、首个有效输出与端到端延迟拆解。
 
 **回答框架**：
 
-1) 核心结论：面向用户与 SLO 考核的端到端 TTFT 必须从请求发出/进入网关开始算、且必须包含排队时间；面向引擎内部调优则需额外拆分出纯排队与纯计算耗时；2) 精确起止时间点定义；3) 为什么必须包含排队时间（防指标美化失真）；4) 工程分层埋点与特殊场景（思考模型/空 Chunk）处理。
+区分客户端、网关和引擎边界，定义首个有效输出并沿链路拆解等待时间。
 
 **参考回答**：
 
-**回答：**
+**客户端口径**
 
-在生产级大模型推理评测中，**标准的端到端 TTFT（Time To First Token）必须从客户端发出请求（或请求抵达接入网关）的时刻开始计算，直到客户端接收到第一个有效生成 Token 的时刻结束，并且必须包含排队时间**。原因在于 TTFT 本质是衡量用户感知的“首字等待体验”与系统 SLO 达标情况的指标；如果剔除排队时间，高负载下引擎就会掩盖严重的队列积压，出现“指标很好看、用户等崩溃”的虚假繁荣。
+用户体验通常用客户端从发出请求到收到首个有效生成内容的时间差。这个区间包括网络、网关、服务端排队、计算和流式回传。若要衡量用户看到首字的时间，还要单独计入客户端渲染。连接建立是否计入，取决于起点。
 
-**详细展开：**
+**服务侧拆分**
 
-- **两种核心口径的精确边界与用途**：
-  - **端到端 TTFT（Client/Gateway-side，对外 SLO 标准）**：起点为客户端发起 HTTP/gRPC 请求（或网关收到完整请求体）的 $t_0$，终点为客户端解析到第一个非空生成 Token 的 $t_1$。它完整覆盖了：网络往返 + 网关鉴权限流 + 路由转发 + Tokenizer + **引擎排队等待（Queueing）** + Prefill 计算 + 首次采样与 Detokenize + 首包回传。
-  - **引擎内 TTFT（Engine-side，对内排障辅助）**：起点为请求进入引擎 Scheduler 的时刻，进一步拆解为 `TTFT_engine = T_queue + T_prefill_exec`。它用于工程团队精准归因：区分延迟高是因为**容量不足/调度阻塞（`T_queue` 大）**，还是**单次计算太慢/Prefix 未命中（`T_prefill_exec` 大）**。
-- **为什么评测时绝不能忽略排队时间**：
-  - 根据排队论，当系统并发逼近吞吐上限时，纯 Prefill 计算耗时可能只增加 20%，但排队时间会呈指数级暴涨至数秒甚至数十秒。
-  - 如果压测报告只报不含排队的 Prefill 时间，就会严重高估集群在给定 TTFT SLO（如 P99 $< 1\text{s}$）下的真实 Goodput，导致上线后容量规划彻底失效。
-- **生产埋点的常见边界细节**：
-  - **过滤协议握手与空帧**：SSE 流式响应常会先发一个带 `role: assistant` 但 `content: ""` 的首帧，必须以**首个包含有效内容 Token 的帧**作为终点，否则 TTFT 会被人为低估。
-  - **推理/思考模型（Reasoning Model）的口径区分**：对于先输出 `<think>` 思考过程再输出正文答案的模型，工程上需同时记录 **TTFT（首个思考 Token）** 与 **TTFA（Time To First Answer Token，首个可见答案 Token）**，因为用户体感更受后者影响。
-  - **跨节点时钟同步**：若起点在网关、终点在引擎侧，切忌直接用两台机器的物理时钟相减（存在 NTP 漂移），应在同一观察点（客户端或网关层）用单调时钟（`monotonic clock`）打点计算总 TTFT，各子阶段耗时分别在本地计算后上报 Trace。
+- 网关可以从收到请求计到向下游转发第一个有内容的事件。它看不到完整的客户端到网关时间。
+- 引擎可以从入队计到首次生成，这包括引擎队列。若从首次调度开始计时，要标明排除了此前的等待。分块预填充中间仍可能继续等待。
+- 首个 HTTP 字节、SSE 心跳、角色字段或空文本都可能先于正文到达。明确是否计入推理内容或工具调用，若只观测到一批 token，只能报告首个有效块到达时间。非流式客户端无法仅凭总耗时反推首 token 时间。
 
-**加分项：**
+用同一请求标识关联各阶段，在各端用单调时钟记录耗时，避免直接相减不同机器未校准的时间戳。分别看队列、预填充、首次采样和回传分布。无输出、超时或失败应另报比例，不能记成零延迟。
 
-- **与业务 SLA 契约对齐**：在对外提供 MaaS API 时，网关层计入 `Gateway TTFT`（排除公网客户端弱网抖动）作为平台责任界定，同时在 SDK 侧采集 `Client TTFT` 用于端到端体验监控，二者差值还能精准定位 CDN/公网链路问题。
-- **Chunked Prefill 下的统计注意**：开启 Chunked Prefill 后，长 Prompt 会被拆成多个 Chunk 穿插在 Decode Iteration 中执行，其 Prefill 耗时不再是单次前向时间，而是从首 Chunk 开始到末 Chunk 完成的跨度（含被 Decode 穿插的等待），拆分监控时需明确区分。
-
-> **⚠️ 雷区：** 面试中千万不要笼统回答“从模型开始做 Prefill 算起，不包含排队时间”——这属于典型的只看单卡 Benchmark、缺乏生产级 Serving 视野的误区；同时也要警惕把 SSE 的首个空 `role` 包误算成首字到达时间。
+高负载时排队时间可能非线性增长，对外 SLO 必须包含该段。推理模型还可分别报告首个可见推理内容时间和首个最终答案时间（TTFA）。
 
 **常见追问**：在流式推理压测中，如果你发现网关统计的 TTFT 是 400ms，但客户端（Web/App）体感上报的 TTFT 却高达 1.2s，你会按什么顺序排查这消失的 800ms？
 
@@ -1415,19 +1370,21 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 **详细展开：**
 
 - **从硬件 Roofline 看批次大小（Batch Size）的双刃剑效应**：
-  - Decode 阶段每生成一个 Token 都要把完整模型权重从 HBM 读一遍。当 Batch Size $B$ 从 1 增至 32 时，权重读取开销被 32 个请求平摊，单步耗时 $T_{\text{step}}$ 可能只从 $20\text{ms}$ 略增至 $26\text{ms}$，系统总吞吐从 $50\text{ tok/s}$ 暴涨至 $1230\text{ tok/s}$；
+  - Decode 阶段每生成一个 Token 都要把完整模型权重从 HBM 读一遍。在中短上下文且权重读取占主导时，若 Batch Size $B$ 从 1 增至 32，权重读取开销被 32 个请求平摊，单步耗时 $T_{\text{step}}$ 可能只从 $20\text{ms}$ 略增至 $26\text{ms}$，系统总吞吐从 $50\text{ tok/s}$ 暴涨至 $1230\text{ tok/s}$；
   - 但一旦 $B$ 继续增大（如 128~256）跨过硬件拐点（Roofline Ridge Point）进入 Compute-bound，或 KV Cache 访存量反超权重访存量，单步耗时 $T_{\text{step}}$ 就会随 $B$ 线性攀升（如涨至 $80\sim 120\text{ms}$）。此时虽然总吞吐可能还在微涨，但单个用户的阅读速度已跌破舒适阈值（$<10\text{ tok/s}$），体感明显卡顿。
 - **从排队论与 Little's Law 看排队时延恶化**：
   - 根据利特尔法则 $L = \lambda \cdot W$（平均在途请求数 = 到达率 × 平均系统驻留时间）。为榨干吞吐将请求到达率 $\lambda$ 推近服务极限 $\mu$（利用率 $\rho = \lambda / \mu \to 1$）时，M/G/1 队列的平均排队等待时间 $W_q \propto \frac{\rho}{1 - \rho}$ 会呈双曲线式发散。
   - 此外，如果开启了不合理的静态攒批等待窗口，或者未开启 Chunked Prefill 导致大 Batch 中插队进来一个长 Prefill，所有在途请求都会被强行阻塞等待，TTFT 与 ITL 同步恶化。
 - **从延迟分位数（P50 vs P95/P99）揭示“均值骗局”**：
-  - 均值和 P50 对偶发排队积压与 KV Cache 抢占（Preemption/Swap）极不敏感。当系统在高 Batch 高显存水位运行时，一旦突发几条长上下文请求，引擎被迫把部分正在生成的请求换出或重算（Recompute），这部分倒霉请求的延迟会瞬间飙升 5~10 倍，直接体现在 **P99 TTFT 和 P99 ITL 的剧烈毛刺**上。
+  - 均值和 P50 对偶发排队积压与 KV Cache 抢占（Preemption/Swap）极不敏感。当系统在高 Batch 高显存水位运行时，一旦突发几条长上下文请求，vLLM V0 可换出或重算，V1 通常以重算抢占，外置卸载另看 Connector，这部分倒霉请求的延迟会瞬间飙升 5~10 倍，直接体现在 **P99 TTFT 和 P99 ITL 的剧烈毛刺**上。
   - 而交互式对话中，只要用户一次多轮会话里碰到 1~2 次 P99 慢响应，整体主观印象就会判定“服务变卡了”。
 
 **加分项：**
 
 - **用 Goodput 替代裸 Throughput 作为唯一北极星**：在调优调度参数（`max_num_seqs`、`max_num_batched_tokens`）时，明确以 **“P99 TTFT $\le T_1$ 且 P99 TPOT $\le T_2$ 约束下的最大吞吐”** 为优化目标，主动牺牲极限尾部吞吐换取稳定低延迟。
 - **架构级破局（PD 分离 + Chunked Prefill）**：通过 Prefill-Decode 分离，让 Prefill 池按小 Batch 保低 TTFT、Decode 池按中高 Batch 保高吞吐且互不干扰，是打破吞吐-延迟紧耦合的最有效手段。
+
+连续批处理的有效服务率还会随批量、上下文分布及抢占次数变化，不能对所有并发套用同一个常数。
 
 > **⚠️ 雷区：** 切忌认为“只要 GPU 利用率还没到 100%，继续加大 Batch 就一定稳赚不赔”——在 Decode 期，当 $B$ 大到使单步 KV 读取耗时显著增加时，用户的 TPOT 已经开始线性恶化；同时切忌只汇报平均延迟来证明“优化无副作用”。
 
@@ -1453,34 +1410,34 @@ Kueue 最大的架构亮点是**“解耦了宏观配额准入与微观节点摆
 
 **回答：**
 
-Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮调用、每次携带 10 万 Token 代码库与工具历史，如果每轮都全量重算 Prefill，算力消耗高达 $O(K \cdot L)$ 甚至 $O(K^2)$，TTFT 和成本都将完全失控。
+设 K 轮输入长度分别为 L_i。稠密模型每轮从头预填充，线性层计算随 ΣL_i 增长，因果注意力配对总数为 ΣL_i(L_i+1)/2。若每轮接近固定长度 L，两者分别为 O(KL) 和 O(KL²)。若历史逐轮线性增长，注意力总工作甚至可能随轮数三次增长。
 
 针对其**“同一会话内前缀高度重合、每轮仅末尾追加少量新 Token”**的典型特征，核心系统设计应围绕**“Prefix-Aware 亲和路由 + 多级分布式 KV Cache 池（HBM → Host DRAM → 分布式 NVMe/RDMA 池）+ PD 分离与增量 Prefill”**展开，将重复 Prefill 计算量压降 90%~99%。
 
 **详细展开：**
 
 - **定量痛点分析**：
-  - 假设 100K 上下文在单卡集群上全量 Prefill 需 $8\text{s}$，单会话 200 轮若每次重算，仅 Prefill 就耗时 $1600\text{s}$ 且产生 2000 万输入 Token 算力消耗；若每轮仅新增 500 Token 且前缀命中率达 99.5%，增量 Prefill 耗时可骤降至 $<50\text{ms}$，算力节省超百倍。
+  - 已有 P 个命中位置，本轮新增 U 个 token，投影与 FFN 只需处理新增部分，注意力仍有 UP+U(U+1)/2 个配对。即使前缀命中 99%，也不能直接推出整轮耗时缩短 100 倍。
 - **核心架构四层设计**：
   1. **Session/Prefix-Aware 智能路由层**：
      - 基于 `session_id` + Prompt 前缀块哈希（Block Hash）维护全局 KV 位置索引，优先采用**一致性哈希 + 负载感知（Bounded-load Consistent Hashing）**将同一会话的连续请求路由到持有热 KV 的同一推理节点，避免跨机缓存穿透。
      - 当目标节点过载时，再路由到能通过高速 RDMA 拉取该 KV 块的同机架/同池节点。
   2. **多级分层 KV Cache 存储池（解决 100K 上下文显存爆炸）**：
-     - 100K 上下文在 70B（GQA）BF16 模型下单个会话 KV 约占 $32\text{GB}$（若为 DeepSeek MLA 则压缩至约 $3\sim 5\text{GB}$），HBM 最多常驻几十个会话，而 Coding Agent 轮间存在用户思考或跑单测的 $5\sim 60\text{s}$ 空窗期。
-     - 必须引入**三级缓存体系**：**L1 GPU HBM**（正在执行或极热会话，RadixTree 块级复用）→ **L2 宿主机 DRAM（Pinned Memory）**（轮间异步 Offload 暂存，PCIe 5.0 回传 $32\text{GB}$ 仅需约 $0.6\text{s}$）→ **L3 分布式 KV 缓存集群（如 Mooncake / LMCache over RDMA + NVMe）**（支撑分钟级跨节点共享与超大规模并发会话）。
+     - 以 100000 个位置为例，Llama 3 70B 的 GQA 缓存按 2×80×8×128×2 字节/位置计算，BF16 共 32.768 GB（30.52 GiB）。V3 的 MLA 按 61×(512+64)×2 字节/位置计算，BF16 共 7.0272 GB（6.54 GiB）。FP8 主体均约减半，另计尺度、对齐和复制。
+     - 可把活跃块放在 GPU，工具等待期按预计复用时间和重建成本卸载到主机或远端存储。以 50 GB/s 有效带宽串行回读 32.768 GB 约需 0.66 秒，需与重算耗时比较。
   3. **Prefill-Decode 分离与异步预取（Prefetch）**：
      - 将长上下文增量 Prefill 与高并发 Decode 物理隔离，防止偶尔缓存未命中的 100K 全量 Prefill 打断其他会话的流式输出。
-     - **异步预取优化**：当 Agent 正在执行终端命令/单测即将结束，或网关刚收到新请求进入队列时，提前异步将 L2/L3 的历史 KV Cache 预拉回目标卡 HBM，彻底掩盖加载延迟。
+     - **预取** 利用工具执行或排队窗口提前取回所需的连续前缀，限制预取并发和显存保留时间。
   4. **协议层与应用层防缓存失效设计（关键细节）**：
      - **严格保持前缀不可变（Append-only）**：禁止在 System Prompt 中动态插入精确到秒的时间戳或随意重排历史工具列表，否则第 1 个 Block 哈希变化就会导致后面 100K KV 全盘失效。
-     - **分块哈希与语义压缩**：采用固定 Block Size（如 16/64 Token）的链式哈希（Prefix Tree），仅当上下文逼近窗口上限时做定点 Checkpoint 摘要折叠，而非每轮滑动窗口删头（删头会让 Prefix Cache 100% 失效）。
+     - **历史编辑** 以实际 token、模型版本、位置和隔离标识校验前缀。对标准因果全注意力，中间编辑后只精确复用首次差异前的完整块。后续内容即使文本相同，也可能依赖已改内容。摘要压缩或重新组织上下文会改变模型输入。
 
 **加分项：**
 
 - **面向 Prompt Caching 的差异化计费与淘汰策略**：在多级 KV 池中采用 **LRU + 租户/会话剩余 TTL + 重算代价权重（Cost-Aware Eviction）** 替代纯 LRU——优先保留长上下文且活跃的 Coding 会话 KV，淘汰短上下文易于重算的 KV。
-- **MLA / FP8 KV Cache 协同**：底层模型选型上优先结合 FP8 KV 量化或 MLA 架构，把 100K 上下文的 KV 体积再砍 50%~80%，直接将 L1/L2 可常驻会话并发数翻倍。
+- 分别测量前缀命中 token 占比、跨级回读字节、重算、峰值并发和任务正确率，再决定缓存层次与精度。
 
-> **⚠️ 雷区：** 面试中极易踩的坑是建议“用滑动窗口每轮丢掉最早的 500 个 Token 来控制长度”——这在 Coding Agent 中是灾难性的，因为丢掉头部 Token 会改变所有后续位置的绝对/相对偏移与块哈希，导致 Prefix Cache 命中率直接归零、算力暴涨百倍。
+> **易错点** 会话 ID 只能提供路由线索。权重、适配器、系统提示或历史顺序变化后，必须验证缓存键和权限再复用。
 
 **常见追问**：在分布式多级 KV Cache 架构下，如果客户端在 Coding Agent 会话中途手动修改了历史代码文件（导致上下文中间某 2000 Token 发生变化），从系统和算法层面有哪些办法避免后续 8 万 Token 的 KV 全部重算？
 
@@ -1515,7 +1472,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
   - **标注结果血缘（Provenance）**：每条标注产出记录 `(sample_id, task_id, label_uid, guideline_version, baseline_version, annotator_id, timestamp)`，所有下游训练数据集 Manifest 显式记录所含数据的版本分布。
 - **语义化版本控制（SemVer）防止含义漂移**：
   - **Patch（v1.0.1，向后兼容）**：仅补充典型示例、修正错别字，未改变分类边界，历史数据可直接混用。
-  - **Minor（v1.1.0，增量扩展）**：新增子标签或细化颗粒度（如将“违规”拆分为“涉政/色情”），旧数据在粗粒度上仍有效，可通过版本映射表（Version Mapping Graph）向上聚合兼容。
+  - **Minor（v1.1.0，增量扩展）**：在原有边界内新增互斥且覆盖完整的子标签（跨边界变更应升 Major），旧数据在粗粒度上仍有效，可通过版本映射表（Version Mapping Graph）向上聚合兼容。
   - **Major（v2.0.0，破坏性语义变更）**：修改了核心判定边界（例如“轻微广告”从负样本改为正样本）。系统自动将其标记为**不兼容版本**，严禁训练流水线直接将 v1.x 与 v2.x 标注结果盲目合并。
 - **规范升级后的增量治理与回溯机制**：
   - **影响面分析（Blast Radius）**：发布 Major 变更时，利用已有模型或规则对历史标注库做定向召回，仅筛选受变更边界影响的存量样本进入**增量复标（Delta Re-labeling）**，避免全量返工。
@@ -1525,6 +1482,8 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 - **自动化一致性门禁（IAA Gate）**：新版本规范全量推送标注员前，先在小流量试标集上计算多人标注一致性（Cohen's / Fleiss' Kappa）及与新 Golden Set 的准确率；若 Kappa 骤降，说明新规范表述存在歧义，直接阻断发布。
 - **数据版本与模型训练 GitOps 化**：结合 LakeFS / DVC / Iceberg 的表快照机制，让训练实验记录直接指向不可变的 `(dataset_commit, guideline_version)`，确保多模态/大模型训练实验严格可复现。
+
+两位标注员可用 Cohen’s Kappa，多位标注员可按设计选用 Fleiss’ Kappa。
 
 > **⚠️ 雷区：** 最致命的工程反模式是“为了省事，在后台直接修改了现有标签的描述文案而不升版本号”——这会导致同一字段下上半年和下半年的数据语义完全分裂，模型训练时梯度互相打架，且事后几乎无法排查原因。
 
@@ -1573,6 +1532,8 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 - **多模态分通道隔离**：将轻量文本/图片流与重型长视频流拆分为独立 Topic 和不同 Watermark 策略的流管道，防止视频转码的极端长尾拖慢全平台图文样本的复验时效。
 - **端到端对账（Reconciliation）**：每天定时比对“上游入库样本全集”与“复验完成全集”的差集，自动生成兜底补录任务，将流处理的“近似完备”升级为“最终 100% 完备”。
 
+`allowedLateness` 控制事件时间窗口对迟到记录的保留范围，State TTL 管理状态过期，两者不能代替双流 Join 的时间边界。以样本、规范版本和阶段联合标识结果，配合单调版本号 Upsert 区分重试与合法修订。
+
 > **⚠️ 雷区：** 切忌为了兼容偶尔晚到 12 小时的视频样本，直接把流作业的 `Watermark` 延迟或 `allowedLateness` 暴力拉大到 12 小时——这会导致流引擎状态（RocksDB State）暴涨数十倍引发 OOM 和 Checkpoint 超时，同时把 99% 正常样本的复验延迟全部拖慢。
 
 **常见追问**：在双流 Join 场景（多模态样本流 Join 大模型初审结果流）中，如果大模型推理队列偶发积压导致结果流比样本流晚到 2 小时，超过 State TTL 后该如何避免 Join 丢失？
@@ -1612,12 +1573,14 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 - **离线批处理专属的推理与人审协同降本手段**：
   - **多模态输入瘦身（Token 级省钱）**：视频按场景变化动态抽关键帧（而非固定 1fps 均匀抽帧），图片按任务复杂度动态调整分辨率（Dynamic Resolution），避免无效背景吞噬海量 Visual Token。
   - **离线批量化与潮汐算力**：利用批处理无严格 TTFT 要求的特点，采用**大 Batch Continuous Batching、前缀缓存（相同审核 Prompt 共享 KV）、以及夜间在线推理集群的闲置潮汐卡 / Spot 实例**，将单位推理成本压低 50%~70%。
-  - **用 VLM 输出给“人审提效”**：将 L3 大模型输出的违规截图定位框、关键帧时间戳与判断理由直接呈现给人审界面，把单条人审平均耗时从 30 秒压至 5 秒，大幅降低 $C_{\text{human}}$。
+  - **用 VLM 输出给“人审提效”**：将 L3 大模型输出的违规截图定位框、关键帧时间戳与判断理由直接呈现给人审界面，并随机隐藏部分模型结论做盲审，按质量不下降时的实测人审时间估算 $C_{\text{human}}$。
 
 **加分项：**
 
 - **置信度校准（Confidence Calibration）是协同成败关键**：大模型原始 Softmax 概率往往过度自信（Over-confident），必须使用温度缩放（Temperature Scaling）或 Isotonic Regression 在验证集上校准后再切分双阈值，否则漏放率会远超预期。
 - **人审结果反哺闭环（Active Learning + Distillation）**：把流向 L4 的高价值人审样本持续用于微调 L2 轻量模型与更新 L1 特征库，使漏斗上层拦截率随时间推移持续升高，实现双成本同步长期下降。
+
+可取得判别 Token 的 logits 时，用独立验证集做概率校准，不直接把模型自报置信度当作真实概率。
 
 > **⚠️ 雷区：** 切忌只盯着“把大模型推理费用降了 50%”做局部 KPI，如果因此把人审送审率从 3% 抬高到 15%，公司整体总账单反而可能翻倍；同时切忌忽略人审队列的**产能上限约束**，当人审积压时应动态收紧或放宽 L3 自动放行阈值并触发告警。
 
@@ -1654,7 +1617,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
   - **形态 A：TTFT 突然飙升，但纯计算耗时正常** → 查 `time_in_queue`。常见诱因：上游突发流量微脉冲（Micro-burst）、路由负载不均打偏单实例、或长 Prompt 独占 Prefill 队列导致短请求饿死。
   - **形态 B：Decode 过程中偶发单步 ITL 尖刺（卡顿 $500\text{ms}\sim 3\text{s}$）** → 重点查四大根因：
     1. **Prefill-Decode 干扰**：未开启 Chunked Prefill，中途插入一个 16K 长 Prefill 把所有正在 Decode 的请求强行卡住；
-    2. **KV Cache 抢占（Preemption）**：显存打满触发 `Swap`（HBM→CPU）或 `Recompute`（直接踢掉重算），瞬间拉爆尾延迟；
+    2. **KV Cache 抢占（Preemption）**：显存打满可能触发抢占，vLLM V0 可换出或重算，V1 通常重算，瞬间拉爆尾延迟；
     3. **Host 侧周期性抖动**：Python 垃圾回收（`gc.collect`）、同步写日志刷盘、监控采集锁竞争或操作系统页回收/透明大页（THP）整理；
     4. **底层硬件与通信毛刺**：多卡 TP 场景下某张卡温度墙降频、PCIe/NVLink 瞬时误码重传或宿主机混部噪声（Noisy Neighbor）导致 AllReduce 同步卡顿。
 - **第三步：体系化压降尾延迟**：
@@ -1666,6 +1629,8 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 - **区分“全集群同步毛刺”与“单实例孤立毛刺”**：若所有实例在同一秒出现 P99 尖刺，优先排查上游定时批处理突发、共享存储/配置中心抖动或公共依赖（如风控/Tokenizer 服务）；若仅单实例毛刺，则直接聚焦该机硬件降频、混部抢占或流量倾斜。
 - **NCCL 慢卡探针**：在大规模 TP/EP 推理中，部署后台轻量心跳探针监控每张卡的时钟频率（`SM Clock`）与单步耗时方差，发现降频卡 10 秒内自动踢出负载均衡池。
+
+只在有余量时发送对冲请求，限制额外并发和重试总量并取消落败请求。若关闭自动 GC，还需安排空闲回收并监测 RSS。
 
 > **⚠️ 雷区：** 切忌看到 P99 偶尔毛刺就盲目加机器扩容——如果是因为未开 Chunked Prefill、Python GC 停顿或单张卡过热降频导致的毛刺，即使把集群扩容一倍、平均负载降到 20%，P99 毛刺依然会照常出现。
 
@@ -1689,34 +1654,17 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **参考回答**：
 
-**回答：**
+**弹性与排空** 按队列等待、输入输出 token 速率、TTFT、ITL、可用 KV 和启动时间预估扩容需求。保留热副本或本地权重缓存，完成模型加载、通信初始化与预热后再宣告就绪。缩容时先停止新请求，给在途流式请求留出完成时间。热点前缀可提前复制或预热，超过期限的会话按协议恢复。
 
-大模型推理集群的弹性与高可用难点在于**“扩容冷启动极慢（权重加载动辄数十秒到数分钟）”**和**“缩容/故障易打断长流式连接与 KV 状态”**。
+**故障检测** 分开探测进程存活、请求就绪、实际前向、GPU Xid 和通信组健康。故障副本先摘流，只有满足幂等和输出恢复条件才重试，已发出的 token 不能直接重复发送。
 
-- 因此平滑扩缩容必须结合**预测性弹性 + 冷启动加速 + 优雅排空（Graceful Drain）**；
-- 故障恢复依赖**细粒度健康探针 + 网关秒级摘流与重试**；
-- 而面对 OOM，绝不能等进程被 Linux OOM-Killer 强杀才反应，必须设计**事前显存预算准入 → 事中三级自动降级（限并发/切短上下文/降级小模型）→ 事后自动重启恢复**的纵深防线。
+**内存分级处置**
 
-**详细展开：**
+1. 启动时按实例预算扣除权重、激活、工作区和图开销。入口校验长度，依据可用槽位和在途 token 做准入。
+2. KV 物理块不足属于调度容量压力，可排队、减少新长请求、回收无引用块、抢占重算或路由到其他副本。若要更换模型、截断上下文或更改采样语义，必须符合业务约定。
+3. 真正的 CUDA 内存分配失败还可能来自池外激活、通信缓存或碎片。保存现场并停止继续派发。TP/PP 中单 rank 失败可能让其他 rank 卡在集合通信，应由独立控制通道协调中止。不能可靠恢复时让整个受影响副本快速退出并由监管进程重建，避免某一 rank 单独跳过步骤。
 
-- **平滑扩缩容设计**：
-  - **打破冷启动滞后（扩容侧）**：不能只靠 CPU/GPU 利用率做被动 HPA，应基于**实时队列深度（Waiting Queue）、KV Cache 水位（如 $>75\%$）与预测性潮汐模型**提前触发扩容；同时配合**预热温池（Warm Pool，宿主机常驻镜像与本地 NVMe 权重缓存）+ 预切分权重并发直读 + 训推混部弹性借卡**，把新实例就绪时间从 5 分钟压至 30 秒内。新节点必须跑完 Warmup（CUDA Graph 捕获）后才通过 Readiness Probe 接入流量。
-  - **无损缩容（缩容侧）**：严格执行 **Graceful Shutdown**：先从网关/服务发现摘除节点停止接新请求 → 等待存量 SSE 流式请求自然生成完毕（设置合理 `terminationGracePeriodSeconds`，如 60~120s）→ 若存在超长未完请求，由网关侧支持断点续传或返回可重试错误码后再终止容器，同时设缩容冷却窗口防震荡（Thrashing）。
-- **故障检测与快速恢复**：
-  - **多维探针**：Liveness/Readiness 探针不仅查 HTTP `/health` 200，还需周期性探测 **GPU Xid 硬件错误、NCCL 通信 Hang 住（Watchdog 超时）以及单步 Decode 响应超时**，防止“进程活着但 GPU 死锁”的假活节点吃流量。
-  - **秒级隔离与跨可用区容灾**：网关层开启连续失败/超时熔断（Passive Health Check），1~3 秒内将故障实例踢出路由并把未吐首字的请求自动重试到健康节点；底层 K8s Operator 自动驱逐故障 Pod、对问题物理机打污点（Taint）并原地或异机拉起新副本。
-- **OOM 预防与多级自动降级机制**：
-  - **L0 事前预防**：启动时按 `gpu_memory_utilization`（如 0.85~0.90）静态预分配 KV Cache 池并留足 Activation/CUDA Graph 显存余量，杜绝运行时动态 `cudaMalloc` 碎片化引发 OOM；入口网关按 `max_model_len` 硬性校验截断超长输入。
-  - **L1 轻度拥塞降级（KV 水位 $>85\%$）**：暂停接收新长上下文请求或动态收紧 `max_num_seqs` / `max_tokens` 上限，优先保障存量高优 SLA 请求完成，低优请求排队或降级。
-  - **L2 逼近 OOM 降级（KV 水位 $>95\%$ 或高频抢占）**：自动关闭高显存特性（如 Beam Search 降级为 Greedy、暂停投机解码草稿树、将冷 Prefix KV 异步 Offload 至 Host DRAM 或直接驱逐非活跃缓存），并对非 VIP 流量执行**自动降级路由至轻量小模型 / 备用池**。
-  - **L3 极端 OOM 兜底与自愈**：一旦捕获 `CUDA OutOfMemoryError`，引擎立即中止当前触发 OOM 的超大单条请求并释放其 KV Blocks（而非整个 Worker 崩溃），返回 429/503 触发网关切换；若进程不可恢复崩溃，Supervisor/K8s 自动以更保守并发参数重启并告警。
-
-**加分项：**
-
-- **Serverless / 内存快照极速唤醒**：在前沿弹性推理平台中，利用 CRIU GPU Checkpoint/Restore 或将冷实例权重常驻宿主机内存（Pinned Host RAM），扩容时直接走 PCIe H2D 恢复状态，可将 70B 实例冷启动压缩至 5~10 秒级。
-- **双活模型兜底（Model Fallback）**：当大模型池因突发流量整体过载或 OOM 告警时，LLM Gateway 按业务分级自动将非核心流量无感降级到高吞吐小模型，保住整体服务可用性（SLA）。
-
-> **⚠️ 雷区：** 切忌把 K8s 默认的 CPU/GPU 利用率当成大模型推理的唯一扩缩容指标——GPU 利用率在低并发时也可能虚高，而真正决定系统是否即将崩盘的是**KV Cache 水位、等待队列长度和 TTFT SLO 违约率**；缩容时若不做优雅排空直接 `SIGKILL`，会造成线上大面积流式输出中途截断。
+主机常驻权重或 CRIU 配合 CUDA 检查点可降低部分冷启动成本，但受驱动、设备、通信状态和内存带宽限制。例如仅 140 GB 权重按有效 50 GB/s 回写已需约 2.8 秒，还未计恢复与预热。实际用就绪时间分布设定冗余。
 
 **常见追问**：在缩容或节点升级触发优雅排空（Drain）时，如果该节点上存有大量 Coding Agent 的热点 Prefix KV Cache，你如何避免摘流后新路由节点瞬间发生缓存雪崩导致 TTFT 飙升？
 
@@ -1752,7 +1700,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
   - 这样即使两个租户发送一字不差的 Prompt，其 Radix Tree 路径和物理 Block 索引也完全正交，从数据结构层面 100% 杜绝跨租户命中同一份 KV Cache。
   - 仅对平台官方声明的**公共只读前缀（Public System Prompt）**允许显式挂载到全局 `public` 命名空间共享，私有业务数据严格走租户私有命名空间。
 - **第二层：防侧信道泄露与显存清理（安全合规）**：
-  - **防跨租户 Timing Side-Channel**：因为 `tenant_id` 隔离，租户 A 永远无法命中租户 B 的 KV，彻底封堵了通过 TTFT 耗时差异探测他方机密 Prompt 的攻击路径。
+  - **防跨租户 Timing Side-Channel**：因为 `tenant_id` 隔离，租户 A 永远无法命中租户 B 的 KV，降低了跨租户命中探测风险，共享池竞争仍需配额和容量隔离。
   - **显存块安全回收（Zeroing / Scrubbing）**：当租户 A 释放物理 KV Block 并重新分配给租户 B 前，对于金融/政务等高密级租户，在分配或回收路径上执行轻量异步清零（`cudaMemsetAsync`）或确保新写入完全覆盖，避免越界读导致残留激活泄露。
 - **第三层：租户级缓存配额与防淘汰干扰（QoS 隔离）**：
   - **分层配额淘汰（Per-Tenant LRU / Quota）**：若所有租户共用一个全局 LRU 淘汰队列，某租户突发刷屏会把高优租户辛苦预热的 System Prompt KV 全部挤出。应为每个租户维护独立的最小保底缓存配额（Reserved Blocks）和最大上限（Hard Cap），淘汰时优先驱逐超额租户的冷 Block，避免缓存抖动。
@@ -1764,6 +1712,8 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 - **LoRA 多租户场景联动**：在 S-LoRA / Punica 多租户 LoRA 混部中，不同租户挂着不同 LoRA 权重，即便 Base Model 和 Prompt 完全一样，算出来的 KV Cache 数值也完全不同，因此哈希 Key **必须强制包含 `lora_id` 和版本哈希**，否则会直接导致输出乱码或语义串味。
 - **全局安全审计校验**：在网关注入经过鉴权签名的可信 `X-Verified-Tenant-ID`（禁止信任客户端透传的未校验 Header），防止恶意用户伪造 `tenant_id` 撞库。
+
+可由可信网关鉴权后覆盖客户端字段，借助 `cache_salt` 将隔离域注入首块并沿父哈希传播。若另做显存清零，应把写带宽开销计入预算，强隔离场景优先分池。
 
 > **⚠️ 雷区：** 切忌只靠“在 Token 序列最前面人为拼接一段 `[TENANT_123]` 文本”来做 Prefix 隔离——这不仅会污染模型语义、浪费上下文长度并影响生成质量，而且一旦模型对这段文本产生注意力偏移还会引发越狱或信息泄露风险；正确做法是在**引擎底层 Block Hash 元数据层**隔离，绝不污染模型输入 Token。
 
@@ -1779,43 +1729,23 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **高频程度**：★★★
 
-**考察点**：排队论（M/M/1 与 M/G/1 Pollaczek-Khinchine 公式）在在线推理服务中的定量解释：为何系统利用率达到 80% 临界区时排队延迟呈非线性爆炸，叠加大模型请求长度高方差导致 P99 尾延迟翻三倍以上。
+**考察点**：GPU 忙碌率与排队负载的差别，平均等待时间和响应时间分位数的适用条件。
 
 **回答框架**：
 
-1) 核心结论：排队延迟随系统利用率 ρ 呈 1/(1-ρ) 双曲线发散，叠加 LLM 请求长度方差极大（高变异系数 C_s^2），在 ρ=80% 时排队等待时间迅速吞噬正常服务时间，造成 P99 尾延迟成倍飙升；2) 排队论公式定量推导（M/M/1 与 M/G/1 对比）；3) 大模型推理特有的放大效应（高方差、Prefill 队头阻塞、KV 抢占雪崩）；4) 生产水位控制与工程解法。
+区分监控指标与负载强度，先用 M/M/1 给出尾延迟算例，再分析真实系统的服务时间分布。
 
 **参考回答**：
 
-**回答：**
+**利用率和负载**
 
-在线推理服务中 GPU 利用率达到 80% 时 P99 尾延迟往往翻三倍甚至更高，本质上是**排队论中的非线性拥塞拐点效应（Hockey-stick Curve）**叠加了**大模型推理请求处理时间的高方差特性**。根据经典排队论公式，等待时间与 $\frac{\rho}{1-\rho}$ 成正比：当利用率 $\rho$ 从 50% 爬升到 80% 时，仅 $\frac{\rho}{1-\rho}$ 因子就暴涨了 4 倍；而大模型请求的长度方差极大、且高负载下极易触发 KV Cache 抢占与长 Prefill 队头阻塞，进一步把尾部（P99）延迟急剧放大。
+单看 GPU 利用率达到 80% 不能推出 P99 翻三倍。NVML 的 GPU 利用率反映采样窗口中有内核运行的时间占比。排队模型里的 ρ 反映到达工作量相对服务能力的比例，二者没有固定换算关系。
 
-**详细展开：**
+**一种能出现三倍的简化模型** 在先来先服务、泊松到达、独立指数服务时间的稳态 M/M/1 中，设到达率 λ、服务率 μ、ρ=λ/μ<1。包含排队和服务的响应时间满足 `P(T>t)=exp(−(μ−λ)t)`，故 P99 为 `ln(100)/[μ(1−ρ)]`。固定 μ 时，ρ 从 0.4 到 0.8 会使 P99 变为 3 倍。从 0.5 到 0.8 则为 2.5 倍。基线非常重要。
 
-- **排队论定量推导（为什么 80% 是危险拐点）**：
-  - **M/M/1 模型基准**：设请求到达率为 $\lambda$，单节点平均服务率为 $\mu$（平均服务时间 $E[S] = 1/\mu$），系统利用率 $\rho = \lambda / \mu$。平均排队等待时间为：
-    $$W_q = \frac{\rho}{1 - \rho} \cdot E[S]$$
-    平均总响应时间 $W = W_q + E[S] = \frac{1}{1 - \rho} E[S]$。
-    - 当 $\rho = 50\%$ 时，$W = 2 E[S]$（等待占 1 倍，总耗时 2 倍）；
-    - 当 $\rho = 80\%$ 时，$W = 5 E[S]$（等待占 4 倍，总耗时 5 倍，已达 $\rho=50\%$ 时的 $2.5\times$）；
-    - 若瞬时微突发把 $\rho$ 推至 $90\%$，$W = 10 E[S]$，延迟直接暴涨至 10 倍！
-  - **M/G/1 模型（Pollaczek-Khinchine 公式，更贴近 LLM 真实分布）**：大模型请求的输入/输出长度绝非指数分布，而是典型的**重尾分布（Heavy-tailed，如短问答 100 Token 与长代码/思考 16K Token 混跑）**。此时等待时间公式为：
-    $$W_q = \frac{\rho}{1 - \rho} \cdot \frac{1 + C_s^2}{2} \cdot E[S]$$
-    其中 $C_s^2 = \text{Var}(S) / (E[S])^2$ 为服务时间的平方变异系数。大模型场景下 $C_s^2$ 常高达 $5\sim 20$（远大于指数分布的 1），导致平均等待时间直接被放大数倍；叠加泊松突发到达，**P99 尾延迟（反映极端排队叠加长请求的尾部）翻三倍以上是必然规律**。
-- **大模型推理在 80% 水位下的三大特有放大器**：
-  1. **Batch 膨胀与单步耗时上升**：高利用率下 Continuous Batching 并发数拉满，Decode 单步 TPOT 本身已经变慢，反过来进一步降低了有效服务率 $\mu$，形成正反馈恶化。
-  2. **长 Prefill 队头阻塞（HOL Blocking）**：在 80% 高负载队列中，只要突然混入一个 32K 长 Prompt，若未做好分块/分离，其数秒的 Prefill 计算会让排在后面的几十个短请求排队时间瞬间跳涨。
-  3. **KV Cache 显存临界抢占（Preemption Cliff）**：GPU 利用率高通常伴随 KV 显存逼近上限，一旦触发 Swap/Recompute，系统有效算力骤降，实际 $\rho$ 瞬间突破 $1.0$，队列发生雪崩式积压。
+**真实推理系统** 提示和输出长度不同，长请求可能阻塞短请求。对符合 M/G/1 假设的队列，平均排队时间为 `λE[S²]/[2(1−ρ)]`，S 为服务时长。这解释了方差为何重要，但没有直接给出 P99。连续批处理、分块预填充、抢占和多实例路由还会改变服务过程。高负载时批量增长、长 Prefill 干扰及 KV 抢占可能进一步压低有效服务率。用真实到达流量回放，分长度桶观察排队、TTFT 和 ITL 分位数，并比较限流、分池或扩容前后的结果。
 
-**加分项：**
-
-- **多服务台（M/G/c）池化效应（大池子优于小池子）**：根据 Erlang-C 公式，在相同 $\rho=80\%$ 下，将 10 个独立单副本小池合并为 1 个 10 副本统一调度大池，排队概率和 P99 等待时间会大幅下降（统计复用增益）。
-- **工程水位红线与削峰手段**：对强交互在线推理服务，生产上通常将稳态 **GPU/KV 利用率安全水位控制在 60%~70%** 留足突发缓冲（Headroom）；若要突破 80% 压榨成本，必须配合 **长短请求分池（降低 $C_s^2$ 方差）、PD 分离、Chunked Prefill 以及离线低优批处理混部（抢占式填缝）**。
-
-> **⚠️ 雷区：** 面试时切忌只背 M/M/1 公式而漏掉 **M/G/1 中服务时间方差 $C_s^2$ 的决定性作用**——在大模型推理中，即使把利用率降到 60%，如果不隔离超长请求导致方差极大，P99 依然会非常难看；同时也不要把“GPU 利用率 80%”简单理解为“还有 20% 线性余量”。
-
-**常见追问**：既然高方差（大 C_s^2）会剧烈放大 M/G/1 排队尾延迟，在业务无法限制用户 Prompt 长度的前提下，你会如何通过调度队列与路由架构设计来人为降低单池的服务时间方差？
+**常见追问**：如果无法限制用户的输入长度，如何评估长短请求分池和分块预填充对短请求 P99 与总体吞吐的影响？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b196104000000002501f612)
 
@@ -1844,7 +1774,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 - **配额管理体系（如何平衡隔离性与显存利用率）**：
   - **静态硬切分 vs 弹性配额**：纯静态切分显存虽然隔离彻底，但闲置租户的 KV 块无法借给别人，显存利用率极低。正确做法是**按租户等级分配三元组 `(min_reserved, weight, max_cap)`**：
     - **Reserved（保底配额）**：高优/付费大租户独享最低可用 KV Block 数，保证任何情况下不被饿死；
-    - **Shared Pool（弹性共享池）**：未被占用的保底块与公共余量组成共享池，按权重（DRF / 加权公平）动态借给活跃租户，最大化整体显存利用率；
+    - **Shared Pool（弹性共享池）**：未被占用的保底块与公共余量组成共享池，单一资源按加权公平、多种资源联合分配时可按 DRF动态借给活跃租户，最大化整体显存利用率；
     - **Max Cap（硬上限）**：限制单个租户最多可占用的显存比例（如不超过总池的 40%），防止单租户垄断整卡。
   - **实时精确记账（Block Accounting）**：在引擎 `BlockManager` 中为每个租户维护 `active_blocks`（正在生成占用）和 `cached_blocks`（Prefix Cache 驻留占用）两个计数器。对跨租户公共前缀块（如平台公共 System Prompt）单独立账不重复扣减租户配额。
 - **突发流量（Burst Traffic）隔离机制**：
@@ -1857,8 +1787,10 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **加分项：**
 
-- **显存碎片与大块预留防死锁**：在多租户长短上下文混部时，短请求不断申请释放导致 Block 虽不连续（PagedAttention 已解决物理碎片）但可能出现“大量租户各占一点导致总预估未来 Decode 显存超发”的**显存死锁（Live-lock）**。引擎需基于 `current_len + expected_output_len` 做乐观/悲观显存预留校验。
+- **显存碎片与大块预留防死锁**：在多租户长短上下文混部时，短请求不断申请释放导致 Block 虽不连续（PagedAttention 已解决物理碎片）但可能出现“大量租户各占一点导致总预估未来 Decode 显存超发”的**显存活锁（反复抢占重试但无法推进）**。引擎需基于 `current_len + expected_output_len` 做乐观/悲观显存预留校验。
 - **借用回收平滑机制**：当低优租户借用了高优租户的 Reserved 配额、此时高优租户突然上量时，通过“优先停发低优新请求 + 优先完成快结束的低优请求释放显存”实现平滑回收，避免粗暴全量 Recompute 浪费算力。
+
+例如 vLLM V1 常以重算抢占，若一再选中同一请求，需升级优先级或限制新请求准入。
 
 > **⚠️ 雷区：** 切忌只按 QPS/RPS 做多租户隔离——一个 QPS=1 但每次带 100K 上下文的租户，其消耗的 KV Cache 显存相当于 100 个 QPS=1、上下文 1K 的普通租户；多租户 KV 隔离必须以 **Block/Token 显存消耗量** 为核心度量单位。
 
@@ -1884,7 +1816,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **回答：**
 
-传统 API 网关（如 Nginx/Envoy/Kong）面向的是**毫秒级、短连接、单次请求资源消耗近似均匀、完全无状态**的微服务 RPC；而 LLM Gateway 面对的是**秒级至分钟级长连接流式响应（SSE）、单次请求算力消耗相差千倍（100 Token vs 100K Token）、强依赖 Prefix KV Cache 状态亲和、且按输入/输出 Token 异构计费**的大模型流量。
+传统 API 网关（如 Nginx/Envoy/Kong）面向的是**毫秒级、短连接、单次请求资源消耗近似均匀、完全无状态**的微服务 RPC；而 LLM Gateway 面对的是**秒级至分钟级长连接流式响应（SSE）、单次请求长度可相差千倍，注意力算力差距可能更大（100 Token vs 100K Token）、强依赖 Prefix KV Cache 状态亲和、且按输入/输出 Token 异构计费**的大模型流量。
 
 这种底层负载特征的剧变，决定了 LLM Gateway 在路由、流控、熔断和降级策略上必须做全方位的语义化重构。
 
@@ -1899,14 +1831,14 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
   - **LLM Gateway**：必须采用 **RPM + TPM（Tokens Per Minute）+ 并发 Inflight Token 预算**的多维限流。更关键的是**输出 Token 数量在请求进入时未知**——因此需采用**“两阶段扣减（Pre-reserve & Post-reconcile）”**：入口先按 `input_tokens + estimated_output`（或 `max_tokens` 折算）预扣配额，流式结束统计真实 `usage` 后多退少补，同时支持按输入/输出差异化权重计费（通常输出权重为输入的 3~5 倍）。
 - **熔断（Circuit Breaking）策略的不同**：
   - **传统网关**：通常看 5xx 错误率或整体响应超时（如 $>500\text{ms}$）触发熔断。
-  - **LLM Gateway**：不能用总耗时（E2E Latency）判超时（长生成跑 60 秒完全正常），而必须拆分为 **TTFT 超时（首字卡死）** 与 **ITL / Chunk 间超时（流式吐字中断）**；此外还要识别模型语义级软故障（如重复死循环、空输出、429 算力配额耗尽）触发上游/供应商级熔断，并支持对**尚未吐出首个 Token 的请求**做透明无感重试（一旦已吐首字则不可直接重放，否则客户端内容错乱）。
+  - **LLM Gateway**：不能用总耗时（E2E Latency）判超时（长生成跑 60 秒完全正常），而必须拆分为 **TTFT 超时（首字卡死）** 与 **ITL / Chunk 间超时（流式吐字中断）**；此外还要识别模型语义级软故障（如重复死循环、空输出、429 算力配额耗尽）触发上游/供应商级熔断，并支持对**建连失败、明确拒载或已确认未进入 Prefill 的请求**在幂等与重试预算内退避重试（一旦已吐首字则不可直接重放，否则客户端内容错乱）。
 - **降级（Fallback / Degradation）策略的不同**：
   - **传统网关**：降级多为返回静态兜底 JSON、走缓存或关闭非核心接口。
   - **LLM Gateway**：支持丰富的**语义与算力阶梯降级**——1）**模型降级**：高优大模型池过载时，自动将非核心流量无感切至同系列小模型或低价量化版；2）**跨厂商/跨地域容灾切换**：自建集群打满时溢流至云厂商 API，自动完成协议与参数映射；3）**参数降级**：动态收紧 `max_tokens`、关闭深度思考（Reasoning）或关闭高耗时的多路采样。
 
 **加分项：**
 
-- **流式“僵尸请求”快速止损（Cancellation Propagation）**：大模型生成极耗算力，LLM Gateway 必须精准监听客户端 TCP FIN/RST 事件，毫秒级向推理引擎传递 Abort 信号释放 GPU 计算槽位与 KV Cache，在移动弱网场景下可节省 10%~20% 无效算力。
+- **流式“僵尸请求”快速止损（Cancellation Propagation）**：大模型生成极耗算力，LLM Gateway 必须精准监听客户端 TCP FIN/RST 事件，毫秒级向推理引擎传递 Abort 信号释放 GPU 计算槽位与 KV Cache，减少无效解码，收益取决于断连率与剩余生成长度。
 - **语义缓存（Semantic Cache）**：在网关层结合向量检索对高频相似问答直接命中缓存返回，绕过后端 GPU 推理，这是传统基于精确 URL/参数缓存的网关所不具备的能力。
 
 > **⚠️ 雷区：** 切忌把传统网关的“固定总超时时间（如 10s）”和“任意超时自动重试”照搬到 LLM Gateway——10s 总超时会误杀所有正常的长文本生成，而在请求已经执行了 10 秒甚至已吐出部分 Token 后盲目重试，会引发成倍的 GPU 算力雪崩和客户端输出拼错。
@@ -1927,42 +1859,17 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **回答框架**：
 
-1) 核心结论：8 卡 A100-80GB 部署 7B 模型，最优拓扑是 8 个单卡独立副本（TP=1, PP=1, Replicas=8），除非对极低单请求延迟有变态要求才考虑 TP=2；2) 定量容量估算：先算显存与最大并发，再按 Roofline 算 Prefill 算力与 Decode 带宽极限，折算单卡与 8 卡 QPS；3) P99 延迟构成与估算；4) TP/PP/副本数选型权衡。
+1) 固定卡型、模型与业务负载。2) 按实际 KV 头数估算容量。3) 用时分卡时估算吞吐。4) 对照 TP、PP 和副本配置，在目标流量下测 P99。
 
 **参考回答**：
 
-**回答：**
+先固定卡型、权重与 KV 精度、到达过程、输入输出分布和目标 SLO。以 8 张 A100 80GB SXM、BF16、输入 1024 和输出 256 为例。
 
-在 8 卡 A100（80GB HBM2e，显存带宽 $2\text{TB/s}$，FP16 Tensor Core 算力 $312\text{TFLOPS}$）上部署 7B（BF16 权重约 $14\text{GB}$）在线推理服务，**最核心的拓扑结论是：优先选择 `TP=1, PP=1, 8 个独立副本（Replicas=8）`**。
+**容量** Qwen2.5-7B 约 7.61B 参数，权重约 15.22 GB（14.17 GiB）。28 层、4 个 KV 头、头维 128，每位置 2×28×4×128×2=56 KiB，1280 个位置约 70 MiB。对照 Llama 3 8B 的 32 层、8 个 KV 头为 128 KiB/位置，Llama 2 7B 的 32 层、32 个 KV 头为 512 KiB/位置。实际并发还要扣除激活、工作区、图、页内空位和峰值预留。
 
-因为单张 A100 就能轻松装下 7B 模型并剩余超 $55\text{GB}$ 显存给 KV Cache，完全无需跨卡切分引入通信开销；8 副本不仅总吞吐线性扩展 8 倍，还能通过大池子负载均衡大幅压低排队尾延迟。
+**吞吐** 用 2×7.61B×1024 粗估主要线性计算约 15.6 TFLOP。若有效算力 156 TFLOPS，这部分约需 0.10 秒。解码时若主要权重每步读取一次，单看权重的带宽下界为 15.22 GB/2039 GB/s≈7.46 ms，实际还要计 KV、激活与调度。假设预填充和解码时分使用 GPU，批量 B=32、实测解码每步 15 ms，则单请求摊销卡时约 0.10+256×0.015/32=0.22 秒，约 4.55 请求/秒/卡。八副本理想约 36.4 请求/秒，仅作示例。
 
-**详细展开：**
-
-- **第一步：明确业务假设与显存容量估算（以 Llama/Qwen-7B GQA 为例）**：
-  - 典型负载假设：平均输入 $L_{\text{in}} = 1024$，平均输出 $L_{\text{out}} = 256$（总长 $1280$）。
-  - 单卡显存拆解（A100 80GB，预留 10% 余量，可用 $72\text{GB}$）：
-    - 模型权重（BF16）：$7\text{B} \times 2\text{B} \approx 14\text{GB}$；Activation/CUDA Graph 开销约 $4\text{GB}$；剩余 **$54\text{GB}$ 可用于 KV Cache**。
-    - 单 Token KV 显存（以 32 层、8 KV Heads、Head Dim 128、BF16 为例）：$2 \times 32 \times 8 \times 128 \times 2\text{B} = 128\text{KB/token}$。
-    - 单条请求平均占用 KV：$1280 \times 128\text{KB} \approx 160\text{MB}$。
-    - 单卡理论最大并发数：$54\text{GB} / 160\text{MB} \approx 337$ 条（保守留 20% 突发缓冲，稳态最大并发约 $250$）。
-- **第二步：Roofline 瓶颈分析与 QPS 定量估算**：
-  - **Decode 带宽上限（通常为主瓶颈）**：单步读取 $14\text{GB}$ 权重 + 并发 $B$ 的 KV Cache。设目标稳态单卡并发 $B = 64$，每步 KV 读取约 $64 \times 160\text{MB} \approx 10.2\text{GB}$，总访存 $24.2\text{GB}$。按实际有效带宽利用率（MBU $\approx 65\%$，即 $1.3\text{TB/s}$）计算，单步 Decode 耗时 $\text{TPOT} \approx 24.2 / 1300 \approx 18.6\text{ms}$，单卡 Decode 吞吐 $\approx 64 / 0.0186 \approx 3440\text{ tok/s}$。
-  - **Prefill 算力上限**：单条 1024 输入的 Prefill 计算量约 $2 \times 7\text{B} \times 1024 \approx 14.3\text{TFLOPs}$。按有效 MFU $50\%$（$156\text{TFLOPS}$）计算，单条纯 Prefill 耗时约 $92\text{ms}$。
-  - **综合算力分摊与 QPS**：在稳态下每个请求需 $92\text{ms}$ Prefill 算力时间 + $256 / 3440 \approx 74\text{ms}$ Decode 折算时间（注：Chunked Prefill 下两者共享 GPU 时间片），单卡理论极限吞吐约 $1 / (0.092 + 0.074) \approx 6.0\text{ QPS}$；按在线 SLO 安全水位（利用率 $\rho = 65\%\sim 70\%$）折算，**单卡有效 Goodput 约 $4\sim 4.5\text{ QPS}$，8 卡总 QPS 约 $32\sim 36\text{ QPS}$**（若开启 FP8/AWQ INT4 量化或 Prefix Cache 命中，QPS 可再翻 $1.5\sim 2.5\times$）。
-- **第三步：P99 延迟估算（TTFT & E2E）**：
-  - 在 8 副本（M/G/8 队列）、$\rho = 65\%$ 水位下，排队概率低，P50 TTFT 约 $120\sim 180\text{ms}$；计入输入长度长尾（如 P99 输入为 4K，纯 Prefill 约 $360\text{ms}$）及微突发排队，**P99 TTFT 约 $500\sim 800\text{ms}$**；P99 TPOT 约 $25\sim 35\text{ms}$，P99 E2E（512 输出长尾）约 $12\sim 18\text{s}$。
-- **第四步：PP、TP 与副本数选型原则**：
-  - **绝对不选 PP（Pipeline Parallelism）**：PP 会增加单请求首字延迟和流水线气泡，仅用于单机显存装不下的超大模型跨机部署，7B 用 PP 纯属负优化。
-  - **慎用 TP（Tensor Parallelism）**：7B 切 `TP=2` 每层都要做 2 次 `AllReduce`，虽然单请求 Decode 延迟可从 $18\text{ms}$ 降到约 $11\text{ms}$，但通信开销导致整体吞吐折损约 15%~25%；**仅当业务有极端低延迟硬指标（如语音对话要求 TPOT $<12\text{ms}$ 或单请求 100K 超长上下文显存受限）时才考虑 `TP=2, Replicas=4`**。
-  - **默认最优解 `TP=1, PP=1, Replicas=8`**：零跨卡通信损耗、最高 Goodput、且单卡故障仅影响 $1/8$ 算力，容错性最佳。
-
-**加分项：**
-
-- **A100-40GB vs 80GB 差异**：若是 A100-40GB（带宽 $1.55\text{TB/s}$），可用 KV 显存减半至约 $20\text{GB}$，长上下文（32K）场景下会提前触发显存瓶颈，此时需开启 FP8/INT8 KV Cache 量化，或在超长窗口场景下评估 `TP=2`。
-- **真实压测校准**：理论估算基于均值与理想 MFU/MBU，上线前必须用线上真实长度分布（含长尾）做 Open-loop 压测校准拐点。
-
-> **⚠️ 雷区：** 面试中最常见的错误是“看到 8 卡 A100 就习惯性说开 `TP=8` 跑 7B 模型”——7B 模型单层隐藏维度仅 4096，切到 `TP=8` 后每卡矩阵极小、Tensor Core 严重吃不饱且 64 次 NVLink AllReduce 通信占比反超计算，总吞吐会惨跌 50% 以上！
+**选型** 先测 TP=1、PP=1、八独立副本。若单卡时延或 KV 容量不够，比较 TP=2 的四副本等组合。PP 需考虑气泡与跨阶段通信。回放真实突发和长短请求，逐级提高到达率，测量排队、TTFT、ITL、端到端 P99 和失败率。均值和理论带宽推不出 P99。
 
 **常见追问**：如果现在模型从 7B 换成 70B（BF16 约 140GB），同样在 8 卡 A100-80GB 上部署，你会在 `TP=4, Replicas=2` 和 `TP=8, Replicas=1` 之间如何做量化权衡？
 
@@ -1986,10 +1893,10 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **回答：**
 
-- 当大模型推理集群扩展至万卡规模（如 1250 台 8 卡机）时，系统面临从量变到质变的四大核心挑战：**1）全局调度与状态同步复杂度爆炸；
+- 当大模型推理集群扩展至万卡规模（如 1250 台 8 卡机）时，系统面临从量变到质变的四大核心挑战：1）全局调度与状态同步复杂度爆炸；
 - 2）硬件故障从“偶发事故”变为“每小时都在发生的常态”；
 - 3）超大规模 MoE/PD 分离带来的跨机 RDMA 网络拥塞；
-- 4）日夜潮汐波动与多模型碎片化导致的整体算力利用率低下**。
+- 4）日夜潮汐波动与多模型碎片化导致的整体算力利用率低下。
 
 解决这些问题必须依靠分层分布式调度、全自动硬件自愈底座、拓扑感知通信架构和弹性混部体系。
 
@@ -1999,7 +1906,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
   - **痛点**：万卡集群承载数千个推理实例、数十个模型与海量动态 Prefix Cache。若用单中心路由器实时感知每个实例的队列深度与 KV Radix Tree 索引，控制面会瞬间因心跳与元数据风暴打崩。
   - **解法**：采用**两级/分层调度架构**——全局控制面按区域/模型池做粗粒度容量编排与配额切分，局部无中心化网关集群（如基于一致性哈希 + 局部 P2C/Power-of-Two-Choices 采样 + 分布式 KV 元数据分片）在亚毫秒内完成请求路由。
 - **挑战二：常态化硬件容错与慢节点治理（Resilience）**：
-  - **痛点**：单卡年化故障率哪怕只有 2%，万卡集群平均**每天都会坏 0.5~2 张卡**（HBM ECC、Xid、NVLink 降级、光模块闪断）；更隐蔽的是“灰色慢节点”（GPU 降频、网络微丢包），在跨机 TP/EP 中会拖垮整组实例的 P99。
+  - **痛点**：若单卡年化故障率为 2%，万卡集群平均约 $10000\times0.02/365=0.55$ 张卡每天出现故障（HBM ECC、Xid、NVLink 降级、光模块闪断）；更隐蔽的是“灰色慢节点”（GPU 降频、网络微丢包），在跨机 TP/EP 中会拖垮整组实例的 P99。
   - **解法**：构建**全自动巡检与秒级自愈闭环**——底层常驻带外健康检查（DCGM/NCCL 探针），发现故障/慢卡秒级摘流隔离、自动排障重训/更换热备机；对于跨机 MoE EP（如 DeepSeek 64/128 卡大 EP），引入**冗余专家（Redundant Experts）与局部降级重路由**，避免单卡宕机导致整个 64 卡实例雪崩。
 - **挑战三：大规模通信与 KV 传输瓶颈（Networking）**：
   - **痛点**：万卡级推理普遍采用 **PD 分离 + 大规模 MoE EP（Expert Parallelism）**。EP 的 `All-to-All` 和 PD 间的海量 KV Cache RDMA 传输极易引发跨叶脊交换机（Leaf-Spine）的 **ECMP 哈希冲突、TCP/RoCE Incast 拥塞与 PFC 死锁**。
@@ -2037,20 +1944,20 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **回答：**
 
-在异构 GPU 集群（如 A100 与 H100 混部，甚至混入 L40S/国产 NPU）中做大模型推理调度，**最大的陷阱是把不同型号的卡当成同构资源做简单轮询（Round-Robin）**。H100 在 FP8 算力上是 A100 FP16 的近 6 倍、HBM 带宽高出 67%、且原生支持 FP8 Tensor Core 与 TMA/WGMMA，而 A100 不支持原生 FP8 计算。
+异构调度要按模型和负载估算服务能力。取 A100 80GB SXM 与 H100 SXM 的稠密峰值，前者 FP16 约 312 TFLOPS，后者 BF16 约 989、FP8 约 1979 TFLOPS，分别约为前者 FP16 的 3.17 和 6.34 倍。标称 HBM 带宽从约 2039 到 3350 GB/s，增加约 64.3%。这不是端到端加速比。
 
 因此异构调度的核心难点集中在**算力画像与动态负载均衡、精度与输出一致性、通信拓扑隔离、以及如何按硬件特长做任务亲和编排（如异构 PD 分离）**。
 
 **详细展开：**
 
 - **难点一：性能代差与动态负载均衡失衡（算力不对称）**：
-  - 同一个 70B 请求在 H100 上 TTFT 可能是 $150\text{ms}$，在 A100 上可能需要 $600\text{ms}$。如果按简单 QPS 权重分流，一旦长 Prompt 恰好打到 A100 池，A100 队列瞬间雪崩拉爆全局 P99，而 H100 却处于半空状态。
+   - 同一请求在不同卡型上的预填充和解码时间不同。仅按请求数分流会忽略输入长度、目标输出量、前缀命中和排队时间。
   - **解法**：基于**离线硬件 Roofline 画像 + 在线实时延迟/队列 Token 预测（Latency-Aware Routing）**进行动态路由，按实例当前预计完成时间（Predicted TTFT/TPOT）选节点，而非静态权重。
 - **难点二：精度支持差异与数值/行为一致性（Consistency）**：
-  - H100 跑原生 **FP8（W8A8）** 性价比最高，而 A100 无硬件 FP8 Tensor Core（仅能走 BF16 或 W4A16/W8A16 Marlin 反量化）。同一模型在两类卡上跑不同量化精度，可能出现**Logits 微小差异，在多轮对话、Function Calling 或 Prefix Cache 跨池迁移时引发输出风格漂移甚至缓存失效**。
+   - A100 缺少原生 FP8 Tensor Core，但支持 BF16、FP16 和 INT8 W8A8。后者可用匹配的 CUTLASS 等内核。Marlin 的经典 W4A16 路径则是解包 4 位权重并配合半精度矩阵乘。H100 可另测 FP8。不同精度和后端应回归任务质量及缓存兼容性。
   - **解法**：上线前必须做跨卡型黄金测试集精度对齐校验；按业务 SLA 分层路由（强一致/高精度业务固定亲和同一精度池），且 Prefix Cache 严格按 `(model_version, quant_dtype, gpu_arch)` 隔离。
 - **难点三：严禁单实例跨异构卡并行（木桶效应与通信不兼容）**：
-  - 绝不能把一个 TP=8 实例拆成 4 张 H100 + 4 张 A100——不仅 NVLink 代际不互通、NCCL Collective 会退化，而且每步 AllReduce 都要等最慢的 A100，H100 算力直接浪费 70% 以上。
+   - 同一 TP 组若混用卡型，快卡需等待慢卡，拓扑不一致也会影响集合通信。优先同构组，组间按实测能力路由。
   - **解法**：**单推理实例内部强制同构（Intra-instance Homogeneous）**，在集群级实现异构混部（Inter-instance Heterogeneous）。
 - **难点四：如何扬长避短最大化集群性价比（异构 PD 分离与任务分流）**：
   - Prefill 是极度 Compute-bound（吃 Tensor Core 算力），Decode 是极度 Memory-bound（吃显存带宽和容量）。
@@ -2063,7 +1970,7 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 - **基于单位成本 Goodput（Tokens/$）的弹性扩缩容优先级**：在波峰扩容和波谷缩容时，调度器内置不同卡型的租用/折旧单价表——高峰期按性价比排序优先扩便宜且满足 SLO 的卡，低谷期优先缩高单价卡（如按需租用的 H100）或将其释放给训练任务。
 - **异构弹性接管**：当 H100 池因训练任务紧急借卡而缩容时，全局路由器能平滑将原本跑在 H100 上的中低优流量降级迁往 A100 池并自动调整并发水位，保障业务无感。
 
-> **⚠️ 雷区：** 切忌以为“H100 价格是 A100 的 2 倍，所以按 2:1 静态比例分流量就行”——在短输出高并发 Decode 场景下，H100 相对 A100 的带宽优势只有 $1.67\times$，而在长输入 Prefill 场景下算力优势高达 $3\sim 6\times$，静态比例在负载结构变化时必然导致一边过载、一边闲置。
+> **易错点** 长提示和解码负载的瓶颈不同，不能用单一峰值比或价格比做流量权重。对每个池按业务分桶测量 SLO 内吞吐，再动态调整。
 
 **常见追问**：在“H100 做 Prefill（FP8）、A100 做 Decode（BF16）”的异构 PD 分离架构中，你会把 KV Cache 从 FP8 转换到 BF16 的操作放在 Prefill 端发送前，还是 Decode 端接收后？为什么？
 
@@ -2111,7 +2018,9 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 **加分项：**
 
 - **Shadow Traffic（影子流量）前置验证**：对于风险较高的底层引擎替换，在正式 A/B 分流前，先用线上流量异步镜像回放（Shadow Replay）到实验集群，零风险验证稳定性、内存泄漏、输出分布一致性与极限水位，再进小流量 A/B。
-- **Interleaving / 逐步加压测极限 Goodput**：常规 50/50 分流如果当前集群整体水位只有 30%，往往测不出高并发下的调度优势；大厂高阶做法是**缩减两组卡数（或定向引流）把水位共同抬升至 65%~75% 逼近 SLO 边界**，才能精准测出优化方案的真实吞吐上限提升。
+- **定向提高负载测极限 Goodput**：常规 50/50 分流如果当前集群整体水位只有 30%，往往测不出高并发下的调度优势；大厂高阶做法是**缩减两组卡数（或定向引流）把水位共同抬升至 65%~75% 逼近 SLO 边界**，才能精准测出优化方案的真实吞吐上限提升。
+
+同一用户或会话内的请求相关，可按用户或会话分簇 Bootstrap 估算 P99 差值的置信区间。存在时间相关性时按时间块重采样。
 
 > **⚠️ 雷区：** 最经典的踩坑是“按 Request 随机 50/50 分流测 Prefix Caching 或 Coding Agent 引擎优化”——由于多轮会话被拆散打到两个集群，缓存命中率大幅下降，导致实验结果严重失真；另一个雷区是只测了 1 小时低峰流量就下结论，忽略了高峰期队列拥塞和显存抖动。
 
@@ -2143,12 +2052,12 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 - **不同 Batching 策略对 P99 尾延迟的影响对比**：
   1. **Static Batching（静态批处理，尾延迟最差）**：必须攒够固定 $B$ 条请求才能启动，且整批必须等最慢/输出最长的那条请求生成完才能一起释放。短请求被迫陪跑长请求，同时新到达请求必须等上一整批结束，**排队延迟与木桶效应极度恶劣**。
-  2. **Dynamic Batching（动态批处理，如 Triton 早期模式）**：引入超时窗口（`max_queue_delay`），时间到即发车，缓解了低并发攒批等待，但**批内依然同步等待最长输出完成**，大模型自回归长度方差极大，P99 依然惨不忍睹。
+  2. **Dynamic Batching（动态批处理，如 Triton 面向传统非自回归模型的动态组批）**：引入超时窗口（`max_queue_delay`），时间到即发车，缓解了低并发攒批等待，但**批内依然同步等待最长输出完成**，大模型自回归长度方差极大，P99 依然惨不忍睹。
   3. **Continuous Batching / Iteration-level Scheduling（Orca/vLLM）**：每个 Decode Step 结束即可立即踢出已完成请求、插进新请求，彻底消除了“短等长”的批内木桶效应，P99 E2E 暴降数倍。**但仍残留一大痛点**：一旦新进入的请求带有超长 Prompt（如 16K），其单次 Prefill 耗时数秒，会阻塞整个 Batch 内所有正在 Decode 的请求，引发严重的 **ITL 尾延迟尖刺**。
   4. **Chunked Prefill + Continuous Batching（Sarathi-Serve / vLLM V1）**：将超长 Prompt 切成固定 Token 块（如 512 Token/Chunk），与 Decode 请求打包进同一个 Iteration 混合执行（Piggybacking），单步耗时被严格封顶在几十毫秒内，**极大压平了 P99 ITL 卡顿毛刺**（代价是超长请求的 TTFT 会略微拉长，因被拆成多步执行）。
 - **体系化压降 P99 尾延迟的六大常见手段**：
   - **Prefill-Decode 分离（Disaggregated Serving）**：物理隔离计算密集的 Prefill 池与访存密集的 Decode 池，从架构上根除 PD 互相干扰，同时保证极低 P99 TTFT 与平滑 P99 ITL。
-  - **Prefix Caching（前缀缓存）+ 亲和路由**：直接跳过高频 System Prompt 与多轮历史上下文的重复 Prefill 计算，将长输入请求的 P99 TTFT 砍掉 60%~90%。
+  - **Prefix Caching（前缀缓存）+ 亲和路由**：直接跳过高频 System Prompt 与多轮历史上下文的重复 Prefill 计算，长共享前缀命中时可显著降低 TTFT，无共享前缀的请求不享受此收益。
   - **长短请求分级调度（SJF/MLFQ 与长度分池）**：将超长上下文请求路由至专用长文本实例池，或采用多级反馈队列（MLFQ）优先调度短请求，大幅降低服务时间方差 $C_s^2$，避免短请求被长请求拖死。
   - **投机解码（Speculative Decoding / EAGLE / MTP）**：在中低并发下用小草稿模型并行验证多个 Token，把单步有效生成速度提升 $1.5\sim 2.5\times$，显著压低长输出请求的 P99 E2E 延迟。
   - **显存水位保护与防抢占**：为 KV Cache 预留安全余量，采用前置准入控制与异步 Host DRAM Offload 替代粗暴的 Recompute 抢占，消除抢占带来的数秒级延迟跳变。
@@ -2177,39 +2086,16 @@ Coding Agent（如 Cursor / Claude Code / Devin 场景）单会话动辄百轮�
 
 **回答框架**：
 
-1) 核心结论：Gang Scheduling 保证分布式作业的多个 Pod 要么全部拿到资源同时启动，要么一个都不占资源，彻底消除“部分就绪、互相死等”的资源死锁；2) Volcano PodGroup 底层机制：CRD 状态机、minAvailable 与多 Action 流水线；3) 经典资源死锁场景（默认调度器死锁 + Gang 自身隐蔽死锁）；4) 规避与工程实践。
+1) 举例部分分配造成的相互等待。2) 解释 PodGroup 与 VolcanoJob 的不同阈值。3) 说明试分配、提交和回滚。4) 分析碎片、饥饿和启动失败。
 
 **参考回答**：
 
-**回答：**
+分布式训练通常需要一定数量的进程共同启动。逐 Pod 分配可能让两个各需 8 卡的作业各占 4 卡并一直等对方释放。Gang Scheduling 在提交一组分配前检查是否满足最小可运行规模，减少这种部分占用。
 
-**Gang Scheduling（组调度）**解决的是分布式 AI 训练（如 DDP/Megatron/DeepSpeed）中的 **“All-or-Nothing”资源死锁与算力空转问题**。在传统 K8s 默认调度器（逐 Pod 调度）下，当集群剩余 8 张卡时，两个各需 8 张卡的训练作业可能各自抢到 4 张卡，导致两个作业都无法凑齐 NCCL 通信组而陷入永久死等，珍贵的 GPU 全部白白空转。
-
-Volcano 通过引入 **`PodGroup` CRD 和 `gang` 插件**，以作业组为原子单位执行预检与整体分配，确保满足最小可用数（`minAvailable`）才真正绑定资源。
-
-**详细展开：**
-
-- **Volcano 中 PodGroup 的核心实现机制**：
-  - **数据模型（PodGroup CRD）**：每个分布式作业（如 VolcanoJob / PyTorchJob）关联一个 `PodGroup` 对象，核心字段包括 `minMember`（最小需同时启动的 Pod 数）、`minResources`（组内最小总资源需求）、`minTaskMember`（各角色如 Master/Worker 各自的最小数）以及所属队列 `queue`。
-  - **状态机流转**：`Pending`（未满足入队门槛）→ `Inqueue`（通过 Enqueue 校验，允许参与本轮调度）→ `Running`（已成功绑定数 $\ge$ `minMember`）→ `Unknown/Completed`。
-  - **调度器多 Action 流水线**：Volcano Scheduler 每个周期按固定顺序执行多个 Action：
-    1. **Enqueue**：检查队列配额与集群总空闲资源是否满足 `PodGroup.minResources`，不满足直接挡在门外，避免提前创建无意义的 Pod 占用资源。
-    2. **Allocate**：按队列/作业优先级排序，在内存快照（Session Cache）中对同一个 `PodGroup` 内的 Pod 连续尝试预分配（`Pipelined/Allocated`）；在提交绑定（Bind）前由 **`gang` 插件的 `JobReady` 钩子校验**：只有当预分配成功的 Pod 数 $\ge$ `minMember` 且满足 `minTaskMember` 时，才真正下发 K8s Bind；否则整组回滚放弃本轮分配，不占用任何一张卡。
-    3. **Preempt / Reclaim / Backfill**：若高优作业不足，触发队列内抢占或跨队列回收，并用小作业回填碎片资源。
-- **依然可能出现的资源死锁/饥饿场景与规避方案**：
-  - **场景 1：大作业饥饿（Starvation）**：不断涌入的 1 卡/2 卡小作业在 Backfill 或 Allocate 阶段持续吃掉刚释放的碎片卡，导致需要 64 卡的大训练作业永远凑不齐 `minMember`。
-    - **规避**：开启 **`reserve`（资源预留）插件**，为等待超时或高优的大作业锁定目标节点（Target Job Reservation），禁止低优小作业抢占其预留槽位；并配合 **Aging（等待时间提权）** 动态抬高久等大作业的优先级。
-  - **场景 2：跨组件局部死锁（`minMember` 配置不当或单节点碎片）**：比如作业实际需要 16 个 Pod 才能建立通信，但用户误把 `minMember` 配成 8，导致只起了 8 个 Pod 依然卡死在 NCCL Init 死等剩余 8 个；或者集群总空卡数够 16 张，但分散在 16 台机器各剩 1 张，而作业要求每台整机 8 卡，触发 `Enqueue` 通过但 `Allocate` 永远失败的活锁。
-    - **规避**：严格要求 `minMember == 总必需副本数`（除非支持 Elastic Training）；在 `Enqueue` 阶段结合节点拓扑碎片感知（而非仅算全局标量和），并配置 **PodGroup 调度超时回收机制**。
-  - **场景 3：僵尸 Pod / 节点异常导致的半组卡死**：`Allocate` 阶段成功 Bind 了 16 个 Pod，但其中 1 个 Pod 拉镜像失败或宿主机 GPU 故障起不来，剩下 15 个 Pod 长期占卡空等。
-    - **规避**：配合 Volcano 的 **`minSuccess` + 启动超时 Controller（Timeout Eviction）**，若 PodGroup 在规定时间（如 10 分钟）内未全部进入 Ready，自动整组驱逐释放资源并标记异常节点重调度。
-
-**加分项：**
-
-- **拓扑感知 Gang Scheduling（Network Topology Aware）**：在万卡 IB/RoCE 集群中，仅仅凑够 64 张卡远远不够，Volcano（及 Kueue/KAI Scheduler）还会结合 **HyperNode / 交换机层级拓扑** 做组调度，保证同一 PodGroup 的所有 Pod 落在同一 NVLink/Leaf 域内，避免跨 Spine 通信拖垮训练 MFU。
-- **与 Elastic Training（TorchElastic）协同**：对于支持弹性扩缩的训练任务，可将 `minMember` 设为最小可运行卡数、总副本设为最大期望卡数，兼顾“不死锁”与“有空闲卡随时动态扩进来”。
-
-> **⚠️ 雷区：** 切忌以为上了 Gang Scheduling 就一劳永逸不会死锁——**“已 Bind 但个别 Pod 拉镜像/初始化失败导致整组占卡空等”**和**“小作业持续回填饿死大作业”**是生产集群最真实、最高频的两大次生故障，必须有预留（Reserve）和启动超时熔断兜底。
+- PodGroup 的 `spec.minMember` 表示最低成员数量，`minResources` 可描述最小资源需求。VolcanoJob 的 `spec.minAvailable` 用来声明作业最低可用规模，`spec.minSuccess` 涉及成功判定。最低规模若小于副本总数，Gang 不要求全部副本同时放置。固定 world size 的作业应与实际启动条件对齐。
+- 调度器按队列和优先级检查资源与节点约束，为同组 Pod 试分配。达不到最低条件时回滚暂定结果，满足时再提交绑定。通过组调度并不保证所有容器都能及时拉镜像、挂载存储和完成通信初始化。
+- 仍可能发生卡型、拓扑和亲和性不满足，配额低于最低需求，或小作业持续插队使大作业饥饿。准入时检查最小资源与可行拓扑，按队列保障份额，配合版本支持的优先级、等待时间提升、SLA 和抢占回收策略。
+- 监控作业 Pending 原因、整组就绪时间和碎片率。启动后部分副本失败时按作业语义协调重试或整组重启。
 
 **常见追问**：在万卡集群中启用 Volcano 的 `reserve` 插件为 256 卡大作业预留资源时，如果预留期间集群空转损耗太大，你会如何平衡“防大作业饥饿”和“最大化集群整体 GPU 利用率”？
 
@@ -2241,7 +2127,7 @@ Volcano 通过引入 **`PodGroup` CRD 和 `gang` 插件**，以作业组为原�
 
 - **Lease 机制的核心运作要素**：
   - **租约三元组**：`(resource_id, holder_id, expire_time / TTL)`，配合单调递增的 **Fencing Token（纪元号/版本号）**。
-  - **生命周期**：申请授权（Acquire）→ 周期心跳续约（Renew，通常周期为 `TTL / 3`）→ 主动退租（Release）或超时强制失效（Expire & Reclaim）。
+  - **生命周期**：申请授权（Acquire）→ 周期心跳续约（Renew，例如每 TTL 的四分之一到三分之一续约一次）→ 主动退租（Release）或超时强制失效（Expire & Reclaim）。
   - **Fencing Token 防脑裂**：当旧持有者因 GC 卡顿或网络分区误以为自己还持有租约、向底层 GPU/存储发指令时，底层校验其 Fencing Token 小于当前最新纪元号，直接拒绝操作，杜绝“双写/双占”破坏数据。
 - **在 GPU 集群调度中解决的四大核心痛点**：
   1. **彻底消除“僵尸 GPU 占用”与孤儿资源泄露**：在超大规模集群中，训练 Worker 进程异常退出、Kubelet 宕机或外部平台调用超时，若靠永久分配模式，极易出现“作业已死但显存/卡槽仍被长期锁死”的僵尸资源。引入 Lease 后，失联节点/孤儿作业租约到期即自动摘除并释放卡槽。
@@ -2253,6 +2139,8 @@ Volcano 通过引入 **`PodGroup` CRD 和 `gang` 插件**，以作业组为原�
 
 - **Lease TTL 的工程权衡公式**：TTL 设太短（如 3s），网络微抖动或宿主高负载就会引发误判、触发大面积误驱逐（雪崩）；TTL 设太长（如 5min），故障发现与 GPU 回收慢（MTTR 恶化）。工业界通常采用**分层 TTL + 宽限期**：如节点心跳续约周期 $10\text{s}$、TTL $40\text{s}$；而对于弹性借卡的作业级 Lease，则按单个 Checkpoint 周期（如 $15\sim 30\text{min}$）签发软租约。
 - **单调时钟与防时钟漂移**：续约与过期判定必须基于服务端权威时间或单调时钟（`CLOCK_MONOTONIC`），绝不能依赖客户端墙上时钟，防止 NTP 跳变引发全集群租约同时过期。
+
+Kubernetes 的 Lease 心跳与 NodeStatus 上报独立。单机可用单调时钟度量经过时间，不能直接比较不同机器的单调时间戳。
 
 > **⚠️ 雷区：** 切忌以为“只要用了 Lease 超时回收，旧进程就绝对不会再干扰新任务”——如果网络分区恢复后，旧进程醒来仍继续往同一张 GPU 或同一份 Checkpoint 路径写数据，就会发生严重覆盖污染！必须配合 **Fencing Token 校验** 或物理层/容器层的强制隔离（如 cgroup/设备重置）才能真正闭环。
 
@@ -2285,9 +2173,9 @@ Volcano 通过引入 **`PodGroup` CRD 和 `gang` 插件**，以作业组为原�
 **详细展开：**
 
 - **维度一：通信拓扑亲和度（Topology Affinity，训练权重最高）**：
-  - **打分逻辑**：按硬件互联层级（同卡 NVLink/NVSwitch > 同机 PCIe > 同 ToR/Leaf 交换机 > 同 Pod/Spine）阶梯打分。对分布式训练（TP/PP/DP/EP）和跨机大 MoE 推理，优先将同一作业的 Pod 紧凑塞进最少数量的 Leaf 交换机下，最大限度避免跨 Spine 带宽争抢。
+  - **打分逻辑**：按硬件互联层级（同机 NVLink/NVSwitch > 同机 PCIe > 同 ToR/Leaf 交换机 > 同 Pod/Spine）阶梯打分。对分布式训练（TP/PP/DP/EP）和跨机大 MoE 推理，优先将同一作业的 Pod 紧凑塞进最少数量的 Leaf 交换机下，最大限度避免跨 Spine 带宽争抢。
 - **维度二：碎片整理与容灾打散（Binpack vs Spread，训推方向相反）**：
-  - **训练与离线任务 → 强 Binpack（紧凑装箱）**：优先调度到**已部分占用且剩余卡数刚好匹配**的零散节点，把完整的 8 卡空闲整机保留给后续的大规模多机训练作业，防止出现“满集群都是 1~2 卡碎片、大作业无处落脚”的困局。
+  - **1～4 卡的训练、开发或离线任务 → 强 Binpack（紧凑装箱）**：优先调度到**已部分占用且剩余卡数刚好匹配**的零散节点，把完整的 8 卡空闲整机保留给后续的大规模多机训练作业，防止出现“满集群都是 1~2 卡碎片、大作业无处落脚”的困局。
   - **在线推理多副本 → 强 Spread（反亲和打散）**：同一推理服务的多个副本优先分散到不同物理机、不同机架甚至不同可用区（AZ），并均衡各节点的 CPU/网卡带宽负载，降低单机/单机架故障的爆炸半径。
 - **维度三：数据与权重缓存局部性（Cache/Image Locality，推理扩缩容关键）**：
   - **打分逻辑**：优先给已经缓存了目标模型权重（本地 NVMe / Host DRAM）或基础容器镜像的节点加高分。在 70B~TB 级模型弹性扩容时，命中本地权重缓存可将冷启动从数分钟压至 20 秒内。
@@ -2350,7 +2238,7 @@ Volcano 通过引入 **`PodGroup` CRD 和 `gang` 插件**，以作业组为原�
 **加分项：**
 
 - **主动式“预测抢占”**：结合在线推理的潮汐预测模型，在每日高峰到来前 10 分钟，提前向潮汐池中的训练任务发送 `Pre-preemption` 预警，让训练任务从容跑完当前周期并完成全量 Checkpoint，实现零算力浪费的平滑移交。
-- **多级弹性容错（无全量重启）**：若 256 卡训练中仅被借走 8 卡，结合 Elastic Training（如 TorchElastic/ByteRobust），训练任务无需整组退出重读 Checkpoint，而是直接在线缩容至 248 卡继续跑（仅重新切分 DP 组），将抢占损耗降至接近零。
+- **多级弹性容错（无全量重启）**：若 256 卡训练中仅被借走 8 卡，结合 Elastic Training（如 TorchElastic/ByteRobust），训练任务无需整组退出重读 Checkpoint，而是在框架支持弹性重分片且缩容后仍满足并行组整除时，可缩至 248 卡（如 TP=8、PP=1），重建 DP 组并调整梯度累积。恢复耗时还需按单卡分片、D2H 带宽与主机内存余量估计。
 
 > **⚠️ 雷区：** 切忌把抢占宽限期设成短短 10 秒却指望训练框架把 500GB Checkpoint 同步写完到远端 NAS——这会导致每次抢占都被 `SIGKILL` 强杀产生半截损坏的脏 Checkpoint，不仅丢进度还可能把上一个健康 Checkpoint 覆盖毁掉（必须采用**临时目录写入 + 原子 Rename/Manifest 切换**保证 Checkpoint 原子性）。
 
@@ -2386,7 +2274,7 @@ GPU 集群碎片分为两类：**卡数碎片**（如每台 8 卡机剩 2 卡，
 2. **物理池化与弹性边界（Pool Isolation）**：
    - 将集群划分为**整机训练池**（仅接 8 卡/多机 Gang 作业）与**零散推理/开发池**（接 1~4 卡及切分任务），两池之间设置“弹性缓冲带（Elastic Zone）”，按昼夜潮汐自动扩缩边界，防止小任务污染整机池。
 3. **拓扑感知与亲和性约束**：
-   - 4 卡作业优先分配在同一 NVLink Switch / 同一 NUMA PCIe Root Complex 下，避免跨 Socket 占用导致节点剩余 4 卡虽在数量上够用、但拓扑割裂无法再调度 4 卡高速作业。
+   - HGX 全互联机型优先保持完整 NVSwitch 域，PCIe 机型的 4 卡作业优先放在同一 NUMA 和相邻 PCIe 路径，避免跨 Socket 占用导致节点剩余 4 卡虽在数量上够用、但拓扑割裂无法再调度 4 卡高速作业。
 4. **事后碎片整理（Defragmentation / Descheduler）**：
    - 对无状态推理 Pod、支持 Checkpoint 的弹性训练任务，定期运行 Descheduler 将分散在多台机器上的 1~2 卡任务迁移并合并到少数节点，腾出完整 8 卡空机。迁移前需校验迁移收益是否大于 Checkpoint 重启与镜像拉取成本。
 
@@ -2416,27 +2304,12 @@ GPU 集群碎片分为两类：**卡数碎片**（如每台 8 卡机剩 2 卡，
 
 **参考回答**：
 
-**回答：**
+将 DCGM Exporter 的设备指标送入 Prometheus，按 GPU UUID、MIG 实例和节点关联 Kubernetes 资源分配与 Pod。共享 GPU 时单卡指标不一定能归因到单个容器，需结合进程、引擎请求和租户数据。
 
-DCGM（Data Center GPU Manager）负责底层毫秒/秒级 GPU 遥测，要实现与调度系统的动态限流或 Pod 驱逐联动，必须构建 **“采集汇聚 -> 异常判定与防抖 -> 控制器执行 -> 调度器感知”** 的四层闭环。直接让监控告警触发 `kubectl delete pod` 在生产中极其危险，必须通过声明式标签/污点（Taint）、Descheduler 与运行时配额控制器分级响应。
-
-**详细展开：**
-
-1. **高价值指标分层采集**：
-   - 通过 `dcgm-exporter`（DaemonSet）采集三类核心指标：一是**故障类**（`DCGM_FI_DEV_XID_ERRORS`、不可纠正 ECC 错误 `DBE`、NVLink 链路错误）；二是**性能/热降频类**（`DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`、温度、功耗）；三是**利用效率类**（`DCGM_FI_PROF_SM_ACTIVE`、`DCGM_FI_PROF_PIPE_TENSOR_ACTIVE`、`DCGM_FI_PROF_DRAM_ACTIVE`、显存占用）。
-   - 关键细节：传统 `GPU_UTIL` 只要有一个 Kernel 在跑就显示 100%，极易误判，联动限流必须使用 Profiling 级指标（`SM_ACTIVE` / `TENSOR_ACTIVE`）。
-2. **联动路径一：动态限流（不杀 Pod，软治理）**：
-   - **流量侧限流**：推理网关订阅 Prometheus/Custom Metrics，当节点 GPU 显存接近水位或温度触发热降频（Throttle）时，动态降低该节点 Endpoint 的路由权重（Weighted Load Balancing）。
-   - **运行时算力限流**：对于多租户共享 GPU（如 HAMi/cGPU/MPS），节点侧 Agent 读取 DCGM 指标，若低优离线任务导致高优在线任务延迟飙升或显存逼近上限，Agent 通过更新共享内存/cgroup/驱动拦截配额，动态下调低优容器的 SM 时间片配额（如从 50% 压至 10%）。
-3. **联动路径二：调度避让与 Pod 驱逐（硬治理）**：
-   - **软避让**：调度器扩展插件（如 Crane/Koordinator 的 Load-Aware Scheduling）定期同步 DCGM 聚合指标，在 `Score` 阶段对高热/高 PCIe 拥塞节点降分，在 `Filter` 阶段过滤掉出现非致命 ECC 告警的节点。
-   - **硬驱逐**：Node Problem Detector（NPD）监听致命 XID（如 XID 48 DBE、XID 79 GPU fallen off bus）或持续过热，给节点打 `NoSchedule` / `NoExecute` Taint；或者由 Descheduler 对连续 15 分钟 `SM_ACTIVE < 5%` 且显存空占的“僵尸训练 Pod”发驱逐信号（优先触发 Checkpoint 保存后再 Terminate）。
-
-**加分项：**
-
-生产落地必须加入**防抖与熔断（Circuit Breaker）**：指标判定采用滑动窗口（如连续 3 个周期超阈）避免瞬时毛刺误杀；驱逐控制器严格遵守 `PodDisruptionBudget (PDB)` 与单批最大驱逐比例（如不超过集群节点的 2%），防止 Prometheus 采集延迟或机房空调波动引发全集群级联雪崩。
-
-> **⚠️ 雷区：** 不要只靠 `nvidia-smi` 或 `DCGM_FI_DEV_GPU_UTIL` 判断 GPU 负载高低，更不要把同步的 Prometheus 查询直接塞进 `kube-scheduler` 的 `Filter/Score` 热路径——必须异步缓存到本地内存或 Node Annotation/CRD，否则调度吞吐会直接崩盘。
+1. **信号** 观察 Xid、ECC、温度、功耗、显存、SM 时钟和链路异常。`DCGM_FI_DEV_CLOCKS_EVENT_REASONS` 是事件位图，旧版可见已弃用的 CLOCKS_THROTTLE_REASONS 命名。应区分空闲降频、热限制和功率限制。`DCGM_FI_PROF_*` 需有兼容 GPU、驱动、权限和采集配置，还需检查计数器冲突与采样周期。
+2. **软限制** 普通负载高时先降低路由权重、收紧并发和 token 预算。标准 cgroup 的设备授权不能直接按百分比分配 SM。MPS 的活动线程限制约束可用并发资源，不等价于吞吐保证。HAMi 等拦截路径的额度取决于支持的接口和运行时，不能假定可任意热调。
+3. **隔离与恢复** 对持续严重硬件异常，先摘流和阻止新分配，按设备插件能力标记异常设备，必要时再给节点添加污点。待请求排空或训练保存检查点后通过 Eviction API 迁移，尊重中断预算与作业组语义。诊断通过后逐步恢复。
+4. **防抖** 使用多窗口、滞回、冷却与最大并发驱逐数。指标缺失触发采集告警，避免误判成设备故障。
 
 **常见追问**：如果 DCGM 检测到某张卡出现大量可纠正 ECC（SBE）但尚未出现 DBE 或 XID 致命错误，调度系统和运维系统应该如何分级处置？
 
@@ -2467,7 +2340,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **详细展开：**
 
 1. **调度器层：Min-Max PodGroup 语义设计**：
-   - 借鉴 Volcano / Koordinator / Kueue 的扩展机制，为作业定义 `minAvailable`（最小可运行副本数，如 16 卡）和 `maxReplicas`（最大期望副本数，如 64 卡），以及扩容步长 `scaleUnit`（如按 8 卡整机步进，确保跨机并行切分合法）。
+   - 借鉴 Volcano / Koordinator / Kueue 的扩展机制，在策略中定义最小规模（如 VolcanoJob 的 `spec.minAvailable`、Volcano PodGroup 的 `spec.minMember`，下文统称 `minAvailable`）（最小可运行副本数，如 16 卡）和 `maxReplicas`（最大期望副本数，如 64 卡），以及扩容步长 `scaleUnit`（如按 8 卡整机步进，确保跨机并行切分合法）。
    - **冷启动阶段**：调度器以 `minAvailable` 作为 Gang 门槛，必须一次性在 `Permit/Reserve` 阶段锁齐至少 16 卡才放行启动，避免只启 8 卡空占资源产生死锁。
    - **弹性扩容阶段**：作业运行后，当集群有空闲整机且满足配额时，调度器以 `scaleUnit` 为子组（SubGroup）进行原子化组调度——一次性凑齐 8 卡再创建新 Pod，而不是零散弹出 1~2 个 Pod 导致训练反复重启。
 2. **控制面与训练框架协同（Elastic Controller + Rendezvous）**：
@@ -2480,6 +2353,8 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **加分项：**
 
 在大模型 3D 并行（TP+PP+DP）下，弹性扩缩容只应作用在 **DP（数据并行）维度**，绝不在线改变 TP/PP 切分（否则需要重切分权重、代价极高）；因此调度器必须支持 **SubGroup 拓扑约束**，保证每个弹性扩容单元内部满足 TP/PP 所需的 NVLink/同交换机亲和性。
+
+固定全局批量时，梯度累积步数为全局批量除以 DP 度和微批大小的乘积。无法整除则需调整批量或对不等微批做样本加权。
 
 > **⚠️ 雷区：** 不要忽略“扩容节点拉镜像慢”的问题——如果调度器刚分配卡就立刻通知存量节点暂停等待新节点，几百张卡会白白空等几分钟拉镜像。必须实现 **Pre-warming（预热就绪后再触发 Rendezvous 重组）**。
 
@@ -2512,7 +2387,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **详细展开：**
 
 1. **减少计算量：等价类缓存与节点采样**：
-   - **Equivalent Class（等价类缓存）**：AI 场景下上万个推理或批处理 Pod 往往来自同一个 Deployment/Job，资源请求与亲和性完全一致。对同一等价类，复用上一个 Pod 的 Filter/Score 结果或失效节点列表，直接跳过重复计算，吞吐可提升 5~10 倍。
+   - **Equivalent Class（定制批调度器中的等价类缓存）**：AI 场景下上万个推理或批处理 Pod 往往来自同一个 Deployment/Job，资源请求与亲和性完全一致。对同一等价类，复用上一个 Pod 的 Filter/Score 结果或失效节点列表，直接跳过重复计算，吞吐可提升 5~10 倍。
    - **百分比采样（`percentageOfNodesToScore`）**：当集群规模上千节点时，不必对所有可行节点打分，找到满足一定比例（如 5%~10%）的可行节点即停止 Filter 并进入 Score，配合轮询游标避免节点热点。
    - **Bitset/索引化过滤**：将节点标签、污点、剩余 GPU 数维护为内存索引/位图，用 $O(1)$ 位运算替代逐节点遍历。
 2. **打破串行循环：批量调度与乐观并发**：
@@ -2526,7 +2401,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **加分项：**
 
-在真实万级 Pod 压测中，很多时候瓶颈不在 `Filter/Score`，而在 **Scheduling Queue 的退避与事件唤醒风暴（Backoff/MoveAllToActive）**：一个节点释放少量资源就唤醒成千上万个不可调度的 Pending Pod 重试。通过 **QueueingHint**（K8s 1.28+）精确匹配资源事件，只唤醒真正可能被满足的 Pod，能直接把无效调度空转压降 90% 以上。
+在真实万级 Pod 压测中，很多时候瓶颈不在 `Filter/Score`，而在 **Scheduling Queue 的退避与事件唤醒风暴（Backoff/MoveAllToActive）**：一个节点释放少量资源就唤醒成千上万个不可调度的 Pending Pod 重试。通过 **QueueingHint**按资源事件筛选值得重试的 Pod，减少无效重试。该特性经历功能门控，在 Kubernetes 1.32 默认开启，1.34 稳定。
 
 > **⚠️ 雷区：** 不要盲目把 `percentageOfNodesToScore` 调得过低（如 1%）——在 GPU 碎片严重或拓扑约束复杂的集群里，采样范围太小会导致错过最优 Bin-Packing 节点，反而加剧 GPU 碎片率。
 
@@ -2546,37 +2421,34 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答框架**：
 
-1) 核心结论：2.6T 模型（通常为稀疏 MoE）部署受限于 HBM 容量墙、All-to-All/AllReduce 通信墙与多机稳定性；2) 显存与算力 Spec：HBM 容量/带宽、FP8/FP4 Tensor Core 与 KV Cache 余量；3) 互联网络 Spec：机内 NVLink/NVSwitch 域与机间 400G/800G IB/RoCEv2 满配比；4) 系统与可靠 Spec：PCIe Gen5、主机内存/NVMe 权重加载与 RAS 容错。
+1) 按全量驻留参数和权重精度算字节。2) 按 KV、运行时预留和并行度推算卡数。3) 对比机内、跨机通信与拓扑。4) 检查低精度支持、加载和容错。
 
 **参考回答**：
 
 **回答：**
 
-2.6T 参数大模型（实战中多为稀疏 MoE 架构，如激活参数 100B~200B）即使采用 FP8/INT4 量化，仅模型权重就高达 **1.3TB ~ 2.6TB**，加上高并发 KV Cache 与激活值，至少需要 **32~64 张高端 GPU（4~8 台 8 卡机，或 GB200 NVL72 整机柜）** 跨机部署。
+先确认模型是否全量驻留、目标并发和上下文长度，再看 HBM 容量、带宽和互联。MoE 每个 token 只激活部分专家，但常驻方案仍需装下全部专家。2.6 万亿个参数按十进制估算，BF16、FP8、打包 INT4 的纯权重分别约为 5.2、2.6、1.3 TB，未计尺度、零点、对齐和高精度层。
 
-硬件选型必须死盯四类核心 Spec：**HBM 容量与带宽、机内 NVLink 域大小、机间 RDMA 网卡配比与无损网络拓扑、以及 PCIe/本地存储加载能力**。
+**容量算例**
 
-**详细展开：**
+假设 FP8 权重均匀分片，容量统一按十进制 GB 计算。每卡预留比例 p 用于 KV、激活、通信和运行时，所需卡数下界为 `ceil(2600 / (单卡 GB × (1 − p)))`。括号内为按每台 8 卡向上取整后的总卡数。
 
-1. **HBM 显存容量与带宽（决定最少卡数与 Decode 延迟）**：
-   - **容量算例**：2.6T 参数在 FP8 下权重占 $2.6\text{T} \times 1\text{B} = 2.6\text{TB}$；若按每卡保留 40%~50% 显存给 KV Cache 与框架开销，使用 80GB H100 至少需 64 卡，使用 141GB H200 或 192GB B200 则可压缩到 32 卡（直接把跨机通信域砍半）。
-   - **带宽决定 TPOT**：Decode 阶段是典型的 Memory-Bound，HBM3e（4.8~8 TB/s）相比 HBM3（3.35 TB/s）能直接拉低单 Token 生成延迟。
-2. **机内高带宽互联（NVLink / NVSwitch Domain）**：
-   - TP（张量并行）和 EP（专家并行）的机内通信极度吃带宽。必须关注单卡双向带宽（如 H100/H200 为 900 GB/s，B200 为 1.8 TB/s）以及 **NVLink 域规模**（传统 8 卡域 vs GB200 NVL72 的 72 卡全互联域）。能把整个 2.6T 模型装进单个 NVLink 域（如 NVL72），就彻底消除了跨机通信瓶颈。
-3. **机间高速网络（NIC 配比与拓扑）**：
-   - 若必须多机部署（如 EP 跨机 All-to-All 或 PP 跨机激活传递），必须满足 **1:1 的 GPU-NIC 配比**（8 卡机配 8 张 400Gbps/800Gbps InfiniBand NDR/XDR 或 RoCEv2 网卡，单机聚合 3.2~6.4 Tbps），且支持 **GPUDirect RDMA** 与网络硬件级自适应路由（AR），避免 MoE All-to-All 引发的 Incast 拥塞与长尾延迟。
-   - **网络拓扑**：确保同一部署实例的所有机器位于同一 Leaf/ToR 交换机或严格无阻塞 Fat-Tree（1:1 收敛比）下。
-4. **计算精度、Host 侧与可靠性 Spec**：
-   - **算力与精度**：需原生支持 **FP8 / FP4 Tensor Core**（Hopper/Blackwell），兼顾 Prefill 高算力（TFLOPS）与低精度带宽减半红利。
-   - **Host 内存与本地 NVMe**：2.6T 权重冷启动拉取极慢，需大内存（单机 $\ge 2\text{TB}$ DDR5）+ 多盘 RAID0 NVMe SSD（PCIe Gen5）做权重缓存与极速加载，并保证 CPU-GPU 间 PCIe Gen5 x16 满配。
+| 配置 | 预留 40% | 预留 50% |
+| --- | --- | --- |
+| H100 SXM 80 GB | 55（56） | 65（72） |
+| H200 SXM 141 GB | 31（32） | 37（40） |
+| DGX B200 每卡 180 GB | 25（32） | 29（32） |
 
-**加分项：**
+例如 32 张 H200 在预留 50% 时只剩 2256 GB 给权重，连 FP8 主体也装不下。实际应按运行时可用字节、最大分片、复制参数和 TP/EP 组约束重算，并压测峰值。若并行方案需要更多卡，还要向上调整。
 
-在 2.6T 级超大模型部署中，**PD 分离（Prefill/Decode Disaggregation）下的异构硬件配比**是降本关键：Prefill 池偏算力密集，选高 TFLOPS 机型并配置小 EP/大 TP；Decode 池偏显存容量与通信密集，优先选大 HBM 容量 + 高互联带宽机型（如 H200 / H20 / NVL72），并通过高带宽 RDMA 完成 KV Cache 跨池传输。
+**硬件与拓扑**
 
-> **⚠️ 雷区：** 切忌只盯着单卡 FP16 TFLOPS 算力指标——2.6T 稀疏 MoE 推理的真正杀手是 **HBM 容量上限、显存带宽以及跨机 All-to-All 通信尾延迟**，买了一堆算力高但只有 1~2 张 100G 网卡的机器，多机推理性能会直接腰斩。
+1. 核对量化格式、算子和精度。Hopper 支持原生 FP8，Blackwell 进一步支持原生 FP4。存储用 4 位也可能先反量化再计算。Decode 延迟还受 HBM 有效带宽、批量和通信影响。
+2. 画出 NVLink/NVSwitch 域，优先让高频 TP 集合通信留在域内。跨域 EP 要测路由倾斜、All-to-All 峰值和尾延迟。PP 还要看阶段间激活传输与流水线空闲。
+3. 按每节点可用网卡数、有效单向速率、PCIe 亲和性、交换网络收敛比和 RDMA 支持评估带宽。400 Gb/s 单端口理论单向约 50 GB/s，实际吞吐须在目标消息大小和并发下测量。
+4. 校验主机内存、NVMe 与共享存储的并行加载速度，演练掉卡、链路异常、分片恢复和副本切换。额外副本与故障余量需单独预算。
 
-**常见追问**：如果手头只有 8 卡 H200（141GB）且每台配 8 张 400G IB 网卡，部署 2.6T FP8 MoE 模型时，你会如何规划 TP、EP 和 DP 的跨机并行切分方案以最小化通信开销？
+**常见追问**：多台服务器各配 8 张 H200（141 GB）和 8 个 400 Gb/s IB 端口。若每卡预留 50% 显存，部署 2.6T FP8 MoE 至少需要几台机器？如何根据专家分布和通信实测规划 TP、EP 与副本数？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
 
@@ -2600,7 +2472,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **Slurm** 是为 HPC 超算而生的作业调度器，优势在于**极低开销、原生 Gang Scheduling、极速拓扑感知调度与高吞吐**；**Kubernetes** 是云原生容器编排底座，优势在于**标准化容器隔离、声明式故障自愈、在线推理/微服务生态统一以及多租户弹性混部**。
 
-在构建商业级万卡集群时，如果面向**纯离线大作业科研训练**，Slurm 落地最快；但如果是大厂级**“训推一体 + 多租户 + 高频弹性迭代”**平台，首选 **深度定制的 Kubernetes**（或 K8s 底座上通过 Slinky/SUN 纳管 Slurm 视图）。
+在构建商业级万卡集群时，如果面向**纯离线大作业科研训练**，Slurm 落地最快；但如果是大厂级**“训推一体 + 多租户 + 高频弹性迭代”**平台，首选 **深度定制的 Kubernetes**（或 K8s 底座上通过 Slinky / SUNK 纳管 Slurm 视图）。
 
 **详细展开：**
 
@@ -2662,6 +2534,8 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 在 GRPO 这类需要同一 Prompt 下 $G$ 条轨迹算组内相对优势（Group Advantage）的算法中，异步处理要特别注意 **Prompt 级成组完整性**：如果同一 Prompt 的 8 条轨迹里 7 条快、1 条超长，可采用 **Oversampling（超额采样，如采 12 条取先完成的 8 条，但需做长度分桶防偏差）** 或将整组推迟到下一个 Step 统一入队，避免组内方差失真。
 
+跨版本续写时应逐 Token 保存采样时的行为概率，以当前概率除以该步行为概率做重要性修正，必要时截断（TIS）。策略版本滞后与同一权重在不同后端的数值偏差需分别监测。
+
 > **⚠️ 雷区：** 切忌在没有记录真实采样策略 `logprob`（或推理引擎与训练引擎数值未对齐）的情况下强上异步 RL——当 Staleness 超过阈值时，重要性采样比值 $\pi_\theta / \pi_{\text{old}}$ 会急剧膨胀，直接导致训练 Reward 崩盘。
 
 **常见追问**：在异步 Partial Rollout 场景下，如果 Rollout 推理引擎（如 vLLM/SGLang）与训练引擎（如 Megatron/FSDP）存在浮点数值误差，导致 `behavior_logprob` 计算有微小漂移，会引发什么问题以及如何缓解？
@@ -2692,7 +2566,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 1. **实例启动层：从“冷启动”变为“毫秒级快照克隆”**：
    - **预热池（Warm Pool）**：按镜像/仓库热度维护常驻容器池，请求到达直接分配已就绪进程，彻底消除 `docker create/start` 耗时。
-   - **CoW 内存/磁盘快照（Snapshot & Restore）**：使用 **Firecracker MicroVM** 或 **CRIU / Kata**，将已安装好依赖、甚至预热好 Python 解释器/JVM 的进程状态做成快照；每次 Rollout 直接通过 Copy-on-Write 克隆新实例，冷启动从数秒降至 **10~50ms**。
+   - **CoW 内存/磁盘快照（Snapshot & Restore）**：使用 **Firecracker MicroVM** 或 **CRIU / Kata**，将已安装好依赖、甚至预热好 Python 解释器/JVM 的进程状态做成快照；每次 Rollout 直接通过 Copy-on-Write 克隆新实例，轻量 MicroVM 快照恢复可缩短启动，完整就绪仍包含环境初始化。
    - **按安全等级分级隔离**：纯算法题用轻量级 `nsjail` / `seccomp` + `gVisor`，高危任意代码/Shell 操作再走 Firecracker MicroVM，避免过度虚拟化开销。
 2. **存储与 I/O 层：干掉磁盘瓶颈**：
    - **内存盘（`tmpfs` / RAMDisk）**：将高频读写的源码目录、编译中间产物和单测日志全部挂载到内存盘，避免数千并发沙箱把本地 NVMe IOPS 打爆。
@@ -2706,6 +2580,8 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **加分项：**
 
 实战中极易被忽视的瓶颈是 **“僵尸进程与 Fork Bomb / 死循环”**——大模型生成的代码经常写出死循环或内存泄漏，很快把沙箱宿主机拖死。必须对每个沙箱施加严格的 **cgroup v2 硬上限（CPU Quota、Memory Max、PIDs Max）+ Wall-Clock 硬超时强杀（`SIGKILL` 整个进程组）**，并定期回收异常节点。
+
+只缓存可重复的测试：固定依赖、时钟和随机源，隔离外网并排除不稳定用例。运行镜像与测试规范版本也应进入缓存键。
 
 > **⚠️ 雷区：** 不要试图用纯 Python `subprocess` 在 GPU 宿主机上直接跑 `exec()` 来追求“极致速度”——既存在严重的容器逃逸与删库安全风险，又会因为缺乏 cgroup 隔离导致一个恶意/死循环生成样本把整台 8 卡 H100 节点 OOM 宕机。
 
@@ -2750,7 +2626,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **加分项：**
 
-在千卡以上实战中，最前沿的演进是 **Hybrid-Disaggregated（混合弹性池）**：保留独立的 Trainer 池与 Rollout 池，但允许部分 Rollout 节点在 Trainer 算力吃紧或长尾等待时动态借调给训练，同时使用 **分组流式权重更新（Streaming Weight Update）**——训练刚算完最后一层梯度就按层流水线推送新权重给推理池，进一步掩盖同步通信耗时。
+在千卡以上实战中，最前沿的演进是 **Hybrid-Disaggregated（混合弹性池）**：保留独立的 Trainer 池与 Rollout 池，但允许部分 Rollout 节点在 Trainer 算力吃紧或长尾等待时动态借调给训练，同时使用 **分组流式权重更新（Streaming Weight Update）**——完成反向、全局裁剪和 `optimizer.step()` 后按层分桶广播新权重，与推理侧接收和转换重叠。全部分桶就绪后再切换版本。
 
 > **⚠️ 雷区：** 不要想当然地认为“把 Rollout 和 Trainer 放在同一张卡上同时跑（空间混部）”最省卡——训练阶段显存本就吃紧，推理阶段又要占满 KV Cache，空间并存会导致两者的 Batch Size 都被腰斩，吞吐双输；共置模式必须是 **时分复用 + 显存 Sleep/Offload**。
 
@@ -2795,7 +2671,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 相比纯 Multi-Controller 框架（每个 Rank 都要写一套复杂的条件分支，改个算法如 PPO 切 GRPO 极其痛苦）和纯 Single-Controller 框架（Driver 成为通信瓶颈），veRL 的混合范式把 **控制面（几 KB 的 RPC 指令）** 留在 Ray Driver，把 **数据面（GB 级梯度与 KV Cache）** 完全留在 Worker 内部的 NCCL 集合通信中，实现了“算法灵活度”与“底层计算吞吐”的解耦。
 
-> **⚠️ 雷区：** 不要误以为 veRL 中的所有大模型权重和激活值都通过 Ray 的 Plasma Object Store 跨机传输——Ray Object Store 走的是 TCP/gRPC，带宽远不如 RDMA/NCCL；veRL 仅用 Ray 传递轻量级轨迹 Token ID 和控制指令，重型模型并行与权重同步全部下沉到 Worker 内部的 NCCL 通信域。
+> **⚠️ 雷区：** 不要误以为 veRL 中的所有大模型权重和激活值都通过 Ray 的 Plasma Object Store 跨机传输——Ray Object Store 走的是 TCP/gRPC，带宽远不如 RDMA/NCCL；verl 可用 Ray 调度并传递批次轨迹张量，如 Token ID、掩码、对数概率和优势值。大规模权重与梯度通常由 Worker 通过专用通信组交换，KV 由推理侧管理。
 
 **常见追问**：在 veRL 中，如果一个训练步长内需要同时运行 Actor、Critic、Ref 和 Reward 四个模型，你会如何利用 ResourcePool 配置它们是 Colocated（共置）还是独立部署，以平衡显存上限与吞吐？
 
@@ -2813,13 +2689,13 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答框架**：
 
-1) 核心结论：单 Token 成本由“单位时间硬件成本 / 有效吞吐（Tokens/s）”决定，延迟降而成本不降说明吞吐没涨甚至下降；2) 公式推导：写出 Cost/Token 公式并拆解计算、显存、批大小与空闲率；3) 全链路逐段归因：过度并行（TP 过大）、Batch 压低、Prefill/Decode 干扰、投机解码算力浪费及非推理开销；4) 排查方法：对照 Roofline 与 MFU/MBU 定位瓶颈。
+1) 统一集群小时成本、卡数和有效输出单位。2) 区分忙时速率与全窗口速率。3) 排查 TP、批量、缓存、闲置与非模型开销。4) 在相同质量和负载下验证成本。
 
 **参考回答**：
 
 **回答：**
 
-单 Token 成本的本质公式是：$\text{Cost/Token} = \frac{\text{集群小时单价}}{\text{单卡有效吞吐（Tokens/s）} \times \text{集群利用率}}$。**端到端延迟降低了，但单 Token 成本没降，核心原因是“你用更多的硬件资源或更低的并发吞吐，换取了单请求的低延迟”**——即在延迟-吞吐（Latency-Throughput）帕累托前沿上仅仅发生了平移，而没有把曲线整体向外推。
+设 N 张同型卡每卡小时费用 c，集群其他费用每小时 H，实测集群达标输出速率 Y token/s。单 token 成本为 (N·c+H)/(3600Y)。若只知道单卡忙时有效速率 y 和等效忙时比例 u，可在均衡负载下近似 Y=N·y·u。若 Y 已按整个观测窗口统计，就不要重复乘利用率，GPU 利用率也不能直接代替 u。延迟缩短时，成本可能因增加硬件、闲置或减少批量而持平。
 
 **详细展开：**
 
@@ -2838,7 +2714,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **加分项：**
 
-工程上必须用 **Goodput（满足 SLO 约束下的最大有效吞吐）** 而非孤立的 P99 延迟来评估优化是否真正降本。定位时只需拉出三个指标对比优化前后：**单卡 Tokens/s、MBU（显存带宽利用率）/ MFU（算力利用率）、以及单请求总 FLOPS**——如果延迟降了但单卡 Tokens/s 没涨，就是典型的“用钱买延迟”。
+固定模型质量、输入输出长度和成功条件，对照整个计费窗口的总费用、有效输出、每卡忙闲时间、实际批量、排队、抢占及通信时间。若只是改善网关等待而 GPU 产出不变，也可能延迟下降而成本不变。
 
 > **⚠️ 雷区：** 切忌只看推理引擎的 Benchmark 压测吞吐就宣称成本下降——线上流量有明显的潮汐波动、长短上下文混合与超长思维链，若网关路由和弹性扩缩容跟不上，实验室吞吐提升 2 倍，线上账单成本可能纹丝不动。
 
@@ -2864,7 +2740,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答：**
 
-当异构芯片（NPU/DCU/国产加速卡）遇到不支持的动态 Shape 或特殊算子回退到 CPU 时，会触发 **“Device->Host 同步拷贝 -> CPU 单核慢算 -> Host->Device 拷回”**，不仅单请求时延暴涨 10~100 倍，还会打断 NPU 异步执行流（Stream Sync）并挤占 Host CPU，导致同一节点上所有正常请求被连带拖垮，最终在重试风暴下演变为全链路雪崩。
+当异构芯片（NPU/DCU/国产加速卡）遇到不支持的动态 Shape 或特殊算子回退到 CPU 时，会触发 **“Device->Host 同步拷贝 -> CPU 计算（可能占用多核） -> Host->Device 拷回”**，不仅单请求时延可能显著增加，还会打断 NPU 异步执行流（Stream Sync）并挤占 Host CPU，导致同一节点上所有正常请求被连带拖垮，最终在重试风暴下演变为全链路雪崩。
 
 上游队列设计的核心是：**流量识别与快慢隔离、有界队列与自适应背压、以及基于排队时延的主动丢弃（Load Shedding）**。
 
@@ -2884,6 +2760,8 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **加分项：**
 
 在异构推理平台中，更治本的联动是 **“动态路由自愈”**：推理引擎一旦在运行时捕获到算子 Fallback 事件，立即通过心跳/监控上报给路由网关，网关动态将该类请求路由到支持该算子的异构兜底集群（或切换为已编译好的静态 Shape 模板），同时触发工单推动底层算子团队补齐自定义 Kernel。
+
+CoDel 根据持续排队时延控制拥塞。若改用 LIFO，需额外设置老化提权和最长等待界限，防止旧请求饥饿。
 
 > **⚠️ 雷区：** 千万不要在发生拥塞时单纯调大上游超时时间或调大队列容量——这只会让海量注定超时的“僵尸请求”堆积在队列中，耗尽网关内存并拉长全员排队时间，是分布式系统雪崩的经典催化剂。
 
@@ -2914,7 +2792,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **详细展开：**
 
 1. **精确估算预期完成时间（ETA 建模）**：
-   - 大模型排队时间不能只看队列里的请求个数，必须按 **队列积压总 Token 数（Prefill Tokens + 预估 Decode Tokens）** 除以当前集群有效吞吐计算：$\hat{T}_{\text{wait}} = \frac{\sum \text{Queued\_Compute}}{\text{Throughput}}$。
+   - 大模型排队时间不能只看队列里的请求个数，应把未命中 Prefill Token 和预计 Decode Token 分别除以相应阶段的实测服务率。共卡时还需按混批比例校准，分离时分别观察两侧排队。
    - 对比请求硬超时阈值 $T_{\text{SLA}}$：若 $\hat{T}_{\text{wait}} + \hat{T}_{\text{exec}}(\text{Large}) > T_{\text{SLA}}$，说明继续排队**必超时无疑**，此时排队没有任何正向收益，必须立即触发降级或 Fast Fail。
 2. **二维矩阵分级决策（业务等级 $\times$ 查询复杂度）**：
    - **轻量级前置路由器（Router/Classifier，耗时 < 5ms）** 对请求打标：识别“简单意图/闲聊/格式转换”与“复杂推理/代码/高价值付费请求”。
@@ -2922,7 +2800,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
    - **复杂/高优任务**：优先进入大模型的高优队列（支持抢占普通队列的排队位）；仅当连高优队列都预计突破硬 SLA 且业务允许“有损可用”时，才降级至小模型并在响应 Header 中透传 `X-Degraded: true` 供前端提示或后续异步精修。
    - **不可降级任务**（如金融风控、核心代码生成）：绝不静默降级，若必超时则明确返回排队提示或切换为异步回调模式。
 3. **渐进式降级阶梯（而非非黑即白）**：
-   - 在直接切小模型之前，可先执行**无损/微损降级**：如截断过长历史上下文、限制 `max_tokens`、关闭深度思考（Thinking Mode）或降低采样多样性，往往就能释放 30%~50% 算力。
+   - 在直接切小模型之前，可先执行**无损/微损降级**：如截断过长历史上下文、限制 `max_tokens`、关闭深度思考（Thinking Mode）或降低采样多样性，可降低生成负担，幅度需随任务实测。
 4. **防止路由震荡（Hysteresis 迟滞控制）**：
    - 采用双阈值迟滞开关（如排队 > 500ms 开启按比例灰度降级，降至 < 200ms 才逐步恢复）配合小模型池容量校验，防止流量瞬间全涌入小模型池导致二级雪崩。
 
@@ -3003,7 +2881,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 **详细展开：**
 
 1. **KV Cache 迁移的两种技术路径与代价**：
-   - **路径 A：跨机 Live KV Migration（RDMA / 分布式 KV 池）**：借助类似 Mooncake / LMCache / NIXL 的分布式 KV Cache 架构，将待缩容节点显存中的 KV Block 通过 GPUDirect RDMA 直接写入目标节点显存，或提前异步落盘到共享的 Host DRAM/NVMe 池，目标节点按 Block Hash 直接拉取。**算例**：32K 上下文（Llama-3-70B GQA）KV Cache 约 10GB，在 400Gbps（50GB/s）IB 网络下传输仅需 **~200ms**，用户几乎无感；但若走普通 10G/25G 以太网则耗时 3~8 秒，反而不如重算。
+   - **路径 A：跨机 Live KV Migration（RDMA / 分布式 KV 池）**：借助类似 Mooncake / LMCache / NIXL 的分布式 KV Cache 架构，将待缩容节点显存中的 KV Block 通过 GPUDirect RDMA 直接写入目标节点显存，或提前异步落盘到共享的 Host DRAM/NVMe 池，目标节点按 Block Hash 直接拉取。**算例**：32K 上下文（Llama-3-70B GQA）单条 BF16 会话 KV 约 10 GiB（10.74 GB）。按 400 Gb/s 理论线速 50 GB/s 估算，传输下界约 215 ms，实测还要加协议、拥塞和同步开销。
    - **路径 B：无状态文本迁移 + Prefix 重算（Recomputation）**：网关保存或透传多轮对话的完整 Token 历史，将下一轮请求路由到新节点重新做一次 Prefill。适合短/中等上下文或无高速 RDMA 互联的集群，实现最简单且无协议耦合。
 2. **平滑缩容（Graceful Scale-in）标准四步走**：
    - **Step 1 标记与摘流（Cordon & Drain）**：缩容控制器先选中**活跃长会话最少、或会话剩余预计时长最短**的节点（而非随机挑选），通知推理网关将其置为 `Draining` 状态，不再路由任何新会话，且对已结束当前轮次的会话切断粘性（Sticky Session）。
@@ -3094,13 +2972,13 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
    - **标注体系**：优先使用确定性客观校验（单测、正则、工具执行结果）；开放性任务采用 **“双盲人工标注（小集校准）+ 强模型 Judge（大集回归）”**，并定期计算人工与 Judge 的一致性（Cohen's Kappa $\ge 0.8$）。
    - **动态维护与防过拟合**：将评测集切分为**公开回归集**（CI/CD 每日跑）和**黑盒盲测集**（防止优化团队针对评测集做特定 Prompt/Cache 刷分）；按月滚动替换 20% 样本以跟进线上业务分布漂移（Distribution Drift）。
 4. **上线严谨归因**：
-   - 离线评测通过后，必须在生产环境跑 **同流量同时间窗的镜像/分流 A/B 实验**（使用独立物理节点池分别计费，消除共享集群混部噪声），持续 7 天覆盖完整周潮汐，并做 t-test / Bootstrap 置信区间检验，确认成本下降具有统计显著性（$p < 0.05$）且核心质量指标非劣（Non-inferiority）。
+   - 离线评测通过后，必须在生产环境跑 **同流量同时间窗的镜像/分流 A/B 实验**（使用独立物理节点池分别计费，消除共享集群混部噪声），持续 7 天覆盖完整周潮汐，按会话或时间窗口分簇 Bootstrap 估计成本比值的置信区间，同时按预设非劣界检验核心质量。
 
 **加分项：**
 
 在 Agentic 多轮任务中，分母必须是 **Session/Task 级（而非单次 Turn 级）**。引入更强推理模型虽然单次调用贵 30%，但如果把平均解决轮数从 6 轮压缩到 3 轮、且成功率从 60% 提到 85%，其单成功任务成本反而大幅下降——用 **Cost-per-Resolved-Task（单解决任务成本）** 是衡量平台 ROI 的终极北极星指标。
 
-> **⚠️ 雷区：** 切忌拿“单机静态压测 QPS 翻倍”直接折算成线上成本降一半——静态压测不含失败重试、长尾并发空洞、KV Cache 未命中与潮汐水位损耗，线上真实账单降幅往往只有理论压测值的 40%~60%。
+> **⚠️ 雷区：** 切忌拿“单机静态压测 QPS 翻倍”直接折算成线上成本降一半——静态压测不含失败重试、长尾并发空洞、KV Cache 未命中与潮汐水位损耗，线上真实账单降幅可能显著低于理论压测值。
 
 **常见追问**：在生产环境用两套独立节点池做 A/B 成本对比实验时，如果 A 组和 B 组因为流量切分比例不同（例如 90% vs 10%）导致 B 组的批处理大小（Batch Size）天然偏小、吞吐吃亏，你会如何消除这种规模效应偏差？
 
@@ -3124,16 +3002,16 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答：**
 
-首先要理清概念层级：**SFT（Supervised Fine-Tuning，监督微调）** 解决的是**“模型能力对齐”问题**（把预训练基座的续写能力转化为遵循指令、适应特定垂直领域风格与格式的能力）；而 **LoRA（Low-Rank Adaptation）** 解决的是**“微调与部署成本”问题**——通过冻结基座权重 $W_0$、仅训练低秩旁路矩阵 $\Delta W = B A$（秩 $r \ll d$），将可训练参数量与显存压缩 90%+，同时让**单套 Base 权重服务成百上千个定制业务（Multi-LoRA）**成为可能。
+SFT 用有监督示范学习任务行为，可全参更新也可使用 LoRA。LoRA 冻结基座，仅训练低秩增量。对 d_out×d_in 的投影，新增 r(d_in+d_out) 个参数，优化器和梯度随之减少。基座、激活和工作区仍占空间，总显存降幅需实测。
 
 **详细展开：**
 
 1. **计算层：异构 Batch 融合算子（SGMV / BGMV）**：
-   - Multi-LoRA 推理的核心公式是 $y = x W_0 + x A_i B_i$。所有请求共享极其耗时的基座投影 $x W_0$（合并为一个大 GEMM），但不同请求可能挂载不同的适配器 $(A_i, B_i)$ 且秩 $r_i$ 不同。
-   - 若把不同 LoRA 的请求拆开串行算，会严重破坏 Continuous Batching 吞吐；若对每个请求先合并 $W_0 + A_i B_i$ 则会复制整个 Base 权重直接 OOM。
-   - **主流解法**：采用 **Punica（SGMV, Segmented Gather Matrix-Vector）** 或 **S-LoRA / vLLM 的 BGMV 融合 CUDA Kernel**，将同一 Batch 内各请求按所属 LoRA ID 分段聚合，在一个融合 Kernel 内并行完成异构低秩矩阵乘，且无需将 $\Delta W$ 显式加回 $W_0$。
+   - 按列向量记，A_i 形状为 [r_i,d_in]，B_i 为 [d_out,r_i]，输出 y=W₀x+(α_i/r_i)B_iA_ix。基座共享大 GEMM，适配器按请求 ID 分发。
+   - 若为每个适配器都保存完整合并权重，会增加显存和切换开销。动态旁路允许不同适配器共享一个基座批次。
+   - 预填充时每个请求有多个位置，常按适配器分段用 SGMV 等内核。解码时常为每请求一个位置，可用 BGMV 按行选择对应权重。具体内核选择取决于 rank、形状和后端。
 2. **显存层：分层缓存与统一分页管理（Unified Paging）**：
-   - 一张卡上可承载数百个 LoRA，但 HBM 无法同时常驻所有适配器。参考 **S-LoRA** 架构，将 HBM 剩余显存划分为统一内存池，同时以分页（Page）方式管理 **KV Cache** 和 **LoRA 权重**，彻底消除碎片。
+   - S-LoRA 等方案可在统一分页池管理适配器和 KV，降低外部碎片。实际容量仍受秩、目标层数量和页面粒度影响。
    - 维护 **HBM（热 LoRA）-> Host DRAM（温 LoRA）-> NVMe/OSS（冷 LoRA）** 三级 LRU/LFU 缓存，利用独立 CUDA Copy Stream 实现 LoRA 权重的**异步预取（Prefetch）**，将 PCIe 加载耗时掩盖在当前 Batch 的基座计算之下。
 3. **调度与路由层：LoRA-Aware 亲和性调度**：
    - **单机 Batch 组批调度**：调度器在 `max_loras` 显存槽位受限时，优先把请求相同 LoRA 的样本打包进同一个 Iteration（减少适配器换入换出 Thrashing），同时对冷门 LoRA 设置等待老化（Aging）机制防止饥饿。
@@ -3141,7 +3019,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **加分项：**
 
-线上 Multi-LoRA 实战中，如果某个热点 LoRA 独占了单集群 60% 以上流量，最佳工程实践是 **“热 LoRA 离线静态合并（Merge）部署，长尾温冷 LoRA 走 Multi-LoRA 动态旁路”**——静态合并彻底消除了旁路 Kernel 启动与额外访存开销，性能与纯 Base 模型完全一致。
+若部分适配器持续占据大多数流量，可比较独立静态合并副本与动态旁路，权衡额外基座副本成本和旁路开销。更换适配器版本后应隔离不兼容的前缀缓存。
 
 > **⚠️ 雷区：** 面试时切忌把 SFT 和 LoRA 说成“两种互斥的微调方法”（例如说“数据多用 SFT，数据少用 LoRA”）——正确表述是“SFT 是训练阶段/范式，SFT 既可以用 Full-Parameter（全参微调）实现，也可以用 LoRA（参数高效微调）实现”。
 
@@ -3184,7 +3062,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **加分项：**
 
-优秀的 AI Infra 工程师绝不是“只管搭环境修机器的运维”，而是要具备 **Co-Design（算法-系统-硬件协同设计）** 思维——例如能和算法团队一起探讨“把 MHA 改成 GQA/MLA 或调整 MoE 专家数，如何让显存带宽和 All-to-All 通信恰好打满硬件甜点”，用架构级改动拿到 5~10 倍的跨代收益。
+优秀的 AI Infra 工程师绝不是“只管搭环境修机器的运维”，而是要具备 **Co-Design（算法-系统-硬件协同设计）** 思维——例如能和算法团队一起探讨“把 MHA 改成 GQA/MLA 或调整 MoE 专家数，如何让显存带宽和 All-to-All 通信恰好打满硬件甜点”，在相同模型质量与服务目标下评估架构改动的跨代收益。
 
 > **⚠️ 雷区：** 切忌把 AI Infra 窄化为“写 CUDA 算子”或者“套壳调用开源 vLLM/K8s 部署脚本”——前者忽略了调度/推理/稳定性全链路，后者则停留在使用层而非系统工程层，面对大厂 Senior 追问时必须体现出对硬件底层与分布式系统的量化掌控力。
 
@@ -3250,7 +3128,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答框架**：
 
-1) 核心结论：面对高频发版与跨硬件换卡，精度回归必须建立“分层流水线（算子级 -> 数值 Logprobs 级 -> 下游任务能力级）+ 动态基线与分级阈值 + 自动根因归因”的持续守护体系；2) 三级回归漏斗：PR 门禁（分钟级）、Nightly 全量（小时级）、发版/换卡专项（深度评测）；3) 跨卡/量化基线设计：以 FP32/FP16 参考实现为 Anchor，设定硬件与精度专属容差带；4) 持续维护：回归 Case 沉淀闭环与漂移趋势监控。
+按算子、Logprob 和任务指标分层回归。数值基准优先 FP32，同精度工程对照可用 FP16 或 BF16 Eager，按模型与场景校准 KL 等阈值，分别设置 PR、夜间和发版门禁。
 
 **参考回答**：
 
@@ -3335,7 +3213,7 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 ---
 
-## 73. 在大模型推理硬件选型与性能评估中，为什么常选择将 NVIDIA H20 与华为昇腾 A5 进行性能对标，而不是其他 GPU 或 AI 加速卡？
+## 73. 推理硬件选型时，如何比较 NVIDIA H20 与华为 Atlas A5 系列方案？为何要区分具体芯片、供给条件与推理阶段？
 
 > 原题 ID：`q6743`
 
@@ -3345,33 +3223,17 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答框架**：
 
-1) 核心结论：硬件选型对标不是盲目比纸面峰值，而是基于“国内可合法大规模采购的主力供给池 + 推理场景核心瓶颈（HBM 容量/带宽与互联）”的同生态位直接竞争；2) 供给与成本生态位：H20 是国内合规可采的 NVIDIA 推理主力，昇腾新一代（如 A5/910 系列演进款）是国产自主可控的头号替代；3) 硬件画像匹配：两者在超大模型推理（如 DeepSeek MoE）最敏感的大显存、高 HBM 带宽与机内/超节点互联上正面交锋；4) 软件栈评估价值：对标两者能同时量化硬件差距与 CUDA vs CANN 软件栈效率税。
+1) 核对候选系统的具体芯片和交付条件。2) 区别 H20、H200 和昇腾 950PR、950DT。3) 分别测试预填充、解码和 MoE 通信。4) 同等质量和延迟目标下核算有效吞吐及总成本。
 
 **参考回答**：
 
-**回答：**
+只有当现有资源、交付条件和目标负载让两套方案都具备可行性，横向测试才有采购意义。应先把系统、板卡和芯片型号对齐，不能将 Atlas A5 等整机或平台名称直接当作统一的芯片规格。
 
-在大模型推理硬件选型中，将 **NVIDIA H20** 与 **华为昇腾新一代主力芯片（如昇腾 A5 / 910 演进系列）** 直接对标，而不是拿 H100/B200 或消费级卡来比，根本原因在于：**两者是当前国内大厂在“合规大规模采购约束”下，真正处于同一采购生态位、且硬件瓶颈画像高度聚焦于大模型推理的两大核心选项**。
+**硬件与供给边界** MegaScale-Infer 论文表 3 中的 H20 配置为 96 GB 显存、4096 GB/s 显存带宽。141 GB HBM3e、4.8 TB/s 对应 H200。NVIDIA 在 2025 年 4 月的公告中披露了对向中国等地出口 H20 的许可要求。实际采购需根据交易时点、地区、最终用户和适用许可核验，不能把某款卡概括为始终可以供货或唯一合规选择。
 
-选型对标的本质是在**“可获取的供给池”**里找单 Token 成本（TCO）最优解。
+**按工作负载对标** 华为公开路线图将昇腾 950PR 侧重于预填充和推荐，950DT 侧重解码和训练。评估长提示要看矩阵乘有效吞吐与 TTFT。小批量解码要看权重和 KV 的有效读取带宽与 TPOT。MoE 还要按同一并行规模检查专家路由、跨卡带宽和通信尾延迟。
 
-**详细展开：**
-
-1. **供应链与采购生态位对齐（真实可落地的前提）**：
-   - NVIDIA H100/H200/B200 受限于出口管制无法在国内合规规模化采购，而 A100/L40S 架构老旧或缺乏高带宽互联；**H20** 是 NVIDIA 面向国内市场唯一可大规模合规交付的 Hopper 架构主力卡。
-   - 华为昇腾（从 910B/910C 演进至下一代 A5）则是国内算力自主可控、能提供万卡级稳定产能交付的头号国产底座。企业做 CapEx 采购决策时，真实面临的二选一正是“买 H20 还是买昇腾”。
-2. **硬件规格与大模型推理瓶颈的高度同构**：
-   - **H20 的硬件画像**极具特色：算力被大幅阉割（FP16 约 148 TFLOPS，FP8 约 296 TFLOPS），但**完整保留了 Hopper 的大显存（96GB/141GB HBM3/3e）、超高显存带宽（4.0~4.8 TB/s）以及满血 900 GB/s NVLink 互联**——这使它虽然不适合纯 Dense 预训练，却是极其优秀的 **Decode 推理与 MoE（如 DeepSeek-R1/V3）推理神卡**。
-   - **昇腾新一代（A5 路线）** 同样重点发力大显存容量、高 HBM 带宽、原生低精度（FP8/INT8）以及**超节点（SuperPod/UB 高速总线全互联）**能力，直击超大 MoE 推理的 HBM 带宽墙与 All-to-All 通信墙。将两者对标，正好能在 Prefill（算力敏感）与 Decode（带宽/互联敏感）两端全面测出真实性价比。
-3. **量化“软件栈与生态税”的黄金标尺**：
-   - H20 运行的是全球最成熟的 **CUDA + FlashAttention + TensorRT-LLM/vLLM/SGLang** 生态，代表着当前推理框架优化的效率天花板（Baseline）。
-   - 拿昇腾与 H20 在同一模型、同一 SLO（TTFT/TPOT）下做端到端 Goodput 对标，不仅能评估芯片硬件本身，更能精准量化 **CANN + MindIE/vLLM-Ascend 软件栈的算子成熟度、编译开销与迁移工程成本**，为后续算力采购配比（如“H20 承接前沿新模型 + 昇腾承接稳定大流量主力模型”）提供硬数据支撑。
-
-**加分项：**
-
-在真实大厂混部选型中，进阶玩法是评估两者的 **PD 分离异构互补性**——例如针对 H20 算力弱但带宽高的特点，考察用高算力卡（或昇腾高算力节点）跑 Prefill、用 H20/大带宽卡跑 Decode，或者在全国产集群上利用昇腾超节点的大规模全互联域跑超大 EP（专家并行），最终核心裁判标准永远是 **满足相同 SLO 下的每百万 Token 综合 TCO（含硬件折旧、机房功耗与人力适配成本）**。
-
-> **⚠️ 雷区：** 切忌只看纸面 TFLOPS 算力就得出“H20 算力太低肯定不如某某卡”的错误结论——大模型推理（尤其是 Decode 阶段和稀疏 MoE）高度受限于 **HBM 容量、显存带宽和机内/跨机互联带宽**，H20 恰恰在这三项上几乎没有缩水，这也是它能成为国内推理标杆的核心原因。
+**公平测试** 用同一模型版本、任务质量门槛、输入输出分布和缓存命中率，比较 CUDA 与 CANN 等栈下的内核覆盖、编译预热、并发上限及故障恢复。按满足相同延迟和成功条件的输出量核算每百万 token 的折旧、能耗与迁移维护成本。其他设备若同样满足供给和软件条件，也应纳入比较。
 
 **常见追问**：如果在对标测试中发现，某国产加速卡在单算子理论算力上高于 H20，但端到端运行 DeepSeek MoE 推理的 Goodput 却低于 H20，你会按什么顺序排查软硬件瓶颈？
 
@@ -3389,33 +3251,17 @@ Gang Scheduling 强调“All-or-Nothing”（防止多作业互锁死锁），�
 
 **回答框架**：
 
-1) 核心结论：GPU 显存超卖在“低频长尾推理、开发调试、RL 阶段切换”等特定场景可行，但在“高并发低延迟在线推理或同步训练热点层”中极不可行；2) 两种机制对比：UVM 按需缺页（隐式、细粒度抖动极大）vs 显式 Swapping（如 vLLM/ZeRO-Offload，批量异步预取）；3) 定量损耗推导：用 HBM 带宽（3.35 TB/s）与 PCIe Gen4/5 带宽（32~64 GB/s）的 50~100 倍鸿沟量化性能跌幅；4) 工程替代方案：KV Cache 分层卸载、显存复用与精准配额。
+1) 判断活跃集是否可驻留。2) 对比 UVM 与显式交换。3) 统一链路方向估算回迁。4) 用迁移量与 P99 验证超卖边界。
 
 **参考回答**：
 
-**回答：**
+显存超卖要求活跃工作集在大多数时段内能驻留设备，或回迁可以提前完成。低频模型、周期性交替的训练与推理状态可评估卸载。高并发在线服务或每步都访问全量权重的任务若频繁换页，尾延迟会迅速恶化。
 
-GPU 显存超卖（Overcommit）在**非延迟敏感或强时分复用场景（如开发调试 Notebook、低频冷启动推理、训练/RL 阶段间 Checkpoint/优化器换出）**中是可行的；但在**高并发在线推理热路径或同步分布式训练**中，如果依赖驱动层的隐式超卖，性能会遭遇断崖式崩塌。
+- UVM 在支持的系统上可按页迁移或访问远端内存。首次触达、页故障、迁移粒度和反复驱逐都会引入抖动。可用访问提示与预取减少串行等待。
+- 显式交换由框架按层或 KV 块选择冷热状态，利用独立流、固定页内存和双缓冲做异步预取。需管理传输完成事件、主机容量与回收边界。
+- 单向搬运时间至少约为 V/B。PCIe Gen4、Gen5 x16 单向理论值分别约 31.5、63 GB/s，双向合计约 63、126 GB/s。Grace Hopper 的 NVLink-C2C 标称双向合计 900 GB/s，按对称方向估算单向约 450 GB/s。按相同方向口径约为 Gen5 的 7 倍、Gen4 的 14 倍。回迁 10 GB 在 63 GB/s 下理想就要约 159 ms。
 
-核心物理死结在于 **HBM 带宽（3.35~4.8 TB/s）与 PCIe 带宽（Gen4 x16 约 25~32 GB/s，Gen5 x16 约 50~64 GB/s）之间存在 50~100 倍的代际鸿沟**。
-
-**详细展开：**
-
-1. **机制一：基于 UVM（Unified Virtual Memory）的透明超卖（损耗极大）**：
-   - **原理**：利用 `cudaMallocManaged` 统一虚拟地址空间，当显存超限时由 GPU 触发 **Page Fault（缺页中断）**，驱动通过 PCIe 以 4KB/2MB 页粒度在 Host DRAM 和 HBM 之间按需迁移数据。
-   - **性能损耗**：GPU 是靠数万并发线程掩盖百纳秒级访存延迟的吞吐架构，而一次 PCIe Page Fault 涉及中断上报、Host OS 调度与 DMA 迁移，延迟高达 **20~50 微秒（比 HBM 慢 2 个数量级）**，会导致大量 Warp 彻底 Stall。一旦工作集超过物理显存引发 **Thrashing（颠簸抖动）**，端到端吞吐会暴跌 **5x ~ 50x（性能损耗 80%~98%）**。
-2. **机制二：应用层显式 Swapping / Offloading（损耗可控，工程主流）**：
-   - **原理**：不由硬件盲目触发缺页，而是由框架（如 vLLM Swap、DeepSpeed ZeRO-Offload、FlexGen、LMCache）在明确知道数据访问顺序的前提下，使用 **Pinned Memory（锁页内存）+ 独立 CUDA Copy Stream** 做大块（数十 MB）异步 DMA 预取，把 PCIe 传输掩盖在计算之下。
-   - **定量算例**：假设单请求 KV Cache 为 2GB，PCIe Gen4 实测有效带宽 25 GB/s，纯 Swap-in 耗时约 **80ms**。若仅对挂起的低频多轮对话做 Swap，首字增加 ~80ms 尚可接受（损耗 10%~30%）；但若每生成一个 Decode Token（仅 10~30ms）都要从 Host 换入几十 GB 权重或 KV，GPU 90% 以上时间都在空等 PCIe，吞吐直接腰斩数倍。
-3. **生产真实可行场景**：
-   - **多租户 Notebook / 交互式开发**：大量用户申请了显存但 90% 时间处于空闲状态（Cold Context），通过显式挂起将闲置容器的显存整块 Swap 到 Host RAM，超卖比可达 2x~3x 且活跃用户无感。
-   - **训推潮汐 / RL 阶段切换**：利用 Sleep Mode 将闲置阶段的权重/优化器整块 Offload 到 Host，腾出完整 HBM 给当前活跃阶段。
-
-**加分项：**
-
-在最新 **NVIDIA Grace Hopper (GH200) / Grace Blackwell (GB200)** 架构上，CPU 与 GPU 之间通过 **NVLink-C2C（双向 900 GB/s）** 取代了传统 PCIe，带宽暴涨 15 倍且支持硬件级缓存一致性；在这类超级芯片上，Host-GPU 内存超卖和超大 KV Cache 分层卸载的性能损耗被大幅压缩，真正具备了在线生产的实用价值。
-
-> **⚠️ 雷区：** 千万不要把 Linux CPU 内存的 `Swap` 经验直接套用到 GPU 显存超卖上——CPU 有多层大缓存且偏延迟优化，偶尔缺页可容忍；GPU 显存访存带宽极度敏感且无深度乱序执行，**绝不能在生产推理/训练中无脑开启 UVM 做透明显存超卖**。
+真实开销看有效带宽、链路争用、换出与换入次数以及计算重叠。监控缺页和迁移字节、暴露等待、吞吐及 P99，设置工作集准入和回退策略。
 
 **常见追问**：在 vLLM 这类推理引擎中，当显存紧张触发抢占（Preemption）时，为什么很多生产配置宁愿选择“Recomputation（丢弃 KV Cache 下次重算）”而不是“Swap 到 CPU 内存”？
 
@@ -3444,16 +3290,16 @@ Kubernetes 原生 Device Plugin 只支持不可分割的整数资源（`nvidia.c
 **详细展开：**
 
 1. **资源建模与调度层协同（Scheduler Extender / Framework Plugin）**：
-   - **多维扩展资源声明**：在 Pod Spec 中不再直接写原生整卡，而是声明细粒度扩展资源，例如 `nvidia.com/gpucores: 30`（算力百分比）、`nvidia.com/gpumem: 8192`（显存 MB）和 `nvidia.com/vgpu: 1`（逻辑卡数）。
+   - **多维扩展资源声明**：在 Pod Spec 中不再直接写原生整卡，而是声明细粒度扩展资源，例如 `nvidia.com/gpucores: 30`（算力百分比）、`nvidia.com/gpumem: 8192`（显存 MiB）和 `nvidia.com/gpu: 1`（逻辑卡数）。
    - **单卡级精确记账（Device-Level Scheduling）**：K8s 节点级只知道“整机剩余总显存”，极易误判（如两张卡各剩 10GB，节点上报剩 20GB，却放不下一个 16GB 的 Pod）。因此定制调度插件必须维护每台节点**每张物理卡的 UUID、已分配显存与算力切片表**，在 `Filter` 阶段检查单卡余量，在 `Score` 阶段做 Bin-Packing 装箱。
-   - **决策持久化传递**：调度器选定具体物理卡（如 `GPU-uuid-2`）后，在 `Bind` 之前通过 **Pod Annotation**（如 `hami.io/gpu-assigned: GPU-uuid-2:8192:30`）将精确的物理卡绑定结果与配额写入 API Server。
+   - **决策持久化传递**：调度器选定具体物理卡（如 `GPU-uuid-2`）后，在 `Bind` 之前通过 **Pod Annotation**（如 `hami.io/vgpu-devices-allocated`）将精确的物理卡绑定结果与配额写入 API Server。
 2. **节点设备插件层协同（Custom Device Plugin + Mutating Webhook）**：
    - **虚拟卡数上报**：节点侧定制 Device Plugin 向 Kubelet 注册虚拟扩容后的逻辑卡数（例如 1 张物理卡上报 10 个 `vgpu` 槽位），绕过 Kubelet 的整数分配校验。
    - **容器启动注入**：当 Kubelet 调用 Device Plugin 的 `Allocate()` 时，插件读取该 Pod 的 Annotation，仅将目标物理卡设备（`/dev/nvidia2`）挂载进容器，同时注入隔离所需的环境变量（如 `CUDA_DEVICE_MEMORY_LIMIT=8192m`、`CUDA_DEVICE_SM_LIMIT=30`）以及用户态拦截库（`LD_PRELOAD=/usr/local/lib/libvgpu.so`）。
 3. **底层运行时隔离层（三类主流技术）**：
-   - **硬件级隔离（NVIDIA MIG）**：A100/H100/B200 原生将 SM、L2、HBM 物理硬切分为最多 7 个独立实例，故障与性能 100% 隔离，但规格固定（如 1g.10gb）且无法动态热扩缩。
+   - **硬件级隔离（NVIDIA MIG）**：A100/H100/B200 原生将 SM、L2、HBM 物理硬切分为最多 7 个独立实例，故障与性能隔离更强，但规格依型号固定且无法动态热扩缩。
    - **用户态 API 拦截（CUDA Hook，如 HAMi/TKE qGPU）**：通过 `LD_PRELOAD` 拦截 `cuMemAlloc` 限制显存，拦截 `cuLaunchKernel` 按令牌桶限制算力提交速率，灵活度最高、支持任意卡型，但缺乏硬件级故障隔离。
-   - **MPS（Multi-Process Service）+ 驱动限流**：允许多个容器的 Kernel 真正并行跑在不同 SM 上并限制 `ACTIVE_THREAD_PERCENTAGE`，提升并发利用率，但共用同一个 MPS Daemon 存在故障域耦合。
+   - **MPS（Multi-Process Service）+ 驱动限流**：允许多个容器的 Kernel 真正并行跑在不同 SM 上并限制 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`，提升并发利用率，但共用同一个 MPS Daemon 存在故障域耦合。
 
 **加分项：**
 
@@ -3505,6 +3351,8 @@ Kubernetes 原生 Device Plugin 只支持不可分割的整数资源（`nvidia.c
 
 在真实商业大厂中，单纯靠“抢占”往往推不动（因为没人愿意自己的训练被随时杀掉）。进阶机制是引入 **“算力积分/潮汐折扣（Virtual Credit）”**——鼓励业务把可抢占作业标记为 `Opportunistic`，使用借调卡仅扣 0.3 倍成本预算，同时平台提供无感自动化 Checkpoint 续训，用经济杠杆与工程体验双管齐下把集群利用率推到 85%+。
 
+Kueue 可在 Cohort 内按 nominalQuota、borrowingLimit 和 lendingLimit 管理借贷。Volcano 与 YuniKorn 的层级队列有各自的保障、上限及回收语义，字段不能直接互换。
+
 > **⚠️ 雷区：** 切忌在多卡 Gang 作业抢占时“只驱逐其中 1~2 个 Pod”——这会导致该作业剩余几十张卡空占死锁却无法推进；抢占评估必须以 **PodGroup（整组作业）** 为原子单位计算可释放总资源，且确认驱逐后一定满足新作业的拓扑约束才真正动手。
 
 **常见追问**：在层级队列借调场景下，如果队列 B 借用了队列 A 的 32 张卡跑了一个 64 卡分布式训练任务（其中 32 卡是自己的保底，32 卡是借的），此时队列 A 只需要收回 8 张卡，调度系统应该如何处理？
@@ -3523,31 +3371,16 @@ Kubernetes 原生 Device Plugin 只支持不可分割的整数资源（`nvidia.c
 
 **回答框架**：
 
-1) 核心结论：万卡集群容错必须打通“快感知（秒级 XID + 统计慢节点）-> 准隔离（单卡/整机 Taint）-> 稳恢复（Checkpoint + 热备替换）”自动化闭环；2) 故障感知层：硬故障（内核日志/DCGM XID）vs 软故障/慢节点（Step 耗时分位、NCCL Barrier 滞后与吞吐对比）；3) 隔离与驱逐层：NPD 打污点、Device Plugin 下线坏卡与防雪崩保护；4) 容错重调度：热备节点池（Warm Spare）快速顶替与在线压测验收恢复。
+按检测、隔离新调度、处置存量任务、恢复和重新准入组织回答。
 
 **参考回答**：
 
-**回答：**
+1. **感知与定位**。把 Xid 事件、GPU UUID、节点、容器和进程组关联。不同 Xid 的原因与处置不同，还要排除应用错误。慢节点看同型号同负载的迭代耗时、时钟、温度、互联和 I/O 的持续偏差。集合通信超时的位置可能只是等待其他 rank 的地方。
+2. **限制新增分配**。设备插件上报某张卡不健康后，kubelet 会降低对应资源的 allocatable，capacity 可以不变。故障可能影响整机时可 cordon 节点，阻止普通新调度。两种方式本身都不会让已有 Pod 自动迁走。
+3. **处置运行中任务**。对在线服务先摘除不健康实例并确认其他副本容量。计划驱逐时检查 PodDisruptionBudget、终止宽限期和本地数据。可用的训练任务尽量先做一致性检查点，硬故障则可能只能回到之前的持久化检查点。
+4. **恢复与验证**。由工作负载控制器或训练作业控制器申请替代资源。同步训练可能需要整个 worker 组重启、重新会合和恢复数据进度。先验证新副本的服务质量或训练步进，再处理故障设备。修复后做硬件和通信验证，通过后再解除隔离。记录检测时间、恢复耗时和丢失的训练步数，避免反复重调度到同一故障域。
 
-在千卡/万卡 GPU 集群中，硬件掉卡（XID）和隐性降速（Slow Worker / Straggler，如单卡降频、PCIe 降速至 Gen3、光模块丢包重传）几乎每天都在发生。调度系统的核心目标是把“人工介入数小时”压缩为 **“分钟级全自动感知 -> 精准隔离 -> 无损重调度恢复”**，最大限度保住有效训练时间（ETTR）。
-
-**详细展开：**
-
-1. **双轨故障感知（硬故障秒级捕获 + 慢节点精准画像）**：
-   - **硬故障（XID/ECC）**：节点部署增强版 `Node Problem Detector (NPD)` + `dcgm-exporter`，实时监听内核 `dmesg` 与 NVML 事件。对 XID 错误分级处理：致命硬件错误（如 **XID 48 DBE 不可纠正显存错、XID 79 GPU 掉线、XID 74 NVLink 故障**）秒级触发隔离；应用软件错误（如 **XID 31 内存越界、XID 13 非法指令**）仅标记 Pod 异常而不误杀健康节点。
-   - **慢节点（Slow Worker）检测**：硬故障易发现，慢节点最致命（1 张卡慢 30% 会通过 AllReduce 拖慢整群 1000 张卡）。通过三层信号定位：① 节点侧持续检测 `Clock Throttle`（热/功耗降频）、PCIe Link Width 降级、RDMA `PFC/ECN/重传率` 飙升；② 训练框架侧（如 Flight Recorder / NCCL Profiler）记录每个 Rank 到达 Collective Barrier 的时间戳，**最晚到达且自身计算耗时偏离中位数 $> 3\sigma$** 的即为真实慢节点（而非被别人拖累的等待者）。
-2. **分级隔离与 Pod 驱逐（Isolation & Eviction）**：
-   - **单卡故障 vs 整机隔离**：若 8 卡机仅坏 1 卡，在**推理/零散池**中可通过 Device Plugin 仅将坏卡标为 `Unhealthy`（不影响同机其他 7 卡正常服务）；但在**大模型多机训练池**中，必须给整台节点打 `NoSchedule` 污点（Cordon）并驱逐训练 Pod，因为 7 卡残机无法参与 8 卡整机 Gang 调度。
-   - **防误杀熔断**：隔离控制器内置全集群熔断阈值（如单小时自动隔离节点超过集群 3% 时暂停自动动作并升级人工值班），防止网络交换机抖动引发全集群误隔离雪崩。
-3. **极速容错重调度（Fast Recovery）**：
-   - **热备节点池（Warm Spare Pool）**：集群常驻 2%~5% 的已预检健康热备节点（预先拉好镜像、跑完 NCCL/GPU 压测）。一旦训练 Controller（如 Kubeflow/Volcano Elastic Controller）监听到某节点被 Taint 驱逐，立即从热备池秒级补位拉起新 Pod，其他健康节点无需重启，复用内存中的最新权重或从本地 NVMe/分布式存储加载最新 Checkpoint 续训。
-   - **离线自愈闭环**：被隔离的故障节点自动进入维修队列，执行重置 GPU（`nvidia-smi -r`）、DCGM Level 3 诊断与 NCCL 压测；通过校验后自动去除 Taint 回归热备池，硬件实损则自动提单通知 IDC 换件。
-
-**加分项：**
-
-排查慢节点时最经典的陷阱是 **“错杀受害者”**：在 NCCL Ring/Tree AllReduce 中，节点 A 卡顿会导致所有其他节点在 `ncclAllReduce` 处长时间等待并上报 `NCCL Timeout`。必须在框架层采集 **纯前向/反向计算 Kernel 耗时（排除通信等待）** 和 **点对点 RDMA 延迟探针**，才能精准揪出真正的 Root-Cause 慢节点。
-
-> **⚠️ 雷区：** 切忌看到任何 XID 错误就不分青红皂白直接 Cordon 隔离整台机器——例如 **XID 31（MMU Fault）和 XID 13（Graphics Engine Exception）** 90% 以上是由用户代码数组越界或算子 Bug 引起，直接把健康节点踢出集群只会导致一个带 Bug 的作业在重调度后把整个集群的机器依次“毒死”一遍。
+将 NPD、dcgm-exporter 告警与 NCCL Flight Recorder 的首个异常 Rank 关联。Xid 13、31 可先查应用内核与地址错误，48、74、79 分别优先查 ECC、NVLink 和掉总线，不能单靠编号认定坏卡。
 
 **常见追问**：在大规模多机训练中，如何区分一个节点报 `NCCL Timeout` 是由于本节点网卡/GPU 故障引起的，还是被同一个通信域里的另一个慢节点拖垮引起的？
 
@@ -3596,7 +3429,7 @@ Kubernetes 原生 Device Plugin 只支持不可分割的整数资源（`nvidia.c
 
 PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不归还给 CUDA 驱动，这在显存限额场景下容易导致容器间“看似显存够、实际被缓存占满”。实战中拦截库在拦截 `cuMemGetInfo` 返回准确配额的同时，可配合设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 或定期触发缓存回收，显著减少假性 OOM。
 
-> **⚠️ 雷区：** 千万不要只拦截 `cuMemAlloc` 而忽略 `cuMemCreate`（VMM）和 `cuMemGetInfo`——现代 PyTorch（开启 `expandable_segments`）和 vLLM 底层全走 VMM API，漏掉这两个接口会导致显存限制完全形同虚设，或者框架启动时误读物理卡 80GB 显存直接把同卡邻居打爆。
+> **⚠️ 雷区：** 千万不要只拦截 `cuMemAlloc` 而忽略 `cuMemCreate`（VMM）和 `cuMemGetInfo`——部分可扩展段等路径才会使用 VMM。兼容性测试需覆盖 `cuGetProcAddress_v2`、`cuMemMap` 与 `cuMemUnmap`，区分虚拟地址映射和实际物理内存计费。
 
 **常见追问**：当使用 `LD_PRELOAD` 拦截 `cuMemAllocAsync` 这类流有序异步显存分配接口时，显存的释放（`cuMemFreeAsync`）是在 GPU Stream 执行到该点时才真正生效的，你的记账模块应该在什么时候扣减 `used_bytes` 才不会引发误判？
 
@@ -3637,7 +3470,7 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 
 **加分项：**
 
-将 **MPS（Multi-Process Service）** 与上述动态限流结合效果更佳：为高优容器设置 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=80`、低优设置 `20`，让两者的轻量级算子能在不同 SM 上**空间并发执行**，连毫秒级时间片切换上下文的开销都省掉了；但仍需注意 L2 Cache 与 HBM 显存带宽的隐性争抢，必要时仍要靠高优活跃标记压制低优提交。
+将 **MPS（Multi-Process Service）** 与上述动态限流结合效果更佳：为高优容器设置 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=80`、低优设置 `20`，这里只限制客户端可用的活跃线程比例，不绑定独占 SM。仍需监测 L2 和 HBM 竞争，图模式还需覆盖 `cuGraphLaunch` 提交路径。
 
 > **⚠️ 雷区：** 切忌以为“设置了 50% 的算力配额就能完美隔离两个容器的 P99 延迟”——如果低优容器启动了一个单次运行长达 50ms 的巨型同步 Kernel（如超大矩阵乘或死循环），任何基于发射拦截的软限流方案都无法在它运行中途把它踢下 SM，高优任务必受 50ms 抖动；严格 SLA 场景必须配合 **MIG 硬件物理切分** 或限制低优任务的单 Kernel 粒度。
 
@@ -3657,31 +3490,16 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 
 **回答框架**：
 
-1) 核心结论：多 Pod 共享一张 GPU 时，故障是否波及邻居取决于“错误类型”与“隔离架构”——普通用户态 CUDA Error 在独立 Context（Time-Slicing/CUDA Hook）下天然隔离，但致命硬件 XID 或 MPS 共进程模式下会直接连坐整卡；2) 故障分级：区分应用逻辑错（OOM/Illegal Address）与致命硬件错（XID 48/79/Reset）；3) 架构级隔离方案：MIG 硬件全隔离 > 独立进程/Context（避开 MPS）> 节点级快速熔断与恢复；4) 运行时防御：显存硬限防 OOM、禁止容器特权与故障自动隔离。
+1) 区分 API 错误、上下文失效与设备故障。2) 对比时间片、MPS 和 MIG 的隔离边界。3) 解释错误码和受影响客户端范围。4) 制定摘流、迁移和复位流程。
 
 **参考回答**：
 
-**回答：**
+先区分普通分配失败、进程上下文损坏和设备级故障。容器边界并不等于 GPU 硬件故障域。
 
-多个 Pod 共享一张 GPU 时，**并非所有 CUDA Error 都会炸毁整卡**，故障爆炸半径严格取决于**错误级别**和**共享架构**。要防止单个容器故障波及其他容器，必须按隔离强度分级采取 **“首选硬件级 MIG 物理隔离、次选独立 CUDA Context（慎用 MPS）+ 运行时显存/算力防越界护栏 + 致命故障快速驱逐隔离”** 的组合防线。
-
-**详细展开：**
-
-1. **厘清故障传播边界（哪些会连坐，哪些不会）**：
-   - **普通应用级 CUDA Error（如 `cudaErrorMemoryAllocation` OOM、`cudaErrorIllegalAddress` 非法访存 / XID 31）**：在 **独立进程 + 独立 CUDA Context** 模式（如原生 Time-Slicing、HAMi/cGPU）下，现代 NVIDIA 驱动（支持虚拟地址空间页表隔离）会将 MMU Page Fault 限制在**出错进程自身的 CUDA Context 内**，驱动销毁该报错 Context，**同卡其他容器的 Context 正常情况下不会崩溃**。
-   - **MPS 模式的连坐风险**：如果开启了 **NVIDIA MPS**，多个容器的 CUDA Context 被代理聚合到同一个 `nvidia-cuda-mps-server` 守护进程中执行；一旦某个容器触发严重异步 CUDA Error（如非法内存访问或死循环超时），极易导致 **MPS Server 异常或挂起，直接连累共享该 MPS Server 的所有容器全部崩溃**。
-   - **致命硬件/驱动级错误（如 XID 48 显存 DBE、XID 79 GPU 掉卡、GPU 死锁需 Reset）**：属于整卡物理级故障，任何纯软件共享方案都无法隔离，必然波及同卡所有 Pod。
-2. **四层工程防波及隔离方案**：
-   - **方案一：NVIDIA MIG（Multi-Instance GPU，终极硬件隔离）**：在 A100/H100/B200 上开启 MIG，从硬件层面将 SM、L2 Cache、内存控制器和显存物理硬切分，每个 MIG 实例拥有独立的硬件故障域与独立错误上报通道；一个 MIG 实例发生致命错误（甚至需要独立 Reset）完全不影响同卡其他 MIG 实例，是**多租户不可信代码或高 SLA 在线服务的唯一银弹**。
-   - **方案二：独立 Context + 禁用 MPS（非 MIG 卡型最佳折中）**：在不支持 MIG 的卡型（如 L4/T4/A10/消费卡）或需要灵活超细切分时，采用 **独立进程 Context + 用户态 CUDA Hook（如 HAMi）** 替代 MPS，彻底切断 MPS Server 单点连坐路径。
-   - **方案三：运行时前置防爆护栏**：通过显存硬上限拦截防止某个容器把物理 HBM 吃干引发同卡邻居随机 OOM；通过超时 Watchdog 与算力限流防止恶意/Bug 容器发起死循环 Kernel 锁死 GPU 硬件引擎（触发 Watchdog Reset 连累邻居）；严格剥离容器的 `SYS_ADMIN` 特权，防止容器内误执行 `nvidia-smi --gpu-reset`。
-   - **方案四：调度层业务混部隔离与快速自愈**：核心高优在线业务只与可信内部业务混部，绝不与未测试的实验性/自定义 CUDA 算子开发任务共享同一张物理卡；一旦 NPD 捕获到整卡级 XID 或 Context 异常，立即摘流驱逐并重建受影响 Pod。
-
-**加分项：**
-
-即使在不支持 MIG 的独立 Context 模式下，若某个容器触发了 `cudaErrorIllegalAddress`（XID 31），虽然驱动不会立刻杀掉其他容器，但**硬件错误恢复（Error Recovery）期间 GPU 引擎会短暂停顿数十毫秒**，仍会造成同卡邻居的瞬时 P99 延迟毛刺；因此对延迟极度敏感的核心推理服务，若无 MIG 支撑，宁可整卡独占也不要与高频崩溃的开发任务共卡。
-
-> **⚠️ 雷区：** 千万不要误以为“开了 NVIDIA MPS 就能实现更好的容器故障隔离”——恰恰相反，MPS 是为了**提升 SM 空间并发利用率**而牺牲了部分故障隔离性（多客户共享 MPS Server 进程与调度域），在故障隔离维度上，**MIG >> 独立 Context（Time-Slicing/Hook） > MPS**。
+1. **独立进程与时间片** 各进程通常持有独立 CUDA 上下文。显存分配失败通常可以由本进程处理。非法地址等异步错误可能使该进程的上下文不可继续使用，应重建工作进程。时间片共享不提供严格显存、带宽或整卡故障隔离。
+2. **MPS** 传统 Volta 及后续 MPS 的致命错误可能波及与故障设备直接或间接共享 GPU 的客户端。服务器进入 FAULT 时，连接可返回 CUDA_ERROR_MPS_SERVER_NOT_READY。相关客户端退出后，服务器才可重建设备上下文。同一服务器管理的无关设备不一定受影响。支持静态 SM 分区的版本可将客户端绑到不同 SM 资源，错误的分区配置可能返回 CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION。具体故障隔离范围依驱动和架构，不能据此承诺整卡故障互不影响。
+3. **MIG** 可用独立 GPU Instance 划分计算和内存资源，增强性能与部分故障隔离。同一物理卡上的实例仍共享设备级基础设施，掉卡、严重硬件故障或整卡 Reset 可能影响同卡所有实例。
+4. **Kubernetes 落地** 按租户风险选择独占卡、独立 MIG 实例或共享。监测 Xid、ECC 和探针，对失效设备停止新调度，协调迁移或重启相关作业。整卡复位或重新划分 MIG 前先排空受影响实例。
 
 **常见追问**：在开启 NVIDIA MIG 的集群中，当业务流量变化需要把 7 个 `1g.10gb` 的小实例动态合并成一个 `7g.80gb` 的大实例跑大模型时，K8s 节点与调度器如何实现无损的动态 MIG 重配置（Dynamic MIG Reconfiguration）？
 
@@ -3712,7 +3530,7 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 **详细展开：**
 
 1. **物理拓扑建模与标签注入**：
-   - **IB 环境**：通过 Subnet Manager（OpenSM / UFM）的 `ibnetdiscover` 导出 LID/GUID 与 Leaf/Spine 交换机的完整连通图，按 Leaf 划分 SU（如 32 节点/256 卡为一个全线速 SU）。
+   - **IB 环境**：通过 Subnet Manager（OpenSM / UFM）的 `ibnetdiscover` 导出 LID/GUID 与 Leaf/Spine 交换机的完整连通图，按实际接线划分 SU（例如 64 端口交换机上下行各半，32 个八卡节点组成 256 卡单元）。
    - **RoCEv2 环境**：通过宿主机 `lldpd` 读取每张网卡（NIC0~NIC7）直连的 ToR/Leaf 交换机 ID 与端口，写入 Kubernetes Node Label（如 `topology.ai/spine`, `topology.ai/leaf`, `topology.ai/rail-group`）。
 
 2. **Rail-Optimized 与 Rail-Aware 调度机制**：
@@ -3727,6 +3545,8 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 
 - **IB 与 RoCEv2 的差异化考量**：IB 原生支持 Adaptive Routing（自适应路由）与基于 Credit 的无损流控，跨 Spine 退化相对温和；而 RoCEv2 依赖静态 ECMP 哈希，大象流极易发生哈希极化导致单链路打满并触发 PFC 暂停帧扩散，因此 RoCEv2 集群对 Rail-Aware 紧凑调度和流量隔离的敏感度远高于 IB。
 - **动态碎片整理**：在万卡级生产平台中，仅靠静态拓扑打分会在运行数天后出现 SU 碎片化，需配合低优先级任务的弹性迁移（Checkpoint + Preempt）或拓扑重整（Defragmentation）维持高 SU 完整度。
+
+机柜是供电与故障域，Rail 则按 NIC 位置和交换网络分组。可结合 `NCCL_CROSS_NIC` 和 `NCCL_PXN_DISABLE` 的对照实验确认跨轨与代理路径。
 
 > **⚠️ 雷区：** 误以为开启了 Rail-Optimized 物理连线就自动实现了最优通信。如果调度器随机打散节点导致同一作业跨越多个 SU，或者未开启 NCCL PXN 导致节点内跨号 GPU 通信直接走 RoCE 绕行 Spine，跨 Spine 带宽瓶颈与 ECMP 冲突仍会拖垮整网吞吐。
 
@@ -3767,13 +3587,15 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 3. **核心衡量指标体系（避免单一指标失真）**：
    - **部署率（交付率）** = 已纳管健康可调度卡数 / 采购上架总卡数（衡量硬件交付、运维检修与故障隔离效率）。
    - **分配率（占卡率）** = 已分配给业务 Pod 的卡数 / 健康可调度卡数（衡量调度碎片率与潮汐池化效果）。
-   - **卡时利用率（SM Util / Duty Cycle）** = GPU 实际执行 Kernel 时间占比，但需警惕空转与同步等待导致的“虚高”。
+   - **GPU-Util（Duty Cycle）** = GPU 实际执行 Kernel 时间占比，但需警惕空转与同步等待导致的“虚高”。
    - **有效算力利用率（Goodput / MFU）**：训练侧看 `ETTR × MFU`（扣除故障回滚、Checkpoint 停顿与通信气泡后的真实 TFLOPS 产出）；推理侧看单位卡时 `Tokens/s/GPU` 与 TTFT/TPOT 达标率。
 
 **加分项：**
 
 - **数据面与控制面解耦**：在百万卡规模下，镜像拉取和权重分发会瞬间打爆存储与出口带宽，必须建设分层 P2P 镜像分发（如 Dragonfly）+ 分布式缓存层（Alluxio/JuiceFS/3FS）+ 节点本地 NVMe 预热。
 - **自动化故障自愈**：百万卡集群按单卡年化故障率 3%~5% 估算，每天都会发生上百起硬件故障（Xid/掉卡/光模块闪断），人工工单完全不可行，必须依靠全自动隔离、降级、重调度与自动报修流水线。
+
+卡时分配率按分配卡时除以可供卡时统计。执行效率可另看 `DCGM_FI_PROF_SM_ACTIVE` 和 `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE`，并结合算子类型解释。
 
 > **⚠️ 雷区：** 只谈“基于 K8s 建一个超大集群”或只盯 `nvidia-smi` 的 GPU Util。单集群塞不下 12 万节点，且 `nvidia-smi` 显示 100% 时可能正卡在 NCCL AllReduce 死等或 HBM 带宽瓶颈，离开 Goodput/MFU 和故障回滚损耗去谈利用率毫无工程价值。
 
@@ -3793,37 +3615,15 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 
 **回答框架**：
 
-1) 核心结论：按层存储时单专家权重常仅数 MB~数十 MB，64MB Chunk 跳跃读取必然引发严重读放大；2) 定量估算：以 DeepSeek-V3/Mixtral 典型参数算出单专家字节数；3) 读放大机理：Chunk 预读、纠删码条带与跨块对齐损耗；4) 工程优化：按专家重排存储布局、请求合并与小块/本地缓存。
+按矩阵尺寸与存储类型算有效字节，再由张量偏移、读取粒度、对齐与缓存判断放大。
 
 **参考回答**：
 
-**回答：**
+对于含 gate、up、down 三个无偏置投影的门控专家，设隐藏维 H、专家中间维 F，每元素 p 字节，单专家权重约 `3 × H × F × p`。例如 H=2048、F=768、BF16 时是 9437184 字节，即 9 MiB。量化还需考虑分组元数据和对齐。三个张量在文件中未必相邻，也可能把多个专家打包为同一张量。先查 safetensors 头部的 dtype、shape 和相对数据区的 data_offsets。 按同一公式，DeepSeek-V3 的 H=7168、F=2048，单个路由专家 BF16 为 84 MiB、FP8 主体 42 MiB。Mixtral-8×7B 的 H=4096、F=14336，单专家 BF16 为 336 MiB。共享专家和路由矩阵另计。
 
-在按层存储（Layer-wise）的 safetensors 或 Checkpoint 文件中，单个 MoE 专家的权重区间通常在**数 MB 到数十 MB**量级（视隐藏维度、中间维度及精度而定）。当分布式文件系统的默认 Chunk 为 64MB 时，如果推理或训练节点按 EP（Expert Parallelism）只加载分配给自己的部分专家权重，跨专家的非连续跳跃读取**确实会引发严重的读放大（Read Amplification）**，严重时放大倍数可达数倍甚至十倍以上。
+**读放大** 用同一存储层实际读取字节数除以所需字节数。若逻辑 chunk 为 64 MiB，且每次冷读真的要取整块，只需其中连续 9 MiB 时约放大 7.11 倍，跨两个冷块时约 14.22 倍。若题中的 64 MB 指十进制 64000000 字节，则与 9437184 字节的比为 6.78。逻辑 chunk、实际存储块、纠删码条带与客户端预读窗口可能完全不同，精确范围读可能只增加请求延迟。
 
-**详细展开：**
-
-1. **单个 MoE 专家权重体量定量估算**：
-   - 一个标准 SwiGLU MoE 专家包含 3 个线性矩阵：`gate_proj`（$H \times D_{ff}$）、`up_proj`（$H \times D_{ff}$）、`down_proj`（$D_{ff} \times H$），总参数量为 $3 \times H \times D_{ff}$。
-   - **算例 A（细粒度专家，如 DeepSeek-V3）**：$H=7168, D_{ff}=2048$，单专家参数量 $\approx 3 \times 7168 \times 2048 \approx 44\text{M}$。
-     - FP8（1 Byte）下仅 **44MB**；BF16（2 Bytes）下为 **88MB**；若是更小模型（如 Qwen3-30B-A3B，$H=2048, D_{ff}=768$），单专家参数量仅 $\approx 4.7\text{M}$，BF16 仅 **9.4MB**，FP8 仅 **4.7MB**！
-   - **算例 B（粗粒度专家，如 Mixtral 8x7B）**：$H=4096, D_{ff}=14336$，单专家参数量 $\approx 176\text{M}$，BF16 下为 **352MB**，INT4 下约 **88MB**。
-   - 若权重在 safetensors 中按 `layer.i.experts.j.{gate,up,down}` 顺序平铺，单矩阵（如 FP8 的 `gate_proj`）甚至只有 **1.5MB~15MB**，远小于 64MB Chunk。
-
-2. **64MB Chunk 引发读放大的底层机理**：
-   - **存储引擎预读与条带读取**：分布式文件系统（如 HDFS/CephFS/Lustre）在底层常配合纠删码（如 EC 8+3）或客户端 Readahead（预读窗口动辄数 MB~64MB）。当某 EP Rank 仅需读取一个 10MB 专家（且该专家跨在两个 64MB Chunk 的边界上）时，存储节点为了校验 EC 条带或满足客户端预读策略，往往需要把整条 Stripe 甚至整个 64MB Chunk 从磁盘读入内存再截取返回。
-   - **放大倍数**：若只读 4.7MB 却触发单次 64MB 预读或跨两块 128MB 读取，单次读放大高达 **13x~27x**；多个 EP Rank 并发随机跳跃读取同一文件时，还会将底层 SSD/HDD 的顺序吞吐彻底打碎为高 IOPS 随机读，导致权重冷启动加载时间飙升。
-
-3. **工程落地优化方案**：
-   - **存储布局重构（Expert-Sharded Checkpoint）**：保存 Checkpoint 时不再把所有专家混在单一 Layer 文件中，而是按 Expert ID 或 EP Rank 分片存储（如 Torch Distributed Checkpoint / 独立专家文件），使每个 Rank 加载时变成 100% 顺序读。
-   - **I/O 合并与代理广播**：同机或同机架先由一个协调节点顺序整块读入共享内存/PageCache，再通过 NVLink/RDMA 分发给各 EP Rank（Scatter），彻底消除对后端存储的随机跳跃读。
-   - **关闭过度预读与调优条带**：针对 safetensors `mmap` 跳跃访问场景，使用 `madvise(MADV_RANDOM)` 关闭内核激进预读，或采用面向 AI 优化的细粒度块存储（如 DeepSeek 3FS 将 Chunk 降至更小粒度并配合直通 RDMA 读）。
-
-**加分项：**
-
-- **safetensors 的 `mmap` 陷阱**：Python 加载 safetensors 默认走 `mmap` 触发缺页中断（Page Fault），每次按 4KB~128KB 零散缺页不仅引发分布式文件系统放大，还会产生海量 RPC 小包；生产中改用 `pread` 合并连续区间 + 异步线程池批量预取，或走 GPUDirect Storage（GDS）直读，可提速数倍。
-
-> **⚠️ 雷区：** 误以为“分布式文件系统的 Chunk 大小就是最小可读单位，读 1MB 就一定传输 64MB 网络流量”。实际上网络传输可以按 Range（偏移+长度）精确返回，但底层磁盘/EC 条带读取、客户端 Readahead 缓存以及跨 Chunk 元数据寻址才是造成真实读放大与带宽暴跌的元凶。
+根据偏移排序并合并邻近范围，限制并发预取，按专家分片重排可控的检查点。测量后端实际字节数、请求次数、缓存命中和加载耗时，区分读放大与小请求延迟。 mmap 依赖缺页与系统预读，pread 适合按偏移控制读取范围，GDS 需验证直通路径。多个 rank 争抢同一范围时可让代理读一次再广播，或预先按 EP 归属重排分片。
 
 **常见追问**：如果在推理扩容场景下，上游给的开源模型就是按层切分的标准 safetensors 文件且不能修改源文件，你在推理引擎加载侧如何把跨专家跳跃读优化成接近线速加载？
 
@@ -3831,47 +3631,27 @@ PyTorch 的 `CUDACachingAllocator` 默认会缓存已 `free` 的显存块而不�
 
 ---
 
-## 84. 在承载大模型权重的分布式文件系统中，最小存储块（Chunk）大小通常设置为多大（如默认 64MB）？这与大模型权重加载时的顺序读/随机读性能有何关系？的核心原理与实现要点是什么？
+## 84. 分布式文件系统的 Chunk 大小如何影响大模型权重的顺序加载与随机读取？64 MB 是否意味着每次都要读整块？
 
 > 原题 ID：`q6754`
 
 **高频程度**：★★★
 
-**考察点**：分布式文件系统最小存储块（Chunk）典型配置（4MB~64MB）对元数据开销、顺序读吞吐与随机读放大的权衡原理。
+**考察点**：逻辑分区与实际 I/O 单元的关系，以及顺序吞吐、随机请求数和读放大。
 
 **回答框架**：
 
-1) 核心结论：大 Chunk（如 64MB）用空间与随机读粒度换取极低元数据开销和极高顺序读吞吐；2) 底层权衡：元数据内存占用、寻址 RPC 次数、条带并发与读放大；3) 大模型权重加载特征：稠密顺序加载 vs 切片/MoE 随机加载的差异；4) 工程调优：分级 Chunk、条带化（Striping）与直通 I/O。
+先确定文件系统和块的含义，再分析元数据规模、并行读、对齐和缓存。
 
 **参考回答**：
 
-**回答：**
+以 JuiceFS 为例，逻辑 chunk 为 64 MiB，内部有 slice，默认存储块大小为 4 MiB。chunk 是定位和管理的分区，实际 I/O 还受文件系统、客户端缓存及对象存储实现影响。
 
-在承载大模型权重的分布式文件系统中，默认存储块（Chunk/Block）大小通常设置在 **4MB~64MB** 之间（传统对象/大数据存储如 HDFS/GFS 常见 64MB~128MB，现代全闪 AI 存储如 Lustre/JuiceFS/3FS 常见 4MB~64MB 可配）。
+**顺序加载** 较大的逻辑分区可减少同一大文件涉及的分区数和定位开销。实际吞吐还取决于条带、后端对象大小、预读、客户端并发和网络上限。分区过粗也可能减少可并行读取的位置或造成热点。 例如 1 TiB 连续文件按 64 MiB 划分为 16384 个逻辑区间，按 4 MiB 则有 262144 个。若每项索引占 m 字节，仅这部分分别约为 16384m 和 262144m 字节。实际还需计算 slice、对象及缓存元数据。
 
-Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“随机小读放大、并发切分粒度”之间的系统级权衡**：大 Chunk 极度利好大模型整文件顺序加载，但会显著恶化细粒度随机读性能。
+**随机加载** 张量并行或专家并行可能只需要分散的权重区间。小范围读会增加请求次数。若缓存、压缩或预读按更大单元获取数据，就可能读入无用字节。读放大取决于这个实际读取单元、偏移、缓存命中与重复利用，不能只看 chunk。 例如需要 1 MiB，若冷读触发 4 MiB 的整对象下载，放大约 4 倍。并行文件系统的条带宽度、条带数和客户端预读长度也会影响并行度，不能直接用逻辑 chunk 替代。
 
-**详细展开：**
-
-1. **为什么传统分布式文件系统默认采用 64MB 大 Chunk**：
-   - **压缩元数据内存占用**：假设集群存储 100PB 数据，若 Chunk 为 4KB，需管理 $2.5 \times 10^{13}$ 个块元数据，元数据集群（NameNode/MDS）内存直接崩溃；若 Chunk 为 64MB，块数骤降至约 $1.6 \times 10^9$，元数据可轻松常驻内存。
-   - **摊薄寻址 RPC 延迟**：客户端每次读取新 Chunk 都需向元数据服务器查询位置并建立数据节点连接。64MB 大块让一次元数据查询即可连续流式读取 64MB 数据，极大减少网络 RTT 与磁盘寻道次数。
-   - **最大化顺序读吞吐**：连续大块 I/O 完美契合 SSD 内部多通道并行与预读流水线，对于单文件数 GB 的大模型 safetensors 权重全量顺序加载，能轻松打满网卡（如 200Gb/400Gb NIC）线速。
-
-2. **大 Chunk 对大模型加载中随机读/切分读的负面影响**：
-   - **并发度受限与热点集中**：若一个 64MB 的权重 Tensor 只落在单一 Chunk 上，多卡并发读取同一文件不同切片时，所有请求会打向同一台存储节点，造成单机带宽热点，无法发挥集群聚合带宽。
-   - **读放大与预读浪费**：当推理引擎按 TP/EP 切分仅读取每个 Tensor 的局部 Range（如几百 KB 到几 MB），64MB Chunk 配合底层纠删码（EC）大条带或客户端大窗口 Readahead，会导致大量无用数据被读入缓存，浪费 SSD 介质带宽。
-   - **小文件空间放大**：若训练产出的配置文件、Tokenizer、小日志较多，固定大 Chunk 若未做小块聚合/内联存储，会造成严重的存储空间碎片。
-
-3. **大模型存储系统的现代架构演进**：
-   - **Chunk 切分与条带化（Striping）解耦**：逻辑 Chunk 可设为 64MB 以降低元数据量，但底层将单个 Chunk 进一步切分为 1MB~4MB 的 Sub-block/Stripe 分散到多台全闪节点（如 Lustre Striping 或 Ceph 4MB Object），兼顾元数据精简与多节点并发读带宽。
-   - **AI 原生全闪存储（如 DeepSeek 3FS / Weka）**：采用更细粒度的 Chunk（如 64KB~4MB）配合 NVMe SSD 的超高随机 IOPS 与 RDMA 零拷贝，直接消除大 Chunk 预读浪费，使训练 Dataloader 随机读和 MoE 专家跳跃读都能跑出接近顺序读的吞吐。
-
-**加分项：**
-
-- **定量带宽估算**：假设单张 400GbE 网卡理论吞吐约 50GB/s，若采用 64MB Chunk，每秒只需约 780 次块调度即可打满网卡；若退化为 4KB 随机读，需要超过 1200 万 IOPS，CPU 软中断与 RPC 协议栈会在远未打满带宽前率先成为瓶颈。
-
-> **⚠️ 雷区：** 认为“Chunk 越大，大模型加载一定越快”。在全量加载稠密模型时确实偏向大 Chunk，但在多机并发加载同一 Checkpoint、或 MoE 按专家稀疏读取以及海量小样本 Dataloader 随机读场景下，过大的 Chunk 反而会引发存储节点热点和严重读放大，必须结合 Striping 或细粒度全闪架构来平衡。
+按权重头部的偏移规划范围，比较顺序加载、按 rank 切片及多节点冷启动，记录有效吞吐、实际读取量、请求数、首批可用时间和长尾。必要时合并相邻区间、按分片重排文件或使用节点本地缓存。
 
 **常见追问**：在 1000 张 GPU 同时从分布式文件系统冷启动加载同一个 1TB 大模型权重时，除了调整 Chunk 大小，存储层和计算侧还会面临什么瓶颈，如何避免“惊群效应”打挂存储集群？
 
@@ -3908,7 +3688,7 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 
 3. **第三步：系统内核与驱动日志分析**：
    - 若带外可见系统存活或重启后可登录，第一时间抓取 `/var/log/messages`、`dmesg -T` 和 `journalctl -k`（若发生宕机则检查 `/var/crash` 下的 kdump）。
-   - 重点检索 `NVRM: Xid` 错误码（如 **Xid 79** 代表 GPU Fallen off the bus 掉卡、**Xid 48/95** 代表双比特 ECC 显存故障、**Xid 74** 代表 NVLink 错误），以及 `PCIe Bus Error`、`OOM-killer`、文件系统只读挂载（EXT4/XFS I/O error）或进程僵死（D 状态）记录。
+   - 重点检索 `NVRM: Xid` 错误码（如 **Xid 79** 代表 GPU Fallen off the bus 掉卡、**Xid 48** 表示双比特 ECC，94/95 分别为已遏制和未遏制的 ECC 显存故障、**Xid 74** 代表 NVLink 错误），以及 `PCIe Bus Error`、`OOM-killer`、文件系统只读挂载（EXT4/XFS I/O error）或进程僵死（D 状态）记录。
 
 4. **第四步：GPU 状态与固件校验**：
    - 执行 `nvidia-smi` 和 `lspci | grep -i nvidia` 对比物理识别卡数是否少卡（如 8 卡变 7 卡）；检查 `nvidia-smi -q -d ECC,TEMPERATURE,POWER,CLOCK` 查看是否有显存 Retired Pages 超限、降频或功耗异常。
@@ -3923,6 +3703,8 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 **加分项：**
 
 - **Xid 79（GPU 掉总线）的常见隐蔽诱因**：除 GPU 本体硬件损坏外，高负载瞬间功率尖峰导致 PSU 供电不稳、PCIe 槽位金手指接触不良或主板 Retimer 故障都会诱发 Xid 79，因此同一节点若 24 小时内两次出现 Xid 79，必须直接下线报修而不能仅靠重启敷衍。
+
+核对 ECC 计数时可一并检查 `nvidia-smi -q` 中的 PAGE_RETIREMENT、ROW_REMAPPER 等信息，按卡型判断是否支持。
 
 > **⚠️ 雷区：** 看到节点 NotReady 就直接远程 `reboot` 恢复。直接重启不仅会冲刷掉 `dmesg` 中的关键 Xid/PCIe 错误现场导致根因无法追溯，还会让“带病节点”重新进入千卡训练作业，成为反复打断训练的“毒丸节点（Lemon Node）”。
 
@@ -3953,16 +3735,16 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 **详细展开：**
 
 1. **主流监控工具栈**：
-   - **GPU 指标采集**：部署 NVIDIA **DCGM-Exporter**（替代低效的 `nvidia-smi` 轮询），通过 NVML/DCGM 底层接口毫秒级暴露 Prometheus 格式指标；配合 **Node-Exporter** 采集宿主机 CPU/内存/磁盘/PCIe 指标，**IPMI-Exporter** 采集电源、风扇、进出风口温度及 BMC 硬件事件。
+   - **GPU 指标采集**：部署 NVIDIA **DCGM-Exporter**（替代低效的 `nvidia-smi` 轮询），通过 NVML/DCGM 底层接口按采集周期（例如数秒）暴露 Prometheus 格式指标；配合 **Node-Exporter** 采集宿主机 CPU/内存/磁盘/PCIe 指标，**IPMI-Exporter** 采集电源、风扇、进出风口温度及 BMC 硬件事件。
    - **高速网络监控**：IB 集群使用 **NVIDIA UFM** 或 `perfquery`/`ibdiagnet` 定期采集交换机与 HCA 端口计数；RoCEv2 集群通过交换机 gNMI/Telemetry + 宿主机 `ethtool`/`rdma statistic` 采集 PFC/ECN 与丢包指标。
    - **日志与可视化告警**：Prometheus / VictoriaMetrics 时序存储 + Grafana 大盘展示 + Alertmanager 分级告警；内核 `dmesg`（Xid 错误）、NCCL 日志、Kubelet/Slurm 日志统一经 FluentBit/Vector 汇入 Loki/ES 做关键字实时触发。
 
 2. **日常例行巡检核心指标清单**：
    - **GPU 健康与错误类（最高优先级）**：
-     - `DCGM_FI_DEV_XID_ERRORS`：任何致命 Xid（如 48/63/64/74/79/95）必须零容忍。
+     - `DCGM_FI_DEV_XID_ERRORS`：对 48、64、74、79、95 等按故障类型分级处置。63 表示记录页退役或行重映射，应跟踪与维护，区别于记录失败的 64。
      - **ECC 与 Row Remapping**：单比特可纠正错误（SBE）陡增趋势、双比特不可纠正错误（DBE > 0）、显存行重映射失败（`Row Remapping Failure`）或 Pending 状态。
    - **算力与利用率类（区分真实负载与空转）**：
-     - 不只看 `GPU_UTIL`，必须看 DCGM Profiling 指标：`GR_ENGINE_ACTIVE`、`SM_ACTIVE`、`SM_OCCUPANCY`、`TENSOR_ACTIVE` 及 `DRAM_ACTIVE`（显存带宽利用率），用于识别数据加载瓶颈或通信空等。
+     - 不只看 `GPU_UTIL`，必须看 DCGM Profiling 指标：`GR_ENGINE_ACTIVE`、`SM_ACTIVE`、`SM_OCCUPANCY`、`DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` 及 `DRAM_ACTIVE`（显存带宽利用率），用于识别数据加载瓶颈或通信空等。
    - **功耗、温度与降频类**：
      - GPU 核心温度、HBM 显存温度（通常比核心更早触顶）、实际功耗 vs TDP 墙、以及 `CLOCK_THROTTLE_REASONS`（检查是否触发了 Thermal/Power/SW 降频导致变成“慢卡”）。
    - **互联网络类（最易引发慢任务）**：
@@ -3975,7 +3757,7 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 
 - **主动探测与被动监控结合**：仅靠被动指标无法发现“能亮但算力打折”或“特定对端通信丢包”的灰故障。一线大厂会在节点空闲窗口期自动穿插轻量级主动巡检（如 30 秒 GEMM 算力基准 + 跨机 NCCL AllReduce 拨测），将指标偏离均值 >5% 的节点自动标记为亚健康隔离。
 
-> **⚠️ 雷区：** 把 `nvidia-smi` 里的 `GPU-Util` 当作算力利用率核心巡检指标。`GPU-Util` 仅代表过去采样窗口内任意时刻存在至少一个 Kernel 在运行的“时间占比”，哪怕只占用了 1% 的 SM 或在跑空转轮询，它也会显示 100%；真实评估算力效率必须看 DCGM 的 `TENSOR_ACTIVE` 和 `SM_OCCUPANCY`。
+> **⚠️ 雷区：** 把 `nvidia-smi` 里的 `GPU-Util` 当作算力利用率核心巡检指标。`GPU-Util` 仅代表过去采样窗口内任意时刻存在至少一个 Kernel 在运行的“时间占比”，哪怕只占用了 1% 的 SM 或在跑空转轮询，它也会显示 100%；真实评估算力效率必须看 DCGM 的 `DCGM_FI_PROF_PIPE_TENSOR_ACTIVE` 和 `SM_OCCUPANCY`。
 
 **常见追问**：在千卡以上规模集群中，如果开启了 DCGM Profiling 指标（如 SM_ACTIVE、TENSOR_ACTIVE）高频采集，可能会对 GPU 业务性能产生什么影响？你会如何配置采集策略？
 
@@ -4026,7 +3808,9 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 
 - **快速定性“一招鲜”**：直接拉取一个 Step 的 `nsys` 报告看三条轨道——CUDA Kernel 轨道有大段空白且 CPU 轨道空转，多半是存储/通信阻塞；CUDA 轨道空白但 CPU 轨道跑满，是 Python 发射或数据预处理瓶颈；CUDA 轨道满但 `TENSOR_ACTIVE` 很低，则是算子访存受限（Memory Bound）或精度退化。
 
-> **⚠️ 雷区：** 一上来就让业务改代码或盲目调大 Batch Size。在多机集群中，高达一半以上的“突然变慢”是由单张网卡光模块劣化、单卡过温降频或 NCCL 退化走千兆管理网引发的，必须先排除基础设施硬伤再深入代码层。
+仅看 nsys 的 Kernel 轨道不能判断 Tensor Core 活跃度。需在支持的平台启用 GPU Metrics 采样，或用 Nsight Compute 对目标内核单独采集。
+
+> **⚠️ 雷区：** 一上来就让业务改代码或盲目调大 Batch Size。在多机集群中，部分性能突降是由单张网卡光模块劣化、单卡过温降频或 NCCL 退化走千兆管理网引发的，必须先排除基础设施硬伤再深入代码层。
 
 **常见追问**：在一次 512 卡分布式训练中，发现每轮 AllReduce 耗时比平时慢了 4 倍，但所有节点 CPU 和 GPU 温度都正常，你会如何快速定位是哪一台机器、哪一张网卡或哪一台交换机导致的通信木桶？
 
@@ -4044,7 +3828,7 @@ Chunk 大小的本质是**“元数据管理开销、顺序流式带宽”与“
 
 **回答框架**：
 
-1) 核心结论：GPU 驱动故障本质是“内核—宿主机驱动—CUDA—Fabric/RDMA—容器运行时”五层版本矩阵失配；2) 常见故障：DKMS 编译失败、NVML/Driver 版本不匹配、NVSwitch 未启 FM、GPUDirect RDMA 失效；3) 标准化处理：锁定版本矩阵、灰度金丝雀升级与不可变镜像交付。
+按内核、主机驱动、Fabric Manager、RDMA、容器工具和 CUDA 六层核对版本，定位 DKMS、NVML、互联与设备注册问题，再灰度验证升级与回滚。
 
 **参考回答**：
 
@@ -4073,7 +3857,7 @@ GPU 驱动版本适配从来不是单独装一个 `.run` 包，而是**“Linux 
 **加分项：**
 
 - **CUDA Forward Compatibility 的正确使用**：当老宿主机驱动暂不便升级、但业务急需新版 CUDA 时，可在容器内安装 `cuda-compat` 包实现向前兼容（仅支持特定数据中心 LTS 驱动分支），但需注意它不支持依赖新内核特性的驱动 API，且不能替代长期驱动升级。
-- **Open Kernel Module 趋势**：Hopper/Blackwell 架构（如 H100/B200）已强制或默认转向 NVIDIA Open GPU Kernel Modules（GSP 固件接管），适配新卡时必须确认安装的是 `-open` 驱动分支，否则会直接识别不到 GPU。
+- **Open Kernel Module 趋势**：从 R560 开始，受支持设备的默认安装路径转向开放内核模块。Blackwell 与 Grace Hopper 需要开放模块，标准 H100 不宜笼统归入强制范围，部署前按驱动支持矩阵确认。
 
 > **⚠️ 雷区：** 在线直接覆盖安装 GPU 驱动而不驱逐节点业务，或只升级了 NVIDIA 驱动却忘记同步升级同版本的 `nvidia-fabricmanager` 和重编 `nvidia-peermem`。这会导致 SXM 节点看似 `nvidia-smi` 正常，一旦跑起多卡任务就立刻报 `Error 802: system not yet initialized` 或跨机通信掉速。
 
@@ -4099,7 +3883,7 @@ GPU 驱动版本适配从来不是单独装一个 `.run` 包，而是**“Linux 
 
 **回答：**
 
-GPU 过温告警是高危硬件事件：温度触及 **Slowdown 阈值**（如 A100/H100 约 83~85°C）会直接触发硬件大幅降频，将单卡变成拖垮全集群的“慢卡”；一旦触及 **Shutdown 阈值**（约 90~95°C）会强制断电保护导致节点掉线、训练中断甚至永久损伤硬件。
+GPU 过温告警是高危硬件事件：温度触及 **Slowdown 阈值**时可能触发降频并拖慢同步任务，触及关断阈值时设备会保护性停机。阈值按型号和固件读取，长期高温会加速老化。
 
 第一时间必须坚持**“先判严重度与范围 → 紧急止损保硬件与业务 → 自外向内定位散热根因”**。
 
@@ -4125,6 +3909,8 @@ GPU 过温告警是高危硬件事件：温度触及 **Slowdown 阈值**（如 A
 
 - **BMC 风扇策略是常见盲区**：通用服务器插装第三方被动散热 GPU（如 PCIe 涡轮/无风扇卡）时，若 BMC 无法通过 SMBus 读取 GPU 温度，风扇会一直按空闲低转速运行，导致 GPU 跑满几分钟即过温宕机，必须开启 BMC 第三方 PCIe 散热响应模式或配置带外温控闭环。
 
+若设备支持 T.Limit，可监测距热限制的温度余量。接近零或转负时结合频率和热限速原因确认，勿把余量当作绝对温度。
+
 > **⚠️ 雷区：** 只盯着 GPU Core 温度而忽略 **HBM 显存温度（Memory Temp）**，或者看到过温直接盲目重跑任务。HBM 堆叠显存的热密度极高，很多时候核心只有 75°C 但 HBM 已突破 95°C 触发隐性降频，必须同时监控两者与 `CLOCK_THROTTLE_REASONS`。
 
 **常见追问**：在大规模液冷 GPU 集群（如 H100/B200 液冷机柜）中，除了 GPU 温度本身，监控体系还应该联动哪些液冷基础设施指标来提前预警潜在的过温或漏液风险？
@@ -4147,32 +3933,17 @@ GPU 过温告警是高危硬件事件：温度触及 **Slowdown 阈值**（如 A
 
 **参考回答**：
 
-**回答：**
+**先定位容量与性能**
 
-GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状利用率）”或“Checkpoint 写入卡死导致训练超时/磁盘写满作业崩溃”。解决该问题需要**容量治理（防爆盘）**与**全链路 I/O 性能调优（提吞吐、降延迟）**双管齐下，先通过指标定界瓶颈位于存储后端、传输网络还是计算节点本地 DataLoader，再针对性引入分级缓存与数据格式重构。
+- 检查文件系统容量、inode、租户配额、未清理日志和历史检查点。为检查点设置最近可恢复版本与里程碑保留策略，给正在上传的版本留出空间。
+- 将训练时间线与读写延迟、带宽、IOPS、文件打开速率、网卡拥塞、DataLoader 队列及 CPU 解码耗时对齐。用相同数据对照本地与共享存储，区分小文件元数据压力、后端吞吐和客户端预处理。
+- 小样本可打包为顺序分片，按数据并行秩分配读取，调节预取、工作进程和固定页内存。3FS、Lustre 是并行或分布式文件系统。JuiceFS 是带客户端缓存的分布式文件系统，Alluxio 可作数据访问与缓存层，Fluid 侧重 Kubernetes 下的数据集编排。缓存命中和远端回源要分开测量。
 
-**详细展开：**
+**检查点写放大**
 
-1. **存储资源不足（容量爆满）的排查与治理**：
-   - **快速定位**：用 `df -h` 与 `df -i` 区分是**容量满**还是 **Inode 耗尽**（海量小图/小文本极易打满 Inode）；按目录统计（`du` 或存储侧 Quota 报表）定位占用大户——在 AI 集群中 80% 往往是未清理的历史 Checkpoint、未压缩日志或重复拷贝的数据集副本。
-   - **治理手段**：实施多租户 **Directory Quota（容量+Inode 硬配额）**；对 Checkpoint 建立自动滚动保留策略（如只保留最近 3 个 + 里程碑节点）；推行冷热分层（热数据放全闪 NVMe/并行存储，冷 Checkpoint 自动沉降到低成本对象存储 S3/OSS）。
-
-2. **计算与存储 I/O 性能瓶颈的分层排查**：
-   - **元数据瓶颈**：表现是带宽远未打满，但打开/遍历文件极慢。根因通常是数百万个小文件并发 `stat/open` 打爆了元数据服务器（MDS）的 OPS。
-   - **存储后端与网络瓶颈**：通过 `fio` / `ior` 压测对比单机本地 NVMe 与分布式存储挂载点的顺序读/随机读吞吐，检查是否因存储网与管理网共用千兆/万兆口导致网络打满，或因千卡同时读写 Checkpoint 引发“惊群效应”击穿后端存储磁盘队列。
-   - **客户端与 DataLoader 瓶颈**：检查计算节点 `iostat`、`vmstat` 与内存 PageCache 命中率；排查 `num_workers` 不足、未开 `pin_memory`、CPU 图像解码/Tokenize 拖慢预取流水线，或单线程同步写 Checkpoint 阻塞计算。
-
-3. **核心性能优化架构与工程实践**：
-   - **消除小文件**：将海量零散样本打包为顺序大文件格式（如 **WebDataset / TFRecord / Parquet / Megatron mmap bin+idx**），把高 IOPS 随机读转化为高吞吐顺序读。
-   - **构建多级缓存加速层**：利用计算节点自带的大容量本地 NVMe SSD（通常每台 8 卡机配 30TB+ NVMe）部署分布式缓存层（如 **JuiceFS / Alluxio / 3FS / Fluid**），实现“一次远端拉取、本地 NVMe 线速命中、跨节点 RDMA 共享缓存”。
-   - **异步与分级 Checkpoint**：采用内存拷贝 + 后台线程异步刷盘（如 PyTorch DCP Async Checkpoint / ByteCheckpoint），先将状态毫秒级拷贝至 Host 内存或本地 NVMe，训练立刻恢复，后台再限速同步至远端分布式存储，彻底消除 Checkpoint 停顿与带宽毛刺。
-   - **直通网络与零拷贝**：存储流量走独立高速 RDMA 网络，大文件权重加载结合 **GPUDirect Storage（GDS）** 绕过 CPU PageCache 直接从 NVMe/存储刷入 GPU 显存。
-
-**加分项：**
-
-- **Checkpoint 写放大与错峰策略**：千卡训练同步落盘时，每个 Rank 同时写几百 GB 瞬间形成数十 TB/s 的写洪峰。除异步化外，在 ZeRO-1/2 或纯 DP 场景下只需由 `DP_Rank == 0` 的副本落盘去重，可将存储写压力直接降低 $N_{DP}$ 倍。
-
-> **⚠️ 雷区：** 遇到训练慢就盲目扩容后端存储带宽，而忽略了元数据和客户端预取瓶颈。如果是因为直接遍历千万级小文件图片导致的 MDS 队列阻塞，即使后端磁盘带宽扩容 10 倍，GPU 依然会在等 `open()` 系统调用中大量空转。
+1. 纯 DDP 中若模型和优化器完全复制，可为相同状态选一个写入者。各 rank 特有的随机状态、采样游标等仍要保存。
+2. ZeRO-1 已切分优化器状态，ZeRO-2 再切分梯度，ZeRO-3 还切分参数。即使某些阶段的模型权重可去重，完整续训仍要收齐所有必要分片。DeepSpeed 的 save_checkpoint 要求所有进程按相同顺序参与。TP、PP 各自持有的不同切片也不可直接去重。
+3. 异步写入时先创建一致快照，限流上传本地 NVMe 的分片。所有必要文件持久化并校验通过后再提交清单和最新指针。若有节点先失效，应回退至上一完整版本。记录快照暂停、上传积压与实际恢复演练结果。
 
 **常见追问**：在千卡训练采用“本地 NVMe 缓存 + 后台异步上传远端存储”的 Checkpoint 方案时，如果某个节点在本地写完但尚未上传完就宕机了，如何保证整批训练状态的一致性与可恢复性？
 
@@ -4207,7 +3978,7 @@ GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状
 
 2. **第二阶段：单机 GPU 健康与满载烤机（Burn-in）**：
    - **官方诊断套件**：运行 `dcgmi diag -r 3`（或 Level 4 深度诊断），全覆盖校验 PCIe 双向带宽、显存全量读写（排查坏块/ECC 错误）、单/双/半精度及 Tensor Core 算力（GEMM TFLOPS 须达到同型号基线的 95%~98% 以上）。
-   - **温控与功耗稳定性烤机**：运行 `gpu-burn` 或 `HPL` 满载烤机 30~60 分钟，监控所有 GPU 核心温度、HBM 温度、功耗与频率曲线，要求**零 Xid 错误、零 DBE ECC、零 Thermal/Power 降频**。
+   - **温控与功耗稳定性烤机**：运行 `gpu-burn` 或 `HPL` 满载烤机 30~60 分钟，监控所有 GPU 核心温度、HBM 温度、功耗与频率曲线，要求**零致命 Xid、零 DBE ECC、无异常热降频和 HW Power Brake。满载触及配置的 SW Power Cap 应结合实际频率和吞吐判定**。
    - **机内互联测试**：使用 `p2pBandwidthLatencyTest` 或单机 `nccl-tests` 验证 NVLink/NVSwitch 全互联双向带宽（如 H100 SXM 机内单向 ~400GB/s+）与 PCIe 拓扑亲和性（`nvidia-smi topo -m` 确认 GPU 与对应 HCA 位于同一 PCIe Switch 下）。
 
 3. **第三阶段：跨机高速网络与存储压测**：
@@ -4221,6 +3992,8 @@ GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状
 **加分项：**
 
 - **PCIe ACS（Access Control Services）检查**：很多通用服务器默认在 BIOS 开启 ACS，会强制所有 GPU-to-GPU 或 GPU-to-NIC 的 PCIe P2P 流量绕行 CPU Root Complex，导致带宽腰斩甚至暴跌 70%；将 ACS 关闭校验纳入自动化准入脚本是资深 AI Infra 运维的标配。
+
+H100 SXM 的 NVLink 单卡双向聚合峰值约 900 GB/s，单向约 450 GB/s，验收时需统一测试口径。
 
 > **⚠️ 雷区：** 只跑一下 `nvidia-smi` 看到 8 张卡就草率上线。很多暗伤（如单根光模块轻度污染、某张卡散热冷头接触不良、PCIe 降为 x8）在空载状态下完全不可见，唯有经过满载烤机与跨机 `nccl-tests` 才能暴露。
 
@@ -4260,7 +4033,7 @@ GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状
    - 每个业务镜像（基于 `nvidia/cuda:11.8.0-cudnn8-devel` 或 `12.4.1-runtime`）自带独立的文件系统、Python、PyTorch 与 CUDA Toolkit，实现进程、库文件与环境变量的彻底隔离。
 
 3. **特殊场景处理（老驱动跑新 CUDA 与非容器环境）**：
-   - **老宿主机驱动需临时跑新 CUDA（向前兼容）**：若宿主机驱动因稳定性冻结在较旧的 LTS 分支（如 535，原生仅到 CUDA 12.2），可在新版本业务容器内安装官方 `cuda-compat` 包，将新版用户态驱动库放在 `/usr/local/cuda/compat` 并通过 `LD_LIBRARY_PATH` 优先加载，实现有限度的向前兼容（仅限数据中心 Tesla/Hopper 等驱动分支）。
+   - **老宿主机驱动需临时跑新 CUDA（向前兼容）**：新驱动通常向后兼容旧 CUDA 程序。同一主版本内可先检查小版本兼容，仍有 PTX JIT 与新特性限制。确需向前兼容时，在入口检测宿主驱动、GPU 和版本矩阵，仅为受支持组合加载对应 `cuda-compat` 库。
    - **传统 Slurm 裸机集群**：无法用 Docker 时，采用 **Apptainer（Singularity）/ Enroot + Pyxis** 无根容器方案，或使用 **Environment Modules（Lmod）/ Conda** 隔离 `/usr/local/cuda-X.Y` 路径与 `PATH`/`LD_LIBRARY_PATH`（但环境模块隔离度远弱于容器）。
 
 4. **调度层版本约束**：
@@ -4363,7 +4136,7 @@ GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状
 
 **加分项：**
 
-- **显存残留数据清洗**：在强安全合规（如金融/公有云多租户）场景下，租户释放 GPU 后，底层框架或驱动必须确保显存页被清零（NVIDIA 数据中心驱动默认在上下文销毁时会对分配的显存做 Zero-out，或配合 Confidential Computing 机密计算加密总线传输），防止下一个租户窃取残留权重或 Prompt 数据。
+- **显存残留数据清洗**：在强安全合规（如金融/公有云多租户）场景下，租户释放 GPU 后，不能假设 `cudaMalloc` 会返回清零内存。驱动回收擦除行为需按平台和配置核实。强隔离场景可用 MIG 或独立设备，并按租户切换流程验证擦除和复位，按需评估机密计算。
 
 > **⚠️ 雷区：** 以为给容器配置了软件级 vGPU 显存限制就能彻底防止租户间互相干扰。软件切分无法隔离显存带宽（HBM Bandwidth）和 L2 Cache 争抢，一个租户跑高访存密集型算子仍会把同卡另一个租户的推理延迟拉高数倍，强 SLA 隔离场景必须使用整卡或硬件 MIG。
 
@@ -4445,11 +4218,11 @@ GPU 集群的存储瓶颈直接表现为“GPU 算力空转等数据（锯齿状
 **详细展开：**
 
 1. **物理基础设施与机房承载评估（一票否决项）**：
-   - **供电与机柜功率密度**：核对单卡 TDP（如 H100 700W、B200 1000W+）与整机满载功耗（8 卡 SXM 机可达 10kW~12kW），校验现有老机房机柜配电上限（传统 6kW~10kW 机柜可能装不满 1 台）、PDU 插座制式及市电/UPS 余量。
+   - **供电与机柜功率密度**：核对单卡 TDP（如 H100 700W、B200 1000W+）与整机满载功耗（如 DGX H100 约 10.2 kW，DGX B200 最高约 14.3 kW，按具体铭牌校验），校验现有老机房机柜配电上限（传统 6kW~10kW 机柜可能装不满 1 台）、PDU 插座制式及市电/UPS 余量。
    - **散热与风液冷适配**：确认新卡是风冷（被动散热需高风压服务器机箱）还是液冷（需评估机房 CDU、歧管快接头规格与二次侧冷却液兼容），同时核对机柜深度与承重。
 
 2. **服务器硬件、BIOS 与固件适配**：
-   - 核对主板 PCIe 插槽代际（Gen4 vs Gen5 x16）与物理空间（双槽/三槽厚度、辅助供电 12VHPWR 接口）、BIOS 是否支持 Above 4G Decoding / ReBAR / 闭环风扇调速（BMC 能否读取新卡温度传感器），以及主机内存与 PCIe Switch 拓扑是否会成为 Host-to-Device 瓶颈。
+   - 核对主板 PCIe 插槽代际（Gen4 vs Gen5 x16）与物理空间（双槽/三槽厚度、对应 PCIe 卡型的 12VHPWR 或 12V-2x6 辅助供电接口）、BIOS 是否支持 Above 4G Decoding / ReBAR / 闭环风扇调速（BMC 能否读取新卡温度传感器），以及主机内存与 PCIe Switch 拓扑是否会成为 Host-to-Device 瓶颈。
 
 3. **OS 内核、驱动与容器调度适配**：
    - **驱动与内核矩阵**：核查新卡所需的最低 Linux 内核版本、驱动分支（如新架构强制 Open Kernel Module）、配套 Fabric Manager 与 MOFED/GPUDirect RDMA（`nvidia-peermem`）兼容性，是否会破坏现有集群统一的 OS 镜像基线。
@@ -4506,7 +4279,7 @@ GPU 集群因算力昂贵且极易变现，是挖矿木马（Cryptojacking）的
    - **高危节点直接重装**：一旦确认攻击者已获取宿主机 `root` 权限或发生容器逃逸，最稳妥的做法不是手工删文件，而是驱逐合法业务后**直接通过 PXE/Golden Image 重装宿主机操作系统**。
 
 4. **溯源分析与长期安全加固**：
-   - **常见入侵入口溯源**：90% 以上源于暴露公网的未授权 JupyterLab/Ray Dashboard/Docker API（2375 端口）、弱口令 SSH、拉取含后门的第三方公开镜像，或特权容器逃逸。
+   - **常见入侵入口溯源**：常见风险包括暴露公网的未授权 JupyterLab/Ray Dashboard/Docker API（2375 端口）、弱口令 SSH、拉取含后门的第三方公开镜像，或特权容器逃逸。
    - **集群级纵深加固**：
      - **网络最小化**：GPU 计算节点严禁直接绑定公网 IP，出向流量强制经统一代理/出口网关并配置矿池域名/IP 黑名单。
      - **权限与镜像收口**：OPA/Kyverno 禁止普通业务创建 `privileged` 容器和挂载宿主机敏感目录；强制使用内部扫描过的私有镜像库；关闭暴露的 Ray/Jupyter 未鉴权端口。
@@ -4515,6 +4288,8 @@ GPU 集群因算力昂贵且极易变现，是挖矿木马（Cryptojacking）的
 **加分项：**
 
 - **识别“算力画像指纹”做自动化猎杀**：在 AI 集群中，正常大模型训练/推理的 `TENSOR_ACTIVE` 占比高且伴随周期性 RDMA 通信或请求波峰；而挖矿程序往往呈现“单卡独立运行、高核心/显存带宽占用、零 Tensor Core 活性、零 RDMA 流量、7x24 恒定满功耗”，基于此特征可在监控侧建立极低误报的挖矿检测规则。
+
+先关联作业身份、租户标签、进程白名单和异常外联记录。非 Tensor Core 计算也可能是正常任务，避免仅凭算力画像处置。
 
 > **⚠️ 雷区：** 发现挖矿容器后只执行 `kubectl delete pod` 却不查上层控制器（Deployment/DaemonSet）和宿主机持久化点，或者只杀进程不阻断入侵入口（如公网未鉴权的 Jupyter Notebook）。往往不到 30 秒，挖矿木马就会自动重建或被扫描器再次攻破。
 
@@ -4550,7 +4325,7 @@ GPU 集群因算力昂贵且极易变现，是挖矿木马（Cryptojacking）的
    - **Info/Log（仅入库不推送）**：瞬时抖动、可自愈事件，仅用于事后排障关联。
 
 2. **单条规则去噪设计（消除无效告警）**：
-   - **持续时间防抖（`for` 窗口）**：如 GPU 温度瞬间毛刺不告警，必须持续超过 83°C 达 `3m` 且伴随 `CLOCK_THROTTLE` 才触发。
+   - **持续时间防抖（`for` 窗口）**：按具体卡型配置温度余量与持续时间，结合 T.Limit 和时钟事件原因位，精确检查 `HW_THERMAL_SLOWDOWN` 或 `SW_THERMAL_SLOWDOWN`，避免把功率封顶误判成过热。
    - **多指标联合判定**：单看 `GPU-Util == 0%` 误报率极高（作业刚启动或在做数据加载）；应联合判定 `Pod Running 且 GPU-Util < 5% 且 NVLink/RDMA 流量为 0 持续 15m` 才报“任务卡死/僵死”。
    - **区分“真异常”与“业务常态”**：推理低谷期利用率低属正常，需采用基于历史同期（YoY/WoW）的动态基线或与 QPS 联动，而非写死静态阈值。
 
@@ -4597,7 +4372,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 1. **GPU 集群成本核算模型（TCO 拆解）**：
    - **资本支出（CapEx 折旧）**：GPU 服务器、IB/RoCE 交换机、光模块与全闪存储采购价，通常按 **3~5 年直线折旧**（AI 硬件迭代快，头部大厂多按 3~4 年加速折旧）。
-   - **运营支出（OpEx）**：机柜租赁费、电费（按满载功耗 × 机房 PUE，如 10kW × 1.25 PUE × 24h × 工业电价）、液冷/空调运维费、软件许可与运维人力分摊。
+   - **运营支出（OpEx）**：机柜租赁费、电费（按实测平均功耗乘 PUE 与时长，例如单台八卡整机一天按 10kW × 1.25 PUE × 24h × 工业电价）、液冷/空调运维费、软件许可与运维人力分摊。
    - **核心核算口径**：
      $$\text{理论单卡时成本} = \frac{\text{月度总 TCO}}{\text{总卡数} \times 720\text{h}}, \quad \text{有效单卡时成本} = \frac{\text{理论单卡时成本}}{\text{部署率} \times \text{分配率} \times \text{有效利用率}}$$
      按租户/项目维度基于真实占卡时长（分配制）+ 存储容量/流量输出精确的 **Showback（成本展示）与 Chargeback（内部结算）账单**。
@@ -4611,7 +4386,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 **加分项：**
 
-- **算力卡型分级匹配（异构错峰）**：将昂贵的 H100/B200 严格留给大模型主线训练与高吞吐 Prefill；将 Decode 阶段或中小模型推理下沉到显存带宽性价比更高的中端卡/旧代卡（如 L40S/A100/国产推理卡），可使单位百万 Token 推理成本下降 30%~50%。
+- **算力卡型分级匹配（异构错峰）**：将昂贵的 H100/B200 严格留给大模型主线训练与高吞吐 Prefill；访存受限的 Decode 按有效带宽与价格之比评估 A100 80GB、H20 等卡型，算力占主导的中小模型可比较 L40S 等方案。节省幅度需按达标吞吐和实测成本复核。
 
 > **⚠️ 雷区：** 只按“占卡率（分配率）”给业务团队算成本而不考核有效利用率（MFU/Tokens/s）。业务方为了抢资源会疯狂圈卡空占，导致账面分配率 98% 但集群真实算力利用率不到 20%，必须将“低效占卡告警 + 内部成本结算 + 闲置回收”绑定治理。
 
@@ -4657,7 +4432,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 **加分项：**
 
-- **识别业务方要“独占”的真实潜台词**：一线经验表明，业务方死咬着要独占节点，往往不是因为真的需要物理隔离，而是**对公共池的排队延迟、节点坏卡率高、或环境每次重配太麻烦心怀不满**。解决公共池的排队确定性（配额+抢占）和坏卡自愈后，80% 的独占需求会自然消解。
+- **识别业务方要“独占”的真实潜台词**：一线经验表明，业务方死咬着要独占节点，往往不是因为真的需要物理隔离，而是**对公共池的排队延迟、节点坏卡率高、或环境每次重配太麻烦心怀不满**。解决公共池的排队确定性（配额+抢占）和坏卡自愈后，部分用户可转向公共池，仍需保留隔离与合规需求。
 
 > **⚠️ 雷区：** 凭行政级别直接批给各个团队十几个互不打通的物理独占小池子。这种“封建割据”式管理会让集群很快陷入严重碎片化——每个池子都剩 20% 零散卡，结果全公司凑不出一个完整的千卡作业，综合利用率跌破 50%。
 
@@ -4694,9 +4469,9 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 2. **第二步：分层级实施数据恢复（由快到慢）**：
    - **Level 1：存储回收站与对象存储多版本（最快、无损）**：
-     - 分布式文件系统（如 JuiceFS/HDFS/CephFS）若开启了 `.trash` 回收站，直接从回收站移回；对象存储（S3/OSS/MinIO）若开启了 Versioning，直接移除删除标记（Delete Marker）即可秒级恢复。
+     - 分布式文件系统（如 JuiceFS/HDFS）若开启了对应的回收站，直接从回收站移回；对象存储（S3/OSS/MinIO）若开启了 Versioning，直接移除删除标记（Delete Marker）即可秒级恢复。
    - **Level 2：文件系统只读快照（Snapshot）回滚**：
-     - 检查 Lustre/GPFS/CephFS/ZFS/NAS 的定时快照（如 `.snapshot/hourly_xxx`），将误删时间点之前的最近快照以**异地/新目录拷贝**的方式恢复（切忌直接原地覆盖未确认完好的目录），并校验文件数与 SHA256 哈希。
+     - 检查 Lustre/GPFS/CephFS/ZFS/NAS 的定时快照（如 CephFS 默认的 `.snap` 或部分 NAS 的 `.snapshot`），将误删时间点之前的最近快照以**异地/新目录拷贝**的方式恢复（切忌直接原地覆盖未确认完好的目录），并校验文件数与 SHA256 哈希。
    - **Level 3：冷备与异地灾备副本恢复**：
      - 若本地快照已被覆盖或未开启，从异地容灾集群/归档对象存储拉取里程碑备份；针对模型 Checkpoint，可恢复至上一个完好里程碑再补跑增量 Step。
    - **Level 4：底层介质抢救（最后手段）**：
@@ -4733,33 +4508,17 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 **参考回答**：
 
-**回答：**
+断点应对应同一个已提交训练边界。固定数据版本、分片清单、采样种子、epoch 和全局排列规则，让已提交的位置能重建下一条数据。
 
-大规模分布式训练从 Checkpoint 恢复后，要确保数据加载**严格不重复、不遗漏（Exactly-Once）**，核心思想是**“数据顺序全局确定性 + 消费进度状态化（Stateful）+ 状态与权重原子同步落盘”**。不能仅靠记录 `epoch` 和重新随机 Shuffle，而必须精确持久化全局样本消费指针、随机数种子以及每个 DP Rank 的读取偏移。
+**固定批量算例** 设 D 为数据并行度，m 为每 rank 的微批量，A 为累积次数，GBS=D·m·A。断点记录全局已提交样本数 C 与优化步 s₀。恢复后从 0 开始的相对步 Δs=global_step−s₀，若按累积轮、DP rank 的顺序切分，全局排列中的起点是
 
-**详细展开：**
+`idx=C+Δs·GBS+(grad_accum_idx·D+dp_rank)·m`。
 
-1. **第一步：建立全局确定性的数据序列（Deterministic Indexing）**：
-   - 训练前通过固定全局随机种子（`global_seed`）和 `epoch`，对底层数据集（如 Megatron 的 mmap `.bin/.idx` 或分片 Parquet/WebDataset）生成确定性的全局样本排列索引（Global Permutation Index）。
-   - 这样无论训练中断多少次、甚至在多少台机器上重启，只要给定 `(global_seed, epoch)`，第 $k$ 个样本在逻辑上是 100% 唯一确定的，避免了恢复后重新 Shuffle 导致已学样本再次出现、未学样本被跳过的问题。
+本微批取 [idx,idx+m)。不能把绝对 global_step 再加到已包含旧进度的 C 上。TP、PP 组内按模型并行布局共享同一组训练样本。变长批次和动态 GBS 要记录实际提交数。
 
-2. **第二步：精准记录并原子保存数据状态（Stateful DataLoader）**：
-   - 在保存模型权重与优化器状态（Optimizer State）的同一个 Global Step，必须同步保存数据加载器状态：包括 **`consumed_samples`（已消费全局样本总数）**、当前 `epoch`、各进程/Worker 的 RNG 状态（Python/NumPy/PyTorch/CUDA RNG），以及流式数据集（如 WebDataset/MosaicML StreamingDataset）的 `(shard_id, sample_offset_in_shard)`。
-   - 若使用 PyTorch，可采用官方 **`torchdata.stateful_dataloader.StatefulDataLoader`**，它能在每个 Worker 内部维护精确游标，并在 `state_dict()` 时将所有 Worker 的进度汇总持久化。
+**一致保存** 在 optimizer.step 完成并推进相应训练状态的边界，保存模型、优化器、调度器、随机状态、采样器及各 rank 的 StatefulDataLoader 状态。异步写盘须先做不可变快照，所有分片成功后再发布清单。预取但尚未训练的数据不能被游标误计为已消费。
 
-3. **第三步：兼容弹性扩缩容（DP 规模变化）的索引重映射**：
-   - **关键设计**：不要只按 `step` 记录进度，而应以 **`consumed_samples`（已消费总样本数）** 作为一等公民！
-   - 当故障恢复后发生弹性缩容（例如 DP 从 64 变为 32，或 Global Batch Size 调整）时，新集群直接从全局确定性序列的 `offset = consumed_samples` 处继续往后按新的 `dp_size` 和 `dp_rank` 切片读取（如 `idx = consumed_samples + step * GBS + dp_rank * micro_bs`），依然能保证所有样本严格不重不漏。
-
-4. **第四步：消除异步预取（Prefetch）导致的进度漂移**：
-   - 多进程 DataLoader（`num_workers > 0, prefetch_factor > 0`）会提前从磁盘读取未来几个 Batch 缓存在队列中。如果在 Checkpoint 时直接记录磁盘底层文件指针，重启后会直接跳过队列里尚未参与反向传播的几个 Batch（导致**漏数据**）！
-   - **解法**：进度计数必须以**主训练循环真正完成 `optimizer.step()` 的 Batch** 为准；恢复时直接丢弃旧预取缓存，按已提交的 `consumed_samples` 重新快进定位（`seek`）并填充预取队列。
-
-**加分项：**
-
-- **超大规模流式数据快进（Fast-Forward）优化**：对于万亿 Token 级预训练，重启时如果靠迭代跳过前几千万条样本会耗时数小时。工业界方案（如 Megatron-LM / MosaicML Streaming / Ray Data）通过构建**定长或偏移量索引表（`.idx`）**，支持 $O(1)$ 时间复杂度直接 `fseek` 到目标 Shard 与精确字节偏移，实现秒级无损续读。
-
-> **⚠️ 雷区：** 以为只要保存了 `epoch` 和 `step`，重启时用 `itertools.islice` 或 `DistributedSampler.set_epoch(epoch)` 就能保证不重不漏。实际上，如果未保存具体的 `consumed_samples` 或在恢复时改变了 `world_size`（弹性缩容），`DistributedSampler` 重新取模切片会直接打乱各 Rank 的样本归属，造成严重的数据重复与遗漏。
+**边界** 记录尾批丢弃或补齐、流式数据源偏移、packing 残余 token 与文档边界。改变 DP 规模时按全局游标重新分配，不能盲目恢复旧 rank 的私有迭代器。通过断点前后样本 ID 和掩码与不中断基线对齐验证。
 
 **常见追问**：在多模态或变长序列 Packing（将多条短文本拼接为定长 8192 Token 序列）的预训练流水线中，如何保证 Checkpoint 恢复后 Packing 的边界和文档掩码也完全一致？
 
@@ -4767,51 +4526,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 ---
 
-## 103. Rendezvous（会合）机制在 PyTorch 弹性分布式训练（torchrun / TorchElastic）里核心解决什么问题？
-
-> 原题 ID：`q6773`
-
-**高频程度**：★★★
-
-**考察点**：PyTorch 弹性分布式训练中 Rendezvous（会合）机制的核心职责（动态成员发现、Rank 分配、状态协调与跨轮次屏障）。
-
-**回答框架**：
-
-1) 核心结论：Rendezvous 解决分布式集群在无静态配置、节点动态增减/故障场景下的“动态组网与身份协商”问题；2) 核心解决的四大问题：成员发现、动态 Rank/WorldSize 分配、Master 选举与超时屏障；3) 底层实现：c10d TCPStore / etcd 后端与 epoch 轮次递增；4) 弹性容错闭环。
-
-**参考回答**：
-
-**回答：**
-
-在传统静态分布式训练（如早期 `torch.distributed.launch`）中，必须人工提前写死所有节点 IP、总节点数（`WORLD_SIZE`）和每个节点的静态 `RANK`，只要任意一台机器宕机或扩缩容，整个作业就会彻底卡死失败。**Rendezvous（会合）机制**在 PyTorch 弹性训练（`torchrun` / TorchElastic）中，核心解决的就是**“动态集群成员发现、拓扑协商、Rank 重分配与容错重建”**问题，让一群随时可能加入或掉线的节点能够自主完成“点名—建群—开跑—重连”的闭环。
-
-**详细展开：**
-
-1. **核心解决的四大分布式系统问题**：
-   - **动态成员发现（Membership Discovery）**：节点启动时无需事先知道所有同伴的 IP，只需连接到一个共享的 Rendezvous 后端（如 `c10d` 指定的单一入口节点 `rdzv_endpoint` 或分布式 KV 存储 `etcd`），通过统一的 `rdzv_id` 报到并发现当前存活的所有同伴节点。
-   - **弹性规模协商（`min_nodes:max_nodes`）**：支持配置最小/最大节点区间（如 `--nnodes=4:16`）。只要在 `rdzv_timeout` 窗口内凑齐至少 `min_nodes`，Rendezvous 就会关闭当前会合窗口并放行训练；后续若有新节点加入或旧节点挂掉，则触发新一轮会合实现弹性扩缩容。
-   - **全局身份分配与 Master 选举**：自动从存活节点中选举出 `Rank 0`（Master 节点），确定最终的 `WORLD_SIZE`，并为每个节点和每个 GPU 进程无冲突地分配全局连续的 `RANK`（`0 ~ WORLD_SIZE-1`），同时分发通信初始化所需的 `MASTER_ADDR` 与 `MASTER_PORT`。
-   - **跨轮次隔离与屏障同步（Barrier & Generation/Epoch）**：每次节点故障或扩缩容触发重建时，Rendezvous 会将全局会合轮次（`rdzv_round` / `restart_count`）递增，并生成全新的 `TCPStore` 命名空间前缀，确保新旧轮次的进程不会串扰，并在所有成员就绪后通过 Barrier 统一进入 `init_process_group`（NCCL 建环）。
-
-2. **典型工作流（以默认 `c10d` 后端为例）**：
-   - 各节点 `torchrun` Agent 启动，连接 `rdzv_endpoint`（内嵌轻量级 TCPStore）注册自身节点信息。
-   - 当到达 `max_nodes` 或凑满 `min_nodes` 且静默等待超过 `last_call_timeout` 后，会合达成，返回一致的成员列表、Rank 映射与 `Store` 对象。
-   - `torchrun` 拉起本地 Worker 进程开始训练；运行期间 Agent 持续监控本地 Worker 退出码与远端心跳。
-   - 若某节点硬件故障掉线，剩余节点侦测到超时/异常后终止本地 Worker，携带递增后的轮次重新发起下一轮 Rendezvous，剔除坏节点（或纳入热备新节点），从最近 Checkpoint 恢复训练。
-
-**加分项：**
-
-- **`c10d` 后端的单点隐患与替代**：`torchrun` 默认的 `--rdzv_backend=c10d` 虽免运维，但它的协调者（Host）本身若宕机，整轮会合协调会失效；因此在生产级万卡/千卡平台中，通常改用高可用的 **`etcd` 后端**，或在 K8s 上配合 **Elastic Training Operator（如 Kubeflow Training Operator / Volcano）** 动态维护独立的协调服务作为 `rdzv_endpoint`。
-
-> **⚠️ 雷区：** 误以为 Rendezvous 负责模型权重同步或 NCCL 高速数据面通信。实际上 Rendezvous **只负责控制面的“组队建群”和低频元数据交换**，一旦会合结束并完成 `init_process_group`，高频梯度 AllReduce 等数据面通信全部交由 NCCL 走 NVLink/IB/RoCE 完成，与 Rendezvous 后端完全解耦。
-
-**常见追问**：在千卡规模使用 `torchrun` 进行弹性训练时，如果发生单节点静默挂死（进程没退出但卡在 NCCL 通信里），Rendezvous 机制和 Agent 如何感知到这一故障并触发全集群重建？
-
-**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6aa5fb4b000000002b0103e2)
-
----
-
-## 104. 分布式训练中断并从 Checkpoint 重启后，如何通过状态校验和对照实验证明训练过程是连续一致的？
+## 103. 分布式训练中断并从 Checkpoint 重启后，如何通过状态校验和对照实验证明训练过程是连续一致的？
 
 > 原题 ID：`q6774`
 
@@ -4835,7 +4550,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
    重启前必须核对 Checkpoint 完整落盘并正确加载了以下 6 类核心状态（缺一不可）：
    - **模型参数**（含 FP32 Master Weights、BatchNorm Running Stats、EMA 权重）。
    - **优化器状态**（AdamW 的一阶矩 $m_t$、二阶矩 $v_t$ 及每参数 `step` 计数，含 ZeRO/FSDP 完整分片状态）。
-   - **学习率调度器与混合精度状态**（`lr_scheduler.state_dict()`、`GradScaler` 的动态 `scale` 值及连续未溢出步数）。
+   - **学习率调度器与混合精度状态**（`lr_scheduler.state_dict()`、启用 FP16 梯度缩放时 `GradScaler` 的动态 `scale` 值及连续未溢出步数）。
    - **数据加载器状态**（`consumed_samples`、当前 Epoch、各 Worker 偏移量，保证重启后下一个 Batch 的输入 Token ID 哈希完全一致）。
    - **四层随机数生成器（RNG）状态**：Python `random`、NumPy、`torch.get_rng_state()` 及**每张 GPU 独立的 `torch.cuda.get_rng_state_all()`**（若使用 Megatron，还需保存独立的 Tensor Parallel RNG Tracker 状态以对齐 Dropout）。
    - **全局训练元数据**：`global_step`、`consumed_tokens` 与累加梯度步数。
@@ -4852,6 +4567,8 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 - **快速二分定位不一致根源**：若 A/B 在 Step $N+1$ 就分叉，按固定顺序逐层比对即可 5 分钟定位：先查 `input_ids` 哈希（排 DataLoader）→ 再查前向 `logits`（排权重/Dropout RNG）→ 再查反向 `grad_norm`（排精度/Scaler/AllReduce）→ 最后查更新后权重与 `lr`（排 Optimizer/Scheduler）。
 
+BF16 通常无需梯度缩放。复现实验还应固定集群拓扑并检查 FlashAttention 反向的确定性支持。误差阈值按精度和稳定重复运行的基线标定。
+
 > **⚠️ 雷区：** 只看“重启后 Loss 大概还在下降”就认为续训没问题。哪怕漏存了 Adam 的二阶矩 $v_t$ 或 `GradScaler` 状态，Loss 在震荡几步后往往也能继续下降，但模型已遭受不可逆的优化轨迹破坏，这种“静默退化”唯有通过 A/B 对照实验才能在上线前拦截。
 
 **常见追问**：如果在 Checkpoint 恢复时，由于集群弹性缩容导致 Data Parallel（DP）或 Tensor Parallel（TP）并行度发生了变化（Resharding），上面的对照实验和等价性验证标准需要做哪些调整？
@@ -4860,7 +4577,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 ---
 
-## 105. 在使用 Slurm 调度的分布式训练集群中，遇到作业抢占或运行超时时，如何实现 Checkpoint 的优雅保存？
+## 104. 在使用 Slurm 调度的分布式训练集群中，遇到作业抢占或运行超时时，如何实现 Checkpoint 的优雅保存？
 
 > 原题 ID：`q6775`
 
@@ -4870,35 +4587,17 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 **回答框架**：
 
-1) 核心结论：利用 Slurm 提前发送自定义 POSIX 信号（如 SIGUSR1），结合训练主循环的“安全点同步拦截 + 紧急落盘 + 自动重排队”实现优雅退出；2) Slurm 配置：`--signal=B:USR1@300` 与 `GraceTime` 预留足额写盘窗口；3) 分布式同步核心：防止部分 Rank 收到信号造成 NCCL 死锁；4) 自动化续训闭环。
+1) 区分时限信号和抢占策略。2) 解释 B: 与作业步骤的投递差异。3) 在所有 rank 的安全点一致保存。4) 用完整清单恢复并防止重排队循环。
 
 **参考回答**：
 
-**回答：**
+**先确定信号来源** `--signal=USR1@300` 请求在作业时限前约 300 秒预警，默认发送给作业步骤，批处理 shell 不在接收范围。`--signal=B:USR1@300` 只通知批处理 shell，不能假设 srun 中的训练进程也收到。若选择 B:，应由 shell 捕捉并通过明确的作业步骤控制路径转发，或通过训练进程轮询的共享停止标记通知各 rank。检查 shell 等待子进程时的 trap 行为。
 
-在 Slurm 调度的分布式训练集群中，作业到达 `TimeLimit` 或被高优先级作业抢占（Preemption）时，默认会直接收到 `SIGTERM` 并在极短时间内被 `SIGKILL` 强杀，导致数小时算力白费甚至 Checkpoint 写到一半损坏。实现优雅保存的核心方案是：**Slurm 提前发送预警信号（`--signal`） + 训练框架注册信号处理函数 + 跨 Rank 统一在 Step 边界同步触发 Checkpoint 落盘 + 自动重排队（Requeue）续训**。
+**抢占单独配置** 抢占方式由集群策略确定。取消或重排队场景可能收到 SIGTERM，可保存时间取决于 GraceTime 等配置。若启用 `PreemptParameters=send_user_signal`，可在抢占时收到配置的用户信号。单独指定时限预警不能保证抢占前也有 300 秒。
 
-**详细展开：**
+**安全落盘** 信号处理器只置标志。训练循环在所有 rank 都会到达的安全点交换停止意图，完成当前更新或回退到上个边界，再写入模型、优化器、RNG 和数据进度。异步写时要等待全部分片持久化和清单提交。给通信和上传设上限，rank 已失联时由看门狗终止失效组，恢复上个完整版本。
 
-1. **第一步：Slurm 作业脚本与集群侧参数配置**：
-   - **提交脚本声明提前预警信号**：在 `sbatch` 中配置 `#SBATCH --signal=B:USR1@300`（表示在超时或抢占截止前 **300 秒**向批处理脚本进程发送 `SIGUSR1` 信号；若希望直接发给所有 `srun` 拉起的训练 Worker 进程，去掉 `B:` 即 `--signal=USR1@300`）。
-   - **配置重排队与宽限期**：开启 `#SBATCH --requeue`（允许被抢占后自动回到队列等待重跑）；同时运维侧在 `slurm.conf` 中配置合理的 `PreemptMode=REQUEUE` 与 `GraceTime=300`（确保抢占时也给足 300 秒宽限期，窗口大小必须大于“1 个最长 Step 耗时 + 1 次完整 Checkpoint 写入耗时”的 1.5 倍）。
-
-2. **第二步：Python/PyTorch 训练代码的信号捕获与跨 Rank 一致性同步（核心难点）**：
-   - **切忌在 Signal Handler 里直接写 Checkpoint**：POSIX 信号会异步打断任意代码行（甚至正处在 CUDA/NCCL 通信或锁持有状态），直接在 Handler 中调用落盘必然引发死锁或状态损坏。
-   - **正确做法（标志位 + Step 边界 AllReduce 同步）**：
-     1. 注册 `signal.signal(signal.SIGUSR1, handler)`，Handler 内**只做一件事**：将全局原子标志 `should_exit = True`。
-     2. 每个 Step 完成 `optimizer.step()` 后，所有 Rank 共同执行一次轻量级 `dist.all_reduce(exit_tensor, op=dist.ReduceOp.MAX)`。**只要任意一个 Rank 收到了信号（或网络延迟导致部分 Rank 先收到），所有 Rank 都会在同一全局 Step 边界达成一致！**
-     3. 达成一致后，全体 Rank 共同执行完整的 Checkpoint 原子落盘（先写临时目录再 `rename` 原子提交，防止未写完被强杀污染旧权重），随后调用 `dist.destroy_process_group()` 优雅退出。
-
-3. **第三步：自动续训闭环**：
-   - 若因超时主动退出且尚未跑完总步数，主脚本可在退出前自动执行 `scontrol requeue $SLURM_JOB_ID`（或提交依赖新作业）；下次被 Slurm 调度拉起时，训练入口脚本自动扫描输出目录中的 `latest_checkpoint` 指针实现全自动无缝续训。
-
-**加分项：**
-
-- **异步内存快照极大压缩 `GraceTime`**：传统同步写分布式存储动辄需要 3~5 分钟，很容易在抢占宽限期内写不完而被 `SIGKILL`。结合 PyTorch DCP Async Checkpoint 先在数秒内把状态拷贝至 Host 内存/本地 NVMe，再由独立进程完成远端刷盘，可把所需 `GraceTime` 压缩到 30~60 秒以内，极大提升高优任务抢占的响应速度。
-
-> **⚠️ 雷区：** 忽略了分布式环境下信号到达各节点的时间差（甚至只发给了主节点），导致 Rank 0 收到信号提前跳出循环去写 Checkpoint，而 Rank 1~N 进入了下一个 Step 的 `AllReduce`，最终整个作业死锁在 NCCL 通信里直到被 Slurm `SIGKILL` 强杀，Checkpoint 颗粒无收。
+**续训** 结合站点策略启用重排队或由作业管理器重新提交，检查 `SLURM_RESTART_COUNT` 及最近成功步，限制无进展重启。根据快照写入 P99 和实际宽限期安排平时的周期检查点。
 
 **常见追问**：如果在 Slurm `sbatch` 脚本中通过 `srun` 启动了多机 PyTorch 训练，使用 `--signal=B:USR1@300` 时为什么经常出现训练 Python 进程收不到信号的情况，应该如何在 Shell 脚本中正确转发信号？
 
@@ -4906,7 +4605,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 ---
 
-## 106. 与稠密（Dense）模型相比，MoE（混合专家）稀疏模型在集群运维层面有哪些独有风险？
+## 105. 与稠密（Dense）模型相比，MoE（混合专家）稀疏模型在集群运维层面有哪些独有风险？
 
 > 原题 ID：`q6776`
 
@@ -4955,7 +4654,7 @@ GPU 集群是典型的重资产基础设施，单台 8 卡高端服务器的采�
 
 ---
 
-## 107. MoE 集群中出现专家负载不均衡时，线上通常会表现出哪些故障现象？在调度层面和运维层面分别应如何解决？
+## 106. MoE 集群中出现专家负载不均衡时，线上通常会表现出哪些故障现象？在调度层面和运维层面分别应如何解决？
 
 > 原题 ID：`q6777`
 
@@ -4982,7 +4681,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
    - **网络局部 Incast 拥塞**：指向热点专家所在节点的网卡出现明显的 `rx_pause`（PFC 暂停帧）或 ECN 拥塞标记陡增。
 
 2. **调度层（推理引擎与集群调度）核心解法**：
-   - **冗余专家与动态负载均衡（EPLB，如 DeepSeek 方案）**：在集群中统计滑动窗口内各专家的真实调用热度（Token 命中频次），为**热门专家动态复制多个副本（Redundant Experts）**分散部署到不同 GPU 上，路由时按负载均衡轮询分发给对应副本；冷门专家则紧凑合并放置，使每张 GPU 承担的总 Token 计算量趋于均衡。
+   - **冗余专家与动态负载均衡（EPLB，如 DeepSeek 方案）**：在集群中统计滑动窗口内各专家的真实调用热度（Token 命中频次），为**热门专家动态复制多个副本（Redundant Experts）**分散部署到不同 GPU 上，路由时结合节点内互联亲和与负载，把 Token 分配给合适的物理专家副本；冷门专家则紧凑合并放置，使每张 GPU 承担的总 Token 计算量趋于均衡。
    - **拓扑感知的专家放置（Locality-Aware Placement）**：将经常被同一类请求共现激活的专家组尽量放在同一节点（NVLink 域）或同一 Leaf/SU 内，减少跨机 All-to-All 流量。
    - **请求级异构分流**：在线推理网关根据业务场景（如代码生成 vs 闲聊，其激活的热门专家截然不同）做特征感知调度，或混合打散 Batch 内请求类型，在输入侧天然平滑专家热度分布。
 
@@ -5003,7 +4702,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 108. 当单节点出现部分 GPU 故障时，MoE 集群如何实现故障自动降级与隔离？
+## 107. 当单节点出现部分 GPU 故障时，MoE 集群如何实现故障自动降级与隔离？
 
 > 原题 ID：`q6778`
 
@@ -5030,7 +4729,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
      - **整机隔离 vs 坏卡屏蔽（Partial Node Isolation）**：对于依赖 8 卡 NVSwitch 全互联的训练或 TP8 实例，直接隔离整机并换入热备机；若平台支持降级利用，Device Plugin 可仅将坏卡标记为 `Unhealthy` 屏蔽，保留该机剩余健康卡降级承接单卡/小规模推理或离线任务，避免 7 张好卡白白闲置。
 
 2. **第二步：MoE 推理集群的自动降级方案（核心亮点）**：
-   - **方案 A：基于冗余专家（Redundant Experts）的无重启热降级（最优雅）**：若集群原本就为专家配置了多副本（或热备冷专家常驻主机内存/NVMe），当某张卡宕机后，控制面秒级更新全组 Router 路由表，将发往故障卡的 Token 重定向至其他健康卡上的**专家副本**；同时将该组通信域重构为剔除故障卡的子集，实现**实例级不中断服务、仅小幅降吞吐的平滑降级**。
+   - **方案 A：基于冗余专家（Redundant Experts）的无重启热降级（最优雅）**：若故障卡上的每个专家都有健康常驻副本，可更新路由；只有热点冗余时需先从主机或磁盘补载缺失专家。重建通信子组应设超时，失败则摘流并重启，不能保证全程无中断。
    - **方案 B：弹性缩容与专家重分配（EP Shrink）**：若无现成冗余副本，且剩余健康卡显存足够容纳缺失专家，编排层迅速从本地 NVMe/缓存将故障卡负责的专家权重热加载到剩余健康卡上（例如从 EP=32 降级为 EP=31 或 EP=24），重建通信组恢复服务。
    - **方案 C：实例级快速切流 + 独立补齐**：对于超大 EP 组（如跨 4 机 32 卡），若节点内 NVLink 拓扑不允许局部热重组，负载均衡网关立即把该 32 卡实例整体摘流，流量切往同池其他健康 EP 实例，后台由 K8s 控制器用 1 台热备 8 卡机替换故障机并快速拉起新实例。
 
@@ -5050,7 +4749,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 109. 线上大模型推理服务出现延迟飙升，但监控显示 GPU 利用率正常，请给出完整的故障排查流程？
+## 108. 线上大模型推理服务出现延迟飙升，但监控显示 GPU 利用率正常，请给出完整的故障排查流程？
 
 > 原题 ID：`q6779`
 
@@ -5064,41 +4763,13 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 **参考回答**：
 
-**回答：**
+GPU 利用率反映采样窗口内有工作执行的时间，不能说明实际有效输出量。先确认问题影响哪些模型、节点、租户和长度桶，对齐最近发布、流量结构和失败率。
 
-线上大模型推理出现端到端延迟飙升、但监控显示 `GPU-Util` 正常（例如 80%~95%），是 AI SRE 面试中最经典的反常故障题。其核心本质只有两类：**要么耗时都花在了 GPU 之外（网关排队、CPU 预处理、网络传输），要么 GPU 处于“低效忙碌/做无用功”状态（长尾请求阻塞、KVCache 打满触发频繁换出重算、GPU 硬件降频或跨卡通信空等）**。
-
-排查必须严格从**端到端延迟拆解**切入，层层定界。
-
-**详细展开：**
-
-1. **第一步：延迟分段拆解（3 分钟快速定界）**：
-   立刻在推理引擎（vLLM/SGLang/TensorRT-LLM）和网关指标中，把端到端延迟拆成四段：
-   - **网关/接入层耗时** vs **引擎等待队列耗时（Queueing Time）** vs **首字延迟（TTFT / Prefill）** vs **字间延迟（TPOT / Decode）**。
-   - 若主要是 **Queueing Time 暴涨**：说明并发过载、KVCache 显存不足无法调度新请求，或上游流量突发；
-   - 若主要是 **TTFT 暴涨**：重点查 Prompt 长度分布突增、Prefix Cache 命中率暴跌、或 Prefill 被超长请求阻塞；
-   - 若主要是 **TPOT 暴涨**：重点查 Batch Size 过大、GPU 降频、跨卡 TP/EP 通信阻塞或 KVCache Swap。
-
-2. **第二步：排查 KVCache 水位与 Preemption/Recomputation（最高发根因）**：
-   - 检查推理引擎监控：`gpu_cache_usage_perc` 是否长期打满 95%~100%、`num_preemptions_total`（抢占次数）是否陡增。
-   - **机理**：一旦 KVCache 显存耗尽，引擎被迫将进行中的请求换出到 CPU 内存（Swap）甚至直接丢弃 KVCache 后续重新计算（Recompute）。此时 GPU 一直在疯狂重算历史 Token，`GPU-Util` 看着高达 95%，但对外有效输出极其缓慢，TPOT 与总延迟双双飙升！
-
-3. **第三步：排查请求分布变化与 Chunked Prefill 阻塞**：
-   - 检查线上流量是否突现**超长 Prompt（如 64K/128K 长上下文）**或输出长度暴增。若未开启 Chunked Prefill 或 PD 分离，一个超长 Prefill 请求会霸占 GPU 数秒，把同 Batch 里的所有 Decode 请求全部卡死（Head-of-Line Blocking）。
-
-4. **第四步：排查“假忙碌”——硬件降频与通信阻塞**：
-   - **硬件过温/功耗降频**：检查 `nvidia-smi -q -d CLOCK,TEMPERATURE`。GPU 频率从 1980MHz 跌到 800MHz 时，`GPU-Util` 依然显示 90%+，但计算耗时直接翻倍！
-   - **跨卡通信/MoE 热点空等**：NCCL Kernel 轮询等待时 `GPU-Util` 也会显示 100%。检查 DCGM 的 `TENSOR_ACTIVE` 是否骤降、RoCE/IB 是否有重传/PFC 拥塞，以及 MoE 路由是否出现单卡热点。
-
-5. **第五步：排查 CPU、Tokenizer、网络与调度瓶颈**：
-   - 检查宿主机 CPU 是否打满（Python GIL 竞争、超长文本 Detokenize、频繁 JSON 序列化/GC 停顿、或同机混部容器抢占 CPU），导致 GPU 每生成一个 Token 都要等 CPU 调度器下发下一个 Step（GPU 缝隙变大、采样窗口看 Util 仍较高）。
-   - 检查客户端到推理网关的公网/内网丢包、负载均衡器不均（部分实例连接数打满）或流式 SSE 缓冲配置问题。
-
-**加分项：**
-
-- **区分“真计算忙”与“假忙碌”的黄金组合指标**：同时看 `GPU-Util`、`TENSOR_ACTIVE`、`SM_CLOCK` 和 `KVCache Usage`。如果 `GPU-Util` 高但 `TENSOR_ACTIVE` 低，查通信空等与显存带宽；如果两者都高但对外 QPS/TPS 低，必是 KVCache 抢占重算或硬件降频！
-
-> **⚠️ 雷区：** 看到 `GPU-Util` 正常就草率下结论说“GPU 没问题，一定是业务网关或网络慢”，或者不拆解 TTFT/TPOT 就盲目重启服务。很多时候是 KVCache 满载引发静默重算或单卡过温降频，重启虽能暂时缓解，几分钟后故障必然复现。
+1. **链路定界** 比较客户端、网关和模型服务时间戳，拆分网络、检索、分词、排队、预填充、KV 传输与解码。TTFT 升高重点查排队和输入长度，ITL 抖动查迭代停顿、抢占和代理缓冲。
+2. **负载** 分别统计请求 QPS、输入与输出 token/s、运行和等待序列、实际批量、命中 token 比例与达标吞吐。QPS 不变也可能因提示变长或输出增长而过载。
+3. **缓存** 旧版 vLLM V0 可见 gpu_cache_usage_perc 和交换或重算。V1 查看 `vllm:kv_cache_usage_perc` 与 `vllm:num_preemptions_total` 的增长，常规抢占默认重算。外部 KV 卸载或连接器另看传输指标。若水位和重算同步飙升，先限制长请求和并发，核查 KV 预算、分块预填充与路由热点。
+4. **硬件与运行时** 解码可能天然受带宽限制。对照 HBM 带宽、SM 活跃、SM_CLOCK、功耗、温度、PCIe 和 NCCL 等待，辨别降频、慢 rank 或 CPU 发射间隙。检查 tokenizer 线程池、GC 和输出端背压。
+5. **验证恢复** 将异常副本摘流或回滚最近变更，用同一批请求对照健康副本，检查排队、抢占、尾延迟与错误率一起恢复。
 
 **常见追问**：在排查确认是 KVCache 打满触发频繁 Preemption/Recomputation 导致延迟飙升后，短期应急止损和长期架构优化分别应该怎么做？
 
@@ -5106,7 +4777,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 110. 当集群整体显存充足，但线上频繁出现单卡显存 OOM 时，可能有哪些根因？请给出系统分析与排查思路？
+## 109. 当集群整体显存充足，但线上频繁出现单卡显存 OOM 时，可能有哪些根因？请给出系统分析与排查思路？
 
 > 原题 ID：`q6780`
 
@@ -5142,12 +4813,14 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
    - **第三步抓显存快照（核武器）**：开启 `torch.cuda.memory._record_memory_history()`，在 OOM 瞬间 dump 快照并用 PyTorch Memory Viz 可视化，直接定位到精确的 Python 调用栈与暴涨 Tensor。
 
 3. **针对性根治手段**：
-   - **碎片治理**：配置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（启用 CUDA 虚拟内存可扩展段，根治变长碎片）。
+   - **碎片治理**：配置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`（启用 CUDA 虚拟内存可扩展段，缓解变长碎片）。
    - **倾斜治理**：PP 首尾层减少分配的 Transformer Layer 数（非均匀切分）或启用 DualPipe/ZeroBubble；变长数据做全局 Length-Balanced Packing；MoE 引入冗余专家与动态均衡；`Rank 0` 聚合前先 `.cpu()` 卸载。
 
 **加分项：**
 
-- **`expandable_segments:True` 的底层原理**：它利用 CUDA Driver API 的虚拟内存管理（VMM，`cuMemAddressReserve` / `cuMemMap`），将不连续的物理显存页映射到连续的虚拟地址空间，使得 PyTorch 即使在物理显存高度零散的情况下也能拼出大块连续逻辑张量，在变长序列训练与推理场景下几乎能彻底消除碎片型 OOM。
+- **`expandable_segments:True` 的底层原理**：它利用 CUDA Driver API 的虚拟内存管理（VMM，`cuMemAddressReserve` / `cuMemMap`），将不连续的物理显存页映射到连续的虚拟地址空间，使得 PyTorch 即使在物理显存高度零散的情况下也能拼出大块连续逻辑张量，在变长序列训练与推理场景下有助于减少碎片型 OOM。
+
+使用前核对 CUDA IPC、NCCL 图注册和自定义分配器支持。可在兼容的 PyTorch 版本开启内存历史并用 `torch.cuda.memory._dump_snapshot` 导出快照，对照分配失败时的碎片分布。
 
 > **⚠️ 雷区：** 遇到碎片型 OOM 时，在训练循环里每一步盲目调用 `torch.cuda.empty_cache()`。`empty_cache()` 不仅会强制触发昂贵的 Host-Device 全局同步、拖慢训练吞吐，还无法解决真正的大块连续分配问题；正确做法是开启 `expandable_segments:True` 并统一变长输入的 Padding/Packing 策略。
 
@@ -5157,7 +4830,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 111. 在训推混部集群中，深夜训练任务抢占推理资源导致白天推理业务超时，应如何设计解决方案？
+## 110. 在训推混部集群中，深夜训练任务抢占推理资源导致白天推理业务超时，应如何设计解决方案？
 
 > 原题 ID：`q6781`
 
@@ -5186,7 +4859,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
    - **超时强杀（Hard Kill）**：若训练进程因 NCCL 死锁或慢盘在宽限期内未退出，Kubelet/节点 Agent 强制 `SIGKILL` 并清理残留 CUDA Context 与显存，防止僵尸进程阻塞推理 Pod 启动。
 
 3. **推理快启与冷启动消除（防切换抖动）：**
-   - 训练退场后，推理实例从对象存储拉取 70B+ 权重往往耗时数分钟，直接引发超时。需配合**本机 NVMe 权重缓存、RDMA P2P 权重分发（如 ServerlessLLM）或 CPU 内存常驻热备权重**，将推理冷启动压至 10~30 秒内。
+   - 训练退场后，推理实例从对象存储拉取 70B+ 权重往往耗时数分钟，直接引发超时。需配合**本机 NVMe 权重缓存、本机 DRAM 与 NVMe 流水加载（如 ServerlessLLM）、跨节点 RDMA 权重分发或 CPU 内存常驻热备权重**，缩短冷启动时间。
 
 4. **单机多维 QoS 隔离（防隐性干扰）：**
    - 若同机混部（部分卡推理、部分卡训练），训练的高频 Checkpoint I/O、PCIe/NVLink 通信与主机内存占用会拖慢同机推理。需通过 **cgroup v2 限制训练 CPU/内存/磁盘 IOPS**、利用 **NIC TC/DSCP 分队列隔离 RDMA 与业务网络**，严禁训练任务跨 NUMA 节点争抢推理进程的内存带宽。
@@ -5205,7 +4878,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 112. 大规模集群实施训推混部的核心收益和致命风险分别是什么？
+## 111. 大规模集群实施训推混部的核心收益和致命风险分别是什么？
 
 > 原题 ID：`q6782`
 
@@ -5226,9 +4899,9 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 **详细展开：**
 
 1. **核心收益（为什么一定要混部）：**
-   - **时间维度的潮汐削峰填谷**：在线推理具有明显的昼夜潮汐特征（白天高峰利用率 60%~80%，深夜低谷常跌破 20%）。将深夜闲置算力动态分配给离线训练、RLHF Rollout 或批量评测，可将集群全天平均 GPU 利用率从 35%~45% 提升至 65%~80%，显著摊薄数万张高端卡的折旧成本。
+   - **时间维度的潮汐削峰填谷**：以昼夜流量差异明显的在线推理业务为例（白天高峰利用率 60%~80%，深夜低谷常跌破 20%）。将深夜闲置算力动态分配给离线训练、RLHF Rollout 或批量评测，可提高全天平均利用率，幅度取决于低谷时长和可抢占任务供给，显著摊薄数万张高端卡的折旧成本。
    - **空间维度的资源互补（细粒度混部）**：推理 Decode 阶段是典型的 Memory-Bandwidth Bound（显存带宽吃满但 Tensor Core 算力利用率低），而训练/Prefill 是 Compute Bound。在单卡（借助 MIG / MPS）或单机粒度混部，可同时榨干计算单元与显存容量。
-   - **消除集群孤岛与冗余 Buffer**：独立推理集群通常需要预留 20%~30% 的突发流量 Buffer，混部后可将 Buffer 共享给可抢占训练任务，减少闲置算力浪费。
+   - **消除集群孤岛与冗余 Buffer**：独立推理集群可按峰值和扩容延迟预留一定比例的突发流量 Buffer，混部后可将 Buffer 共享给可抢占训练任务，减少闲置算力浪费。
 
 2. **致命风险（为什么很多团队混部失败）：**
    - **不可控的尾延迟与资源干扰（Noisy Neighbor）**：同机混部时，训练任务的异步 Checkpoint 写盘、AllReduce 网卡打满、PCIe 带宽争抢和 CPU 预处理（DataLoader）会直接污染推理的 CPU Cache 与网络队列，导致推理 TTFT/TPOT 的 P99 飙升数倍。
@@ -5250,7 +4923,7 @@ MoE 集群出现专家负载不均衡（路由倾斜）时，核心表现是**�
 
 ---
 
-## 113. AI 编译优化方案在正式上线前最容易遗漏哪些工程问题（如版本升级后的缓存兼容性、按模型/请求粒度的回退路径、监控告警与灰度收益核算）？
+## 112. AI 编译优化方案在正式上线前最容易遗漏哪些工程问题（如版本升级后的缓存兼容性、按模型/请求粒度的回退路径、监控告警与灰度收益核算）？
 
 > 原题 ID：`q6783`
 
@@ -5272,7 +4945,7 @@ AI 编译优化（如 `torch.compile` / Inductor、TensorRT、XLA）在离线 Be
 
 1. **版本升级与缓存兼容性（防冷启动雪崩）：**
    - **缓存键（Cache Key）设计不全**：编译产物强依赖 GPU 架构（SM 版本）、CUDA/cuDNN/Triton 版本、框架版本、权重量化格式及编译 Flag。若 Key 未包含完整环境指纹，升级驱动或框架后可能误命中旧缓存导致非法指令（Illegal Instruction）或静默算错；若直接全量清空缓存，则会在发版瞬间引发全集群长达数分钟的 JIT 编译风暴，阻塞在线服务。
-   - **工程解法**：引入带完整环境哈希的分布式持久化缓存（如 MegaCache / S3+本地 NVMe 二级缓存），并在发版前通过离线 AOT 预热（Warmup）覆盖 Top-K 高频 Shape 桶。
+   - **工程解法**：通过 `save_cache_artifacts` 与 `load_cache_artifacts` 打包和恢复编译产物，结合对象存储和本地 NVMe 建立分级缓存，按环境哈希隔离并预热常用形状。这与 LMCache 等 KV 缓存用途不同。
 
 2. **动态 Shape 与 Guard 失效引发的长尾抖动：**
    - LLM 推理或推荐场景下输入 Batch Size、SeqLen 高度动态。一旦请求落入未编译的 Shape 分桶或触发图中断（Graph Break）与 Recompilation，单次请求延迟会从毫秒级暴涨至数十秒。
@@ -5299,7 +4972,7 @@ AI 编译优化（如 `torch.compile` / Inductor、TensorRT、XLA）在离线 Be
 
 ---
 
-## 114. 线上分布式训练的通信层应该重点监控哪些指标？为什么均值正常仍可能隐藏严重问题，以及如何将作业、节点、GPU、网卡与拓扑关联以定位故障域？
+## 113. 线上分布式训练的通信层应该重点监控哪些指标？为什么均值正常仍可能隐藏严重问题，以及如何将作业、节点、GPU、网卡与拓扑关联以定位故障域？
 
 > 原题 ID：`q6784`
 
@@ -5323,7 +4996,7 @@ AI 编译优化（如 `torch.compile` / Inductor、TensorRT、XLA）在离线 Be
 
 1. **通信层必须监控的三层核心指标：**
    - **应用与集合通信层（NCCL / PyTorch）**：每个通信组（TP/PP/DP/EP）的算子耗时（P50/P99/Max）、有效算法带宽与总线带宽（AlgBW / BusBW）、计算与通信重叠率（Overlap Ratio）以及 NCCL Timeout/Watchdog 告警。
-   - **RDMA 传输与拥塞层（RoCEv2 / IB）**：网卡硬件计数器（`ethtool` / `perfquery`），核心包括 `port_xmit_wait`（发送等待/拥塞）、**ECN 标记包数、CNP 降速包数、PFC 暂停帧计数（防 PFC 死锁/风暴）**、乱序包（Out-of-Order）与 QP 重传率（`roce_slow_restart` / `local_ack_timeout_err`）。
+   - **RDMA 传输与拥塞层（RoCEv2 / IB）**：IB 可查 `perfquery` 或 `counters/port_xmit_wait`。RoCEv2 则查 `ethtool -S`、`hw_counters/` 的 ECN 和 CNP 计数，再关联交换机 PFC 暂停帧、丢包与重传。
    - **物理硬件与互联层**：NVLink 误码与 CRC 重传、PCIe 链路降速（如 Gen5 降级到 Gen3）、光模块收发光功率与 FEC 不可纠错码（Uncorrectable Error）、GPU 降频（Thermal/Power Throttling）。
 
 2. **为什么“均值正常”仍可能隐藏致命问题（均值陷阱）：**
@@ -5352,7 +5025,7 @@ AI 编译优化（如 `torch.compile` / Inductor、TensorRT、XLA）在离线 Be
 
 ---
 
-## 115. 模型训练中断后从 Checkpoint 恢复，如果出现 Loss 突然飙升，应如何排查并定位问题原因？
+## 114. 模型训练中断后从 Checkpoint 恢复，如果出现 Loss 突然飙升，应如何排查并定位问题原因？
 
 > 原题 ID：`q6785`
 
@@ -5390,11 +5063,11 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
    - 续训前后 Dropout 开关、RoPE 缓存、`torch.use_deterministic_algorithms` 或 NCCL 通信精度不一致；或者续训时新调度进来的某张 GPU 存在静默数据损坏（SDC，如显存位翻转）导致梯度出现 NaN/极大值。
 
 5. **快速定位 SOP：**
-   - 固定同一个 Mini-batch，在“中断前快照”与“恢复后 Step 0”分别打印**前向 Loss、各层权重 L2 Norm、LR 值、Grad Norm 以及首个 Batch 的 Token IDs**。若前向 Loss 已不同，必是权重/Reshard/数据错位；若前向相同但 Step 1 飙升，必是优化器/LR/GradScaler 状态问题。
+   - 固定同一个 Mini-batch，在“中断前快照”与“恢复后 Step 0”分别打印**前向 Loss、各层权重 L2 Norm、LR 值、Grad Norm 以及首个 Batch 的 Token IDs**。若前向 Loss 已不同，必是权重/Reshard/数据错位；若前向相同但 Step 1 飙升，优先排查优化器、学习率与启用 FP16 缩放时的 GradScaler 状态。
 
 **加分项：**
 
-- **续训等价性门禁（Bitwise/Near-Bitwise CI）**：大厂预训练框架会在上线前跑“连跑 10 步 vs 跑 5 步存盘再续训 5 步”的回归测试，要求每一步 Loss 相对误差 $< 10^{-5}$。
+- **续训等价性门禁（Bitwise/Near-Bitwise CI）**：大厂预训练框架会在上线前跑“连跑 10 步 vs 跑 5 步存盘再续训 5 步”的回归测试，在确定性算子 CI 中可试用逐步 Loss 相对误差 $<10^{-5}$，接近零时联合绝对误差，并按精度校准。
 - **分布式元数据原子提交**：采用两阶段提交（所有 Rank 写完各自临时分片后，Rank 0 校验 SHA256 并原子写入 `latest_checkpointed_iteration.txt`），彻底杜绝半成品加载。
 
 > **⚠️ 雷区：**
@@ -5406,7 +5079,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 116. 如何设计 Benchmark 基准测试，保证不同方案是在相同环境下进行公平比较？
+## 115. 如何设计 Benchmark 基准测试，保证不同方案是在相同环境下进行公平比较？
 
 > 原题 ID：`q6786`
 
@@ -5456,7 +5129,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 117. 单机部署 70B 对话大模型时，应如何结合硬件算力、显存预算和业务负载选择量化方案与并行策略？
+## 116. 单机部署 70B 对话大模型时，应如何结合硬件算力、显存预算和业务负载选择量化方案与并行策略？
 
 > 原题 ID：`q6787`
 
@@ -5470,36 +5143,15 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 **参考回答**：
 
-**回答：**
+先固定目标卡型、输入输出长度、并发和 TTFT/TPOT 要求，再核对权重、KV、峰值激活、通信及图工作区。GB 和 TB 按十进制，GiB 按 2³⁰ 字节。
 
-单机部署 70B 对话大模型，核心是先做**显存与带宽的定量核算**，再结合**硬件代际（Ampere/Hopper）**与**业务负载特征（低延迟交互 vs 高并发批处理）**联合决策量化方案与张量并行（TP）度：原则是在满足 TTFT/TPOT SLA 的前提下，**用尽量小的 TP 度避免通信损耗，并留出充足显存给 KV Cache 以撑高并发**。
+**以原始 Llama 3 70B 为例**
 
-**详细展开：**
+- 参数数约 70.55B。BF16 主体约 141.1 GB，8 位约 70.6 GB。两张独立的词嵌入与输出投影各有 128256×8192 个参数，合计约 2.10B。设这两张表保留 BF16，其余近似按每 128 个 4 位权重加 2 字节尺度计，则约 2.10×2+(70.55−2.10)×(0.5+2/128)=39.5 GB，约 36.8 GiB。零点、对齐和其他未量化层按文件另计。
+- BF16 KV 每位置为 2×80×8×128×2=320 KiB。8192 位置占 2.5 GiB。若 TP=2 且权重和 KV 都均匀分片，每卡权重约 18.4 GiB，32 条满 8K 的请求再占 40 GiB，合计约 58.4 GiB，尚需运行余量。64 条同长请求的每卡 KV 单独就有 80 GiB。
+- 若要求 30 ms 内一次解码，只计 W4 权重读取，至少需约 39.5 GB/0.03 s=1.32 TB/s 聚合有效带宽。BF16 则约 4.70 TB/s。计算还要包含 KV 读取、解包、通信和同步。
 
-1. **精确显存与带宽算例（以 Llama-3-70B 为例，80 层，GQA $N_{kv}=8, d=128$）：**
-   - **模型权重显存**：BF16 约 $70\text{B} \times 2\text{B} = 140\text{GB}$；FP8/INT8 约 $70\text{GB}$；INT4（W4A16）约 $35\text{GB}$（含 Scale 约 $38\text{GB}$）。
-   - **单 Token KV Cache（BF16）**：$2 \times 80 \times 8 \times 128 \times 2\text{B} = 327.68\text{KB/token}$。一条 8K 上下文会话占 $2.5\text{GB}$，若并发 64 路则需 $160\text{GB}$ KV Cache（若开启 FP8 KV Cache 则减半至 $80\text{GB}$）。
-   - **解码带宽账（Memory-Bound）**：若目标 TPOT $\le 30\text{ms}$（约 33 tok/s），小 Batch 下每步需完整读取一次权重。BF16 140GB 要求有效显存带宽 $\ge 140 / 0.03 \approx 4.67\text{TB/s}$，单张 A100（2TB/s）或 H100（3.35TB/s）远远不够，必须依靠 **TP 聚合多卡显存带宽** 或 **量化压缩权重读量**。
-
-2. **结合硬件与负载的量化选型：**
-   - **Hopper 架构（H100 / H20 / H800）**：首选 **W8A8 FP8（叠加 FP8 KV Cache）**。原生 FP8 Tensor Core 算力翻倍，Prefill 提速显著，权重与 KV 显存双双减半，且精度几乎无损（<0.3% 掉点）。
-   - **Ampere / Ada 架构（A100 / A800 / L40S）**：
-     - **低并发/极低延迟场景**（Batch Size $\le 16$，Memory-Bound）：选 **W4A16（AWQ / GPTQ + Marlin Kernel）**，权重访存压至 1/4，Decode 速度最快，2×80GB 卡即可部署并留出 120GB 给 KV Cache。
-     - **高并发/长 Prompt 场景**（Compute-Bound 占比高）：选 **W8A8 INT8（SmoothQuant）**，利用 INT8 Tensor Core 加速大 Batch 下的矩阵乘，避免 W4A16 反量化成为计算瓶颈。
-
-3. **单机并行策略选择（TP vs 多副本 DP）：**
-   - **NVLink 互联机型（如 8×A100/H100 SXM）**：AllReduce 延迟极低。
-     - 若用 FP8（70GB 权重），**推荐 TP=2 × 4 副本（DP=4）** 或 **TP=4 × 2 副本（DP=2）**。相比直接拉满 TP=8，减小 TP 度能大幅降低 AllReduce 通信占比，多副本 DP 能带来近线性的集群吞吐扩展。
-     - 仅当业务要求极致单路低延迟（如 TPOT < 15ms）或超长上下文（128K）需要聚合整机显存时，才选 TP=8。
-   - **PCIe 机型（无 NVLink，如 8×L40S / A100 PCIe）**：PCIe AllReduce 通信开销大，应尽量控制 **TP $\le 4$**（甚至同 NUMA 节点内 TP=2 + W4A16），避免跨 NUMA 走 QPI/UPI 链路导致延迟飙升。
-
-**加分项：**
-
-- **高并发下优先开启 FP8 KV Cache 与 Chunked Prefill**：70B 模型在多轮对话中很快会变成 KV Cache 容量瓶颈而非权重瓶颈，开启 FP8 KV Cache 可直接翻倍最大并发 Batch Size，Chunked Prefill 则能消除长输入对 Decode TPOT 的毛刺冲击。
-- **投机解码（Speculative Decoding / MTP）**：在低并发算力过剩场景下，搭配小草稿模型或 Eagle-2，可在不增加卡数的前提下把单路输出速度再提升 1.8~2.5 倍。
-
-> **⚠️ 雷区：**
-> 一上来就把 8 卡机器全配成 `TP=8` 跑 BF16 是典型浪费——不仅忽略了 FP8/AWQ 带来的显存带宽红利，还会因为 TP=8 的高频 AllReduce 同步开销导致 8 卡总吞吐远低于 `TP=2 × 4 副本`。
+**实验选型** 在支持原生 FP8 的设备上比较 FP8 与 W4A16，其他设备按实际 INT8 或半精度内核测试。量化质量取决于模型、尺度和校准，投机加速取决于草稿开销、批量及接受长度。扫描 TP 与副本数，目标是在质量和延迟约束下取得较高的每卡有效吞吐。
 
 **常见追问**：在 8×H100 单机部署 70B FP8 模型时，什么业务条件下你会选择 `TP=4 × 2 副本` 而不是 `TP=2 × 4 副本`？如何定量拐点计算？
 
@@ -5507,7 +5159,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 118. 在同一张 GPU 上安排多任务作业（不同 Tensor 规模）时，如何动态调整 Grid/Block 尺寸或使用 CUDA MPS 提升资源利用率？
+## 117. 在同一张 GPU 上安排多任务作业（不同 Tensor 规模）时，如何动态调整 Grid/Block 尺寸或使用 CUDA MPS 提升资源利用率？
 
 > 原题 ID：`q6788`
 
@@ -5550,7 +5202,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 - **Hopper 架构的 Green Contexts（CUDA 12.4+）**：相比 MPS 的进程级隔离，Green Contexts 允许在单进程内以更细粒度将 SM 静态划分为多个互斥分区，兼顾低开销与确定性延迟。
 
 > **⚠️ 雷区：**
-> 认为配置了 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` 就能完全隔离尾延迟和故障——实际上 MPS 共享同一驱动地址空间/错误域，一旦某个客户端触发非法显存访问（Illegal Memory Access）或 Fatal GPU Error，同卡所有 MPS 客户端进程都会连带崩溃。
+> 认为配置了 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` 就能完全隔离尾延迟和故障——Volta 起 MPS 客户端具备独立 GPU 地址空间，但致命故障仍可能使共享相关 GPU 的客户端受影响，服务进入 FAULT。`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50` 限制活跃线程比例，不预留独享 SM。
 
 **常见追问**：在 CUDA MPS 环境下，如果两个客户端分别设置了 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=60`，它们总和超过 100% 时硬件调度器会如何行为？超卖（Oversubscription）在什么场景下合理？
 
@@ -5558,7 +5210,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 119. 从零设计一套基于 DeepSeek、面向研发人员的企业级代码助手系统（支持代码库检索、代码解读、Bug 定位及私有化/API 统一网关与可观测），请给出完整架构、模块划分、技术选型与潜在风险应对方案？
+## 118. 从零设计一套基于 DeepSeek、面向研发人员的企业级代码助手系统（支持代码库检索、代码解读、Bug 定位及私有化/API 统一网关与可观测），请给出完整架构、模块划分、技术选型与潜在风险应对方案？
 
 > 原题 ID：`q6789`
 
@@ -5586,7 +5238,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
      - **在线混合检索**：针对 Bug 定位与代码解读，先提取异常堆栈/函数签名做符号精确查找，再叠加向量召回与 Reranker 精排，严格按 Token 预算（如 16K~32K）组装上下文。
    - **推理底座层（私有化部署）**：
      - 基于 **SGLang 或 vLLM** 部署 DeepSeek-V3/R1（FP8 + MLA + DP/EP 混合并行）。
-     - 开启 **Prefix Caching（RadixAttention）**，因为同一项目多人提问往往共享相同的仓库架构 Prompt 与公共代码文件，命中缓存可大幅降低 TTFT。
+     - 开启 **Prefix Caching（SGLang 的 RadixAttention 或 vLLM 的 Automatic Prefix Caching）**，因为同一项目多人提问往往共享相同的仓库架构 Prompt 与公共代码文件，命中缓存可大幅降低 TTFT。
    - **安全与可观测层**：
      - **数据安全**：网关层内置 DLP 脱敏引擎（正则+小模型识别密钥、AK/SK、内网 IP），核心机密仓强制路由至私有化集群，严禁走公网 API。
      - **可观测**：基于 OpenTelemetry + Prometheus + Langfuse/ClickHouse 采集全链路 Trace（检索耗时、TTFT、TPOT、Token 消耗、模型报错率）与业务指标（代码采纳率、点赞/点踩、单次 Bug 解决轮数）。
@@ -5610,7 +5262,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 120. 当大模型落地项目的算力预算有限、推理算力不足时，在系统架构与服务功能上你会优先削减或降级哪些组件？如何进行成本与效果的权衡取舍？
+## 119. 当大模型落地项目的算力预算有限、推理算力不足时，在系统架构与服务功能上你会优先削减或降级哪些组件？如何进行成本与效果的权衡取舍？
 
 > 原题 ID：`q6790`
 
@@ -5631,16 +5283,16 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 **详细展开：**
 
 1. **优先削减或降级的组件（按“省算力大、伤害小”排序）：**
-   - **第一刀：砍掉全量私有化超大模型，改为“私有小模型 + 外部 API 混合模式”**。671B 满血模型私有化至少需要 2 台 8×H800/H20 节点，固定硬件成本极高。对于非涉密/脱敏后的复杂长尾请求直接按 Token 买商业 API，私有卡只跑高并发、涉密或轻量级模型（如 7B~32B），将固定资本支出（CapEx）转为按量可变成本（OpEx）。
+   - **第一刀：砍掉全量私有化超大模型，改为“私有小模型 + 外部 API 混合模式”**。671B 模型按 FP8 裸权重约 671 GB，八卡 80 GB、96 GB、141 GB 配置的标称总量分别为 640、768、1128 GB，还需扣除 KV、工作区和非量化层，再确定节点数。对于非涉密/脱敏后的复杂长尾请求直接按 Token 买商业 API，私有卡只跑高并发、涉密或轻量级模型（如 7B~32B），将固定资本支出（CapEx）转为按量可变成本（OpEx）。
    - **第二刀：降级重型 Agent 多步反思与长思维链（CoT）**。限制 Agent 最大迭代步数（如从 10 步压至 2~3 步），对简单问答/补全关闭深度思考模式，避免单次请求生成数千无用推理 Token 吞噬数倍算力。
-   - **第三刀：裁剪冗余检索与重排开销**。用轻量级 BM25/符号索引 + CPU 端小型 Reranker 替代 GPU 端大模型 Rerank；收紧上下文窗口（如从 64K 压至 8K~16K），通过摘要压缩历史对话，直接降低 Prefill 二次方算力与 KV Cache 显存占用。
+   - **第三刀：裁剪冗余检索与重排开销**。用轻量级 BM25/符号索引 + CPU 端小型 Reranker 替代 GPU 端大模型 Rerank；收紧上下文窗口（如从 64K 压至 8K~16K），通过摘要压缩历史对话，直接降低 Prefill 中注意力的二次项、投影与 FFN 的线性项与 KV Cache 显存占用。
    - **第四刀：延迟或降级非实时离线功能**。将批量文档解析、知识图谱构建、离线评估全部移至夜间潮汐算力或低优先级队列，绝不与白天在线推理争抢显卡。
 
 2. **绝对不能削减的底线组件：**
    - **统一网关（限流/熔断/路由）**、**数据脱敏安全护栏**以及**基础可观测性（延迟/成本/错误率监控）**——这些纯 CPU 轻量组件成本极低，却是防止预算失控和线上事故的最后防线。
 
 3. **成本与效果的帕累托最优工程手段：**
-   - **意图分层路由（Cascade / Router）**：用极低成本的分类器（或规则）将 70%~80% 的简单请求（代码补全、语法问答）路由给 INT4/FP8 量化的 7B~14B 模型，仅将 20% 的复杂 Bug 定位/架构设计路由给 flagship 大模型，综合成本可降 60%+ 而整体效果下降不到 3%。
+   - **意图分层路由（Cascade / Router）**：用极低成本的分类器（或规则）将 70%~80% 的简单请求（代码补全、语法问答）路由给 INT4/FP8 量化的 7B~14B 模型，仅将 20% 的复杂 Bug 定位/架构设计路由给 flagship 大模型，成本与质量的变化需按任务分布和路由准确率在业务集实测。
    - **两级缓存榨干复用**：开启推理引擎的 **Prefix Caching**（零精度损失，直接省下公共 System Prompt 与文档的 Prefill 计算）+ 网关层 **Semantic Cache**（高频相似问答直接毫秒级返回）。
    - **激进但可控的推理压缩**：权重采用 **W4A16（AWQ）或 FP8**，KV Cache 采用 **FP8 量化**，用 1/2~1/4 的卡数撑起同等并发。
 
@@ -5658,7 +5310,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 121. 线上大模型的 SSE 流式接口遇到请求超时以及长对话上下文持续膨胀问题时，在服务端架构和后端工程层面如何处理？
+## 120. 线上大模型的 SSE 流式接口遇到请求超时以及长对话上下文持续膨胀问题时，在服务端架构和后端工程层面如何处理？
 
 > 原题 ID：`q6791`
 
@@ -5681,11 +5333,9 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 1. **SSE 流式接口的超时与链路治理：**
    - **三段式超时拆解**：
      - **TTFT 超时（首字超时）**：如 15~30s，防上游队列拥塞或推理卡死，超限快速失败或切换备用集群。
-     - **Idle Timeout（包间空闲超时）**：如 10~15s，只要模型持续吐 Token 就不触发超时；对于 DeepSeek-R1 等长思考模型或工具调用期间，服务端需每 5~10s 发送 **SSE 注释心跳包（`: ping
-
-`）**，防止中间代理（Nginx/ALB/CDN）因空闲断开连接。
+     - **Idle Timeout（包间空闲超时）**：如 10~15s，只要模型持续吐 Token 就不触发超时；对于 DeepSeek-R1 等长思考模型或工具调用期间，服务端需每 5~10s 发送 SSE 注释心跳包（`: ping\n\n`），防止中间代理（Nginx/ALB/CDN）因空闲断开连接。
      - **Max Duration（总时长兜底）**：如 300s，防止模型陷入复读机死循环永久占坑。
-   - **网关流式配置避坑**：Nginx/Envoy 必须关闭 `proxy_buffering off`、开启 `chunked_transfer_encoding on` 并设置 `X-Accel-Buffering: no`，否则代理会攒满缓冲区才下发，导致客户端看似卡死超时。
+   - **网关流式配置避坑**：Nginx 可设置 `proxy_buffering off;`、`proxy_http_version 1.1;`、`proxy_set_header Connection "";` 和合适的 `proxy_read_timeout`。`X-Accel-Buffering: no` 是上游响应头。
    - **全链路断连取消（Cancellation Propagation）**：用户关闭页面或主动点“停止生成”时，后端监听 HTTP `request.Context().Done()`，立即向下游 vLLM/SGLang 发送 **Abort 请求**，秒级释放该请求占用的 GPU 计算槽位与 KV Cache 显存，防止“僵尸生成”拖垮集群。
 
 2. **长对话上下文持续膨胀的后端工程治理：**
@@ -5696,7 +5346,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 **加分项：**
 
 - **上下文裁剪与 Prefix Cache 的冲突协调**：如果每轮都微调前面的历史摘要或频繁滑动窗口头部，会导致整个 Prefix 哈希失效，推理引擎每轮都要重算全量 Prefill！工程上应采用**“块级惰性淘汰（Chunked Eviction）”**：例如固定保留前 $N$ 轮不动，等上下文涨到上限（如 32K）时再一次性归档前 16K，平时保持前缀完全不变，从而将 Prefix Cache 命中率维持在 80%+。
-- **流式断点续传**：将服务端已生成的 Token 异步写入 Redis Stream，弱网断连后客户端携带 `last_event_id` 重连即可无缝补齐，避免重跑昂贵的大模型推理。
+- **流式断点续传**：将服务端已生成的 Token 异步写入 Redis Stream，弱网断连后客户端携带 `Last-Event-ID` 重连，服务端在保留窗口内按事件 ID 补发并去重，避免重跑昂贵的大模型推理。
 
 > **⚠️ 雷区：**
 > 忽略客户端断连向底层推理引擎的 Cancel 传播，会导致大量用户在高峰期反复刷新页面时，后台 GPU 仍在白白生成已经没人看的几千个 Token，瞬间引发算力雪崩。
@@ -5707,7 +5357,7 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 ---
 
-## 122. 在大模型训练与线上部署中，如何规划显卡数量与硬件配置，并设计线上服务的模型更新粒度？
+## 121. 在大模型训练与线上部署中，如何规划显卡数量与硬件配置，并设计线上服务的模型更新粒度？
 
 > 原题 ID：`q6792`
 
@@ -5721,39 +5371,76 @@ Checkpoint 恢复后 Loss 突然飙升，本质上是**模型参数、优化器�
 
 **参考回答**：
 
-**回答：**
+**训练卡数**
 
-大模型显卡规划本质上是做**算力、显存容量与显存带宽三道不等式约束的联合求解**（训练看总 FLOPs 与互联带宽，推理看峰值显存与 SLA 下的单卡 Goodput）；而线上模型更新粒度应按变更频率与风险拆分为**配置/Prompt 级、LoRA 适配器级、全量权重级**三层，实现高频变更秒级生效、全量升级平滑无损。
+设稠密模型参数 N、训练 token 数 D、单卡对应精度的稠密峰值 F、目标时长 T 秒。以模型有效计算量 6ND 估计，卡数约为 ceil(6ND/(F·MFU·T))。若近似完整重算一遍前向，实际执行工作可接近 8ND，需配硬件利用率 HFU。不能在已经反映重算损耗的 MFU 上再重复加入开销。
 
-**详细展开：**
+70B 训练 1T token、H100 SXM 稠密 BF16 约 989 TFLOPS，假设 MFU=0.45、30 天，约需 364.1 张，向上取整 365 张。再按并行组整除、故障恢复和检查点开销调整。典型混合精度 Adam 状态约 16N 字节，梯度改为 FP32 main_grad 时可为 18N。16N 对应 1.12 TB，约 1.02 TiB，另计激活、临时张量和通信。H100 SXM 与 PCIe 版本的计算、HBM 和互联规格不同。400/800 Gb/s 网卡单向理论分别 50/100 GB/s，按节点实际网卡数与拓扑评估。
 
-1. **训练场景显卡数量与硬件配置规划：**
-   - **算力卡数公式**：Dense 模型总训练计算量 $C \approx 6 N D$（$N$ 参数量，$D$ 训练 Token 数）。若单卡峰值算力为 $F$（如 H100 BF16 为 $989\text{ TFLOPS}$），实测有效利用率 $\text{MFU} \approx 0.4\sim 0.5$，目标训练时长 $T$ 秒，则所需卡数：
-     $$G_{train} = \frac{6 N D}{F \times \text{MFU} \times T}$$
-     例如 70B 模型训 1T Token 需 $4.2\times 10^{23}$ FLOPs，在 MFU=0.45 的 H100 上 30 天（$2.59\times 10^6$ 秒）训完，需约 $365$ 张卡（工程上取整至 512 卡预留容错与 Checkpoint 损耗）。
-   - **显存与硬件选型**：混合精度 AdamW 训练单参数静态显存约 $16\text{B}$（FP16 参数 2B + 梯度 2B + FP32 主权重/一二阶矩 12B），70B 静态显存达 $1.12\text{TB}$，需配合 ZeRO-3/FSDP 或 TP+PP 摊平。硬件必选 **NVLink SXM 机型 + 400G/800G RoCEv2/IB 网卡**，否则跨机通信会把 MFU 压垮至 20% 以下。
+**推理配卡**
 
-2. **推理场景显卡数量与硬件配置规划：**
-   - **按显存容量与吞吐 SLA 双维度取最大值**：
-     - 单实例卡数（TP 度）：由 `权重显存 + 峰值并发 KV Cache + 20% 激活/碎片余量` 以及 `目标 TPOT 所需的聚合显存带宽` 决定。
-     - 总副本数：`副本数 = 峰值目标 QPS / 单副本在满足 TTFT & TPOT SLA 下的最大 Goodput`，再叠加 **30%~50% 的容灾与流量波峰冗余**。
-   - **硬件选型**：长上下文、高吞吐重度 Prefill 场景优先高算力卡（H100/H800）；Decode 密集型对话场景看重显存容量与带宽性价比（H20、A100 80G 往往比纯高算力卡 TCO 更优）。
+普通注意力每位置 KV 约 2L·H_kv·d·b 字节，MHA 的 KV 头数等于查询头，GQA 按组共享，MQA 只有一组。压缩 MLA 按潜变量加位置键计算。Llama 3 70B BF16 KV 每位置 320 KiB。若 TP=4 均匀切分，单条 8K 在每卡约 0.625 GiB。小批解码的带宽时间下界可按每步实际读取的权重和 KV 总量除以聚合带宽估算，另加通信等未重叠时间。
 
-3. **线上服务的模型更新粒度设计：**
-   - **L1 细粒度（分钟级，零重启）**：System Prompt、采样参数（Temperature/Top-P）、路由规则与安全词库，通过配置中心实时热推。
-   - **L2 中粒度（秒级热插拔，如 Multi-LoRA）**：多业务线定制微调能力，底座大模型常驻显存不动，通过 vLLM/SGLang 的 **Dynamic LoRA** 按请求动态加载/切换轻量级 LoRA 权重（几十 MB），实现单集群托管百个业务版本。
-   - **L3 粗粒度（小时级，灰度发布）**：底座全量权重或架构升级（如 70B v1 -> v2）。采用**版本化部署 + 流量切分（Canary 1% -> 10% -> 50% -> 100%）**，配合影子流量（Shadow Traffic）先做离线指标与延迟对比，确认无回退后再滚动替换旧副本，保留上一版本冷备池支持秒级回滚。
+对照相同输入输出分布，测单副本同时满足 TTFT 和 TPOT 的请求速率。目标 QPS 除以该速率并向上取整，再按峰值与容灾补余量。PD 分离还需用两侧实测容量和 KV 传输决定配比。
 
-**加分项：**
+**版本发布**
 
-- **PD 分离架构下的异构配卡**：在大规模线上服务中，可将 Prefill（算力敏感）部署在 H100/H800 上，Decode（显存容量与带宽敏感）部署在 H20 或高性价比卡上，分别独立扩缩容，综合 TCO 可再降 20%~30%。
-- **权重热更新（In-place Weight Reload）**：对于强化学习（RLHF/GRPO）在线迭代或高频底座微调更新，可通过 NCCL/RDMA 广播新权重直接覆盖显存中的参数，避免重启推理进程带来的 KV Cache 全清空与冷启动抖动。
-
-> **⚠️ 雷区：**
-> 推理容量规划时直接拿“单卡离线最大吞吐（Offline Throughput）”除以“线上峰值 QPS”来算卡数，完全忽略了高并发下队列排队导致 TTFT/TPOT 远超 SLA 的事实，上线后必然在峰值时刻直接雪崩。
+1. 提示、采样和路由参数采用版本化配置，灰度后可快速回滚。
+2. LoRA 体积按各目标投影 r(d_in+d_out) 个参数求和，随秩和覆盖层变化。支持的 vLLM 版本可在受控环境显式启用 `VLLM_ALLOW_RUNTIME_LORA_UPDATING`，限制适配器来源与更新权限，管理常驻槽位、预取和不同秩混批成本。
+3. 全量权重或架构升级优先独立版本副本预热、分流与回滚。原位更新时先摘流排空，协调各 rank 更新并验证版本一致，失效所有与旧权重关联的 KV、前缀及远端缓存。只有结构、缓冲地址和捕图约束兼容时才可复用原图，减少重启、从盘重载和重新捕图的抖动。
 
 **常见追问**：在采用 PD 分离（Prefill-Decode Disaggregation）架构部署线上大模型时，Prefill 节点与 Decode 节点的卡数配比应该根据业务输入的哪些特征动态测算？
 
 **核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a5492e3000000000f0282df)
+
+---
+
+## 122. 不同厂商的大模型 API 能否统一接入？需要处理哪些兼容性差异？
+
+> 原题 ID：`q2847`
+
+**高频程度**：★★★
+
+**考察点**：考察是否能区分统一适配层与厂商原生协议，避免把所有模型 API 说成完全兼容 OpenAI。
+
+**回答框架**：
+
+1) 多数服务使用 HTTP/JSON，但字段和语义不完全一致；2) 用 provider adapter 统一内部接口；3) 处理消息、工具调用、流式事件和错误码差异；4) 做能力探测与版本测试；5) 保留厂商特性的扩展字段。
+
+**参考回答**：
+
+不同厂商通常都提供 HTTP/JSON API，但不能假设它们完全兼容 OpenAI 协议。消息角色、系统提示、图像与音频输入、tool calling、structured output、流式事件、token 统计、错误码和限流语义都可能不同；即使提供 OpenAI-compatible 端点，也常只覆盖协议子集。
+
+工程上应在业务代码和厂商 SDK 之间加一层 provider adapter，内部统一请求、响应、流式事件和错误模型，再为各厂商做显式转换。启动或发布前跑能力探测与契约测试，例如是否支持并行工具调用、JSON Schema、取消请求和 prompt caching。
+
+统一层不能抹掉所有差异：厂商独有能力通过扩展字段暴露，调用方按 capability 选择模型；版本升级要固定模型标识并做回归。这样才能做到可切换，而不是简单更换 base_url、api_key 和 model 就认为行为一致。
+
+切换供应商前，用同一批样例验证工具调用、严格输出、流结束信号和错误码映射。按缓存冷启动估算首字延迟与成本，先灰度再放量。
+
+**常见追问**：工具参数在备用模型上只满足 JSON 语法时，如何阻止不合规调用？
+
+---
+
+## 123. 可配置平台如何让用户在项目初始化时安全地选择模型、知识库、工具等资源？
+
+> 原题 ID：`q2708`
+
+**高频程度**：★★
+
+**考察点**：按租户授权、资源兼容性、异步装配和可恢复发布设计初始化流程。
+
+**回答框架**：
+
+按租户授权、资源兼容性、异步装配和可恢复发布设计初始化流程。
+
+**参考回答**：
+
+用户选择资源时，服务端根据租户、身份和用途返回可见的模型、知识库与工具目录，只向前端提供必要元数据。提交时重新验证资源归属、权限、版本、区域、依赖和配额。模型的上下文长度、工具调用能力、知识库嵌入版本及向量维度都要与项目兼容。
+
+把选择保存为带版本的草稿，用幂等键提交初始化。数据库事务记录任务、配额预留和后续事件。异步工作流按依赖顺序创建隔离空间、绑定凭据引用、检查检索和工具连通性，再用最小样例验收。凭据由受控执行环境获取，用户选择工具不能扩大其业务权限。
+
+用状态机记录每一步的资源 ID 和结果，可重试步骤幂等执行。失败时按相反顺序撤销本次新建的绑定和资源并释放配额，禁止误删共享知识库。补偿失败进入对账队列。验收通过后原子切换生效版本，保留审计和回滚路径，运行时继续检查授权变化。
+
+**常见追问**：如果初始化中途资源权限被撤销，应如何停止并清理只属于本次任务的资源？
 
 ---

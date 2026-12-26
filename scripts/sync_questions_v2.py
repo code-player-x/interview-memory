@@ -35,10 +35,17 @@ def historical_titles(source: Path) -> dict[str, set[str]]:
         for line in archive.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            item = json.loads(line)["item"]
+            record = json.loads(line)
+            item = record["item"]
             title = (item.get("title") or "").strip()
             if title:
                 aliases[item["id"]].add(title)
+            # The original scrape can predate several published titles. Older
+            # databases without a source map may contain any of those titles.
+            previous = record.get("previous_titles", [])
+            if not isinstance(previous, list) or not all(isinstance(t, str) and t.strip() for t in previous):
+                raise ValueError(f"无效的历史题面列表: {archive} ({item['id']})")
+            aliases[item["id"]].update(t.strip() for t in previous)
     return aliases
 
 
