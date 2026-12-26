@@ -804,8 +804,14 @@ try {
     if (_parsed && typeof _parsed === "object") memTopics = _parsed;
   }
 } catch (_) {}
+// Offline question IDs belong to the bundled bank and may differ from the server's.
+const offlineMemTopics = {};
+function currentMemTopics() {
+  return usingOfflineBank() ? offlineMemTopics : memTopics;
+}
 function topicKeyFor(cat) { return cat ? String(cat) : "__all__"; }
 function saveMemTopicsLocal() {
+  if (usingOfflineBank()) return;
   try {
     if (globalThis.localStorage) globalThis.localStorage.setItem(MEM_TOPICS_LS_KEY, JSON.stringify(memTopics));
   } catch (_) {}
@@ -813,7 +819,7 @@ function saveMemTopicsLocal() {
 function recordCurrentTopicCursor() {
   const q = mem.items[mem.idx];
   if (!q) return;
-  memTopics[topicKeyFor(mem.category)] = {
+  currentMemTopics()[topicKeyFor(mem.category)] = {
     qid: q.id,
     idx: mem.idx,
     level: mem.level || 0,
@@ -823,19 +829,20 @@ function recordCurrentTopicCursor() {
   saveMemTopicsLocal();
 }
 function getSavedTopicCursor(cat) {
-  return memTopics[topicKeyFor(cat)] || null;
+  return currentMemTopics()[topicKeyFor(cat)] || null;
 }
 function mergeRemoteTopics(remoteTopics) {
   if (!remoteTopics || typeof remoteTopics !== "object") return false;
   let changed = false;
+  const topics = currentMemTopics();
   for (const k of Object.keys(remoteTopics)) {
     const r = remoteTopics[k];
     if (!r || typeof r !== "object") continue;
-    const local = memTopics[k];
+    const local = topics[k];
     const rTs = Date.parse(r.updated_at || "") || 0;
     const lTs = Date.parse((local && local.updated_at) || "") || 0;
     if (!local || rTs > lTs) {
-      memTopics[k] = r;
+      topics[k] = r;
       changed = true;
     }
   }
@@ -1150,6 +1157,22 @@ function setupMemCategoryPicker() {
 
 const memSync = { lastLocalChangeAt: 0, lastRemoteUpdatedAt: "", saveTimer: null, bannerTimer: null };
 
+function usingOfflineBank() {
+  return Boolean(globalThis.InterviewOffline?.isOfflineMode?.());
+}
+
+function resumeServerBank() {
+  if (!usingOfflineBank()) return;
+  clearTimeout(memSync.saveTimer);
+  memSync.lastLocalChangeAt = 0;
+  globalThis.InterviewOffline.setOfflineMode(false);
+  // Invalidate any in-flight page and retained card from the offline bank.
+  memRequestId++;
+  mem.items = [];
+  mem.idx = mem.total = mem.offset = 0;
+  mem.loading = false;
+}
+
 function showMemSyncBanner(deviceName) {
   const banner = document.getElementById("memSyncBanner");
   if (!banner) return;
@@ -1185,16 +1208,17 @@ async function memPushSyncProgress() {
   const bridge = globalThis.InterviewMobile;
   try {
     let res = null;
-    if (bridge && typeof bridge.saveSyncProgress === "function") {
+    if (!usingOfflineBank() && bridge && typeof bridge.saveSyncProgress === "function") {
       res = await bridge.saveSyncProgress("memorize", payload);
       bridge.saveSyncProgress("memorize_topics", { topics: memTopics }).catch(() => {});
     } else {
+      const device_name = usingOfflineBank() ? "Android 离线" : "电脑浏览器";
       res = await requestJson("/api/sync/progress/memorize", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           payload,
-          device_name: "电脑浏览器",
+          device_name,
           client_updated_at: new Date().toISOString(),
         }),
       });
@@ -1202,8 +1226,8 @@ async function memPushSyncProgress() {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          payload: { topics: memTopics },
-          device_name: "电脑浏览器",
+          payload: { topics: currentMemTopics() },
+          device_name,
           client_updated_at: new Date().toISOString(),
         }),
       }).catch(() => {});
@@ -1222,7 +1246,7 @@ async function syncPullMemorizeProgress(options = {}) {
   const bridge = globalThis.InterviewMobile;
   let data = null;
   try {
-    if (bridge && typeof bridge.fetchSyncProgress === "function") {
+    if (!usingOfflineBank() && bridge && typeof bridge.fetchSyncProgress === "function") {
       data = await bridge.fetchSyncProgress();
     } else {
       data = await requestJson("/api/sync/progress");
@@ -1257,11 +1281,14 @@ async function syncPullMemorizeProgress(options = {}) {
   const targetQid = Number.isInteger(Number(payload.qid)) && Number(payload.qid) > 0 ? parseInt(payload.qid, 10) : null;
   const targetIdx = Number.isInteger(Number(payload.idx)) && Number(payload.idx) >= 0 ? parseInt(payload.idx, 10) : 0;
 
+  const targetSource = ["unmastered", "all", "wrong", "mastered"].includes(payload.source)
+    ? payload.source : "unmastered";
   const curQ = mem.items[mem.idx];
   const alreadyMatches =
     mem.items.length > 0 &&
     mem.category === targetCat &&
     mem.level === targetLevel &&
+    mem.source === targetSource &&
     ((targetQid && curQ && curQ.id === targetQid) || (!targetQid && mem.idx === targetIdx));
   if (alreadyMatches && !force) {
     memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
@@ -1276,6 +1303,7 @@ async function syncPullMemorizeProgress(options = {}) {
   const validCat = !targetCat || availableCats.some(c => c.name === targetCat);
   if (sel) sel.value = validCat ? targetCat : "";
   if (diffEl) diffEl.value = String(targetLevel);
+  mem.source = targetSource;
   updateMemCategoryTrigger();
   renderMemCategoryOptions();
   memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
@@ -1284,7 +1312,7 @@ async function syncPullMemorizeProgress(options = {}) {
     fromSync: true,
     targetIdx,
     targetQid,
-    syncDevice: deviceLabel,
+    syncDevice: usingOfflineBank() ? "" : deviceLabel,
   });
   return { applied: true, data, deviceName: deviceLabel };
 }
@@ -1309,7 +1337,7 @@ async function loadMemorize() {
   const syncRes = await syncPullMemorizeProgress({ silent: true, cats });
   if (syncRes && syncRes.applied) return;
   if ((syncRes && (syncRes.reason === "already_synced" || syncRes.reason === "local_newer")) && mem.items.length > 0) {
-    renderMem();
+    await memRender();
     return;
   }
   await memStart({ skipSyncSave: true });
@@ -2989,7 +3017,10 @@ async function qStart() {
     const res = await fetch(url, { signal: ctrl.signal });
     if (generation !== quiz.generation) return;
     if (!res.ok) {
-      box.innerHTML = "<p class='muted'>组卷失败：后端返回 HTTP " + res.status + "，请确认后端服务正常运行。</p>";
+      const error = await res.json().catch(() => ({}));
+      if (generation !== quiz.generation) return;
+      const detail = typeof error.detail === "string" ? error.detail : "HTTP " + res.status;
+      box.innerHTML = "<p class='muted'>组卷失败：" + escapeHtml(detail) + "</p>";
       return;
     }
     items = await res.json();
@@ -4113,6 +4144,11 @@ function formatSyncTime(value) {
 }
 
 function setSyncStatusUI(status, customLabel, ts) {
+  if (usingOfflineBank() && (status === "synced" || status === "offline")) {
+    status = "offline";
+    customLabel = "离线题库";
+    ts = null;
+  }
   syncUiState.status = status || "idle";
   if (ts) syncUiState.lastSyncAt = ts;
   const btn = document.getElementById("syncStatusBtn");
@@ -4256,6 +4292,7 @@ async function performServerConnectAndSave({ url, deviceName, username, password
 
     bridge.setServerUrl(normalized);
     const health = await bridge.checkHealth(normalized);
+    resumeServerBank();
     bridge._connected = true;
     syncUiState.lastHealth = health;
     syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
@@ -4333,7 +4370,8 @@ async function refreshActiveViewData(options = {}) {
     loadCategoryGrid();
     if (bank.inList) loadBank();
   } else if (id === "memorize") {
-    await syncPullMemorizeProgress({ force: Boolean(options.forceMemorize), silent: true });
+    if (mem.items.length) await syncPullMemorizeProgress({ force: Boolean(options.forceMemorize), silent: true });
+    else await loadMemorize();
   } else if (id === "wrong") {
     loadWrongBook();
   } else if (id === "review") {
@@ -4361,16 +4399,15 @@ async function syncNow(options = {}) {
     let health = null;
     try {
       health = await bridge.checkHealth();
-      syncUiState.lastHealth = health;
-      bridge._connected = true;
     } catch (he) {
       if (he && he.status === 401) throw he;
       if (!he || he.status !== 404) throw he;
     }
-    const progress = await bridge.fetchSyncProgress().catch((pe) => {
-      if (pe && pe.status === 401) throw pe;
-      return null;
-    });
+    const progress = await bridge.fetchSyncProgress();
+    if (!progress || !progress.scopes) throw new Error("未收到服务器学习进度");
+    resumeServerBank();
+    bridge._connected = true;
+    syncUiState.lastHealth = health;
     const ts = (progress && progress.server_time) || (health && health.server_time) || new Date().toISOString();
     syncUiState.lastSyncAt = ts;
     setSyncStatusUI("synced", "已同步", ts);
@@ -4534,7 +4571,6 @@ async function initMobileSyncBridge() {
         btnEl: testSaveBtn,
       });
       if (res.ok) {
-        globalThis.InterviewOffline?.setOfflineMode?.(false);
         const passEl = document.getElementById("syncAuthPass");
         if (passEl) passEl.value = "";
         await refreshActiveViewData();
@@ -4590,7 +4626,6 @@ async function initMobileSyncBridge() {
         btnEl: mcConnectBtn,
       });
       if (res.ok) {
-        globalThis.InterviewOffline?.setOfflineMode?.(false);
         const passEl = document.getElementById("mcPass");
         if (passEl) passEl.value = "";
         closeMobileConnectModal();
@@ -4621,6 +4656,7 @@ async function initMobileSyncBridge() {
         return;
       }
       const health = await bridge.checkHealth();
+      resumeServerBank();
       bridge._connected = true;
       syncUiState.lastHealth = health;
       syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
@@ -4642,8 +4678,7 @@ async function initMobileSyncBridge() {
           try {
             const b = await offline.ensureBundle();
             offline.setOfflineMode(true);
-            bridge._connected = true;
-            setSyncStatusUI("synced", "离线题库");
+            setSyncStatusUI("offline", "离线题库");
             await refreshActiveViewData();
             bridge.showToast("已启用内置离线题库（" + b.questions.length + " 题）", 2600);
             offlineOk = true;
