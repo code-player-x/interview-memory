@@ -1,6 +1,6 @@
 # Java
 
-> 题目数量：**50** ｜ 渲染时间：自动 ｜ 源：authored/java.jsonl
+> 题目数量：**53** ｜ 渲染时间：自动 ｜ 源：authored/java.jsonl
 
 ---
 
@@ -1542,5 +1542,161 @@ Java/Android 中 GC 判断对象是否存活采用可达性分析：从 GC Roots
 非静态内部类/匿名类持有 Activity、Handler 延时消息未移除、单例持有 Context、静态集合未清理、监听器未反注册、线程/AsyncTask 未结束等。
 
 **常见追问**：如何避免「误以为弱引用对象一定立即回收：弱引用只是“GC 时回收”，若对象还被强引用链持有，弱引用不会入队，这正是检测依据。」？ 「把 LeakCanary 当成万能：它只能检测“生命周期对象”泄漏，对 Bitmap 过大、内存抖动、非生命周期对象泄漏无能为力。」在真实项目中应如何规避？
+
+---
+
+## 51. Spring 中 Bean 的生命周期是怎样的？循环依赖是如何处理的？
+
+> 原题 ID：`q6858`
+
+**高频程度**：★★★
+
+**考察点**：Spring Bean 从实例化、属性填充、Aware/PostProcessor 回调、初始化到销毁的完整生命周期，以及基于三级缓存提前暴露早期引用解决单例 Setter 循环依赖的原理。
+
+**回答框架**：
+
+1) 核心结论：Bean 生命周期核心经历“实例化 -> 属性填充 -> 初始化（含 AOP 代理）-> 销毁”，循环依赖通过三级缓存提前暴露未完成初始化的早期对象/代理工厂解决；2) 生命周期关键扩展点时序；3) 三级缓存分工与为何不能只用两级；4) 无法解决的循环依赖场景与破解方案。
+
+**参考回答**：
+
+**回答：**
+
+Spring 中 Singleton Bean 的生命周期可概括为 **实例化（Instantiation）→ 属性填充（Populate）→ 初始化（Initialization，含 BeanPostProcessor 与 AOP 织入）→ 使用 → 销毁（Destruction）** 五大阶段。
+
+对于单例字段/Setter 注入导致的**循环依赖**，Spring 在 `DefaultSingletonBeanRegistry` 中通过**三级缓存**机制，将“实例化”与“属性填充”解耦，在 Bean 刚创建完半成品时就通过 `ObjectFactory` 提前暴露引用（必要时提前触发 AOP 代理），从而打破死锁。
+
+**详细展开：**
+
+**一、Spring Bean 完整生命周期核心时序：**
+1. **实例化：** 根据 `BeanDefinition` 通过反射（或工厂方法）调用构造函数创建原始对象（尚未赋值）。
+2. **属性填充（DI）：** 解析 `@Autowired` / `@Resource` 依赖并注入属性（循环依赖在此处触发）。
+3. **Aware 接口回调：** 依次回调 `BeanNameAware`、`BeanClassLoaderAware`、`BeanFactoryAware`、`ApplicationContextAware` 等，注入容器基础设施。
+4. **初始化前处理：** 执行所有 `BeanPostProcessor.postProcessBeforeInitialization()`（如 `@PostConstruct` 由 `CommonAnnotationBeanPostProcessor` 在此阶段触发）。
+5. **初始化执行：** 依次调用 `InitializingBean.afterPropertiesSet()` 和自定义的 `init-method`。
+6. **初始化后处理（AOP 核心时机）：** 执行 `BeanPostProcessor.postProcessAfterInitialization()`，**常规情况下 `AbstractAutoProxyCreator` 在此为 Bean 生成动态代理对象**。
+7. **销毁阶段：** 容器关闭时，依次触发 `@PreDestroy`、`DisposableBean.destroy()` 与自定义 `destroy-method`。
+
+**二、三级缓存解决循环依赖的底层流程（假设 A 依赖 B，B 依赖 A）：**
+Spring 维护三个 Map：
+- **一级缓存 `singletonObjects`：** 存放完全初始化好的成品单例 Bean。
+- **二级缓存 `earlySingletonObjects`：** 存放已实例化但未完成属性填充的早期 Bean（若需 AOP，则是提前生成的代理对象）。
+- **三级缓存 `singletonFactories`：** 存放 `ObjectFactory<?>` 工厂 lambda，用于延迟决定返回原始对象还是提前创建 AOP 代理。
+
+**执行链路：**
+1. A 实例化后，尚未填充属性，先将 `() -> getEarlyBeanReference(A)` 放入**三级缓存**。
+2. A 填充属性 B，触发 B 实例化并把 B 的工厂放入三级缓存；B 填充属性 A 时，依次查一级、二级缓存未命中，命中**三级缓存**中 A 的工厂。
+3. 调用工厂的 `getObject()`（若 A 需要 AOP 代理则此时提前生成代理，否则返回原始 A），将结果**升级放入二级缓存**并删除三级缓存中的 A，返回给 B。
+4. B 完成属性填充与初始化，放入**一级缓存**；随后回到 A 的流程，A 注入成品 B 并完成自身初始化，最终从二级缓存取出（保证代理对象唯一）放入**一级缓存**。
+
+**三、为什么必须有三级缓存，不能只用二级缓存？**
+- **核心原因在于 AOP 代理时机与架构原则：** Spring 坚持在正常无循环依赖时，把 AOP 代理推迟到初始化后的 `postProcessAfterInitialization` 执行。如果只用二级缓存，要么在实例化后就无脑为所有 Bean 提前创建代理（违背生命周期设计），要么不提前代理导致 B 注入的是原始 A 而一级缓存里放的是代理 A（引用不一致）。三级缓存通过 `ObjectFactory` 实现了**“无循环依赖走正常流程、真发生循环依赖时才按需提前生成代理”**；而二级缓存则保证了当 C 也循环依赖 A 时，不会重复调用工厂生成多个不同代理实例。
+
+**加分项：**
+
+- **无法解决的循环依赖场景：** ① **构造器注入循环依赖**（对象连实例化都未完成，无法放入三级缓存）；② **`prototype` 多例 Bean**（Spring 不缓存多例 Bean）；③ `@Async` 标注的方法在早期 Spring 版本中因 `AsyncAnnotationBeanPostProcessor` 不参与 `getEarlyBeanReference` 而报错。
+- **工程破解：** 构造器循环依赖可对其中一方加 `@Lazy`（注入延迟代理），或重构抽离公共服务消除环状依赖（Spring Boot 2.6+ 已默认禁止循环依赖 `allow-circular-references=false`，倒逼架构解耦）。
+
+> **⚠️ 雷区：** 切勿回答“三级缓存是为了提高查找性能”——三级缓存不是多级性能缓存，而是为了**解决“循环依赖 + AOP 动态代理”并存时的代理时机与引用一致性问题**；如果系统中完全没有 AOP 代理，两级缓存就能解决循环依赖。
+
+**常见追问**：为什么 Spring Boot 2.6 开始默认关闭了循环依赖支持？如果在带有 @Async 注解的 Bean 上发生了循环依赖，为什么三级缓存有时依然会抛出 BeanCurrentlyInCreationException？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1a6aa80000000028010777)
+
+---
+
+## 52. 从 Java 8 升级到 Java 17 有哪些重要的语言特性、GC 演进与底层性能优化改进？
+
+> 原题 ID：`q6859`
+
+**高频程度**：★★★
+
+**考察点**：Java 8 到 Java 17（LTS）跨代升级的核心语言特性、默认 GC 从 Parallel 到 G1 及 ZGC/Shenandoah 演进，以及 Compact Strings 等 JVM 底层性能红利。
+
+**回答框架**：
+
+1) 核心结论：Java 17 相比 Java 8 在语法表达力、容器感知、低延迟 GC（G1/ZGC）与堆内存效率上实现了代际跃迁；2) 核心语言特性：Record、Sealed Class、Switch 表达式与模式匹配；3) GC 演进：G1 默认化与全并发低延迟 ZGC/Shenandoah；4) JVM 底层优化与升级踩坑（模块化强封装）。
+
+**参考回答**：
+
+**回答：**
+
+从 Java 8 升级到 Java 17（LTS）是企业级后端最具性价比的“免费性能优化”：不仅在语言层面补齐了 **Record、Sealed Classes、Switch 表达式、文本块与 `instanceof` 模式匹配** 等现代语法，更重要的是在 JVM 底层带来了 **Compact Strings（堆内存直降 20%~30%）、默认 G1 GC 持续优化、亚毫秒级 ZGC 转正、容器 Cgroups 资源感知** 以及 JIT 编译器增强，往往仅升级 JDK 就能在无业务代码改动下获得 10%~20% 的吞吐或 P99 延迟改善。
+
+**详细展开：**
+
+**一、核心语言特性演进（提升可读性与类型安全）：**
+1. **Record（不可变数据载体，Java 16 正式）：** 一行代码自动生成 `final` 字段、全参构造、`equals/hashCode/toString`，极大精简 DTO/VO 样板代码。
+2. **Sealed Classes（密封类，Java 17 正式）：** 通过 `sealed ... permits ...` 严格限定允许继承的子类集合，为领域建模和后续穷尽式模式匹配奠定基础。
+3. **Switch 表达式与 `instanceof` 模式匹配：** `switch` 支持箭头语法返回值（无 `break` 穿透隐患）；`if (obj instanceof String s)` 直接完成类型判断与强转绑定。
+4. **Text Blocks（文本块 `"""`）与 `var` 局部变量类型推断：** 彻底消除多行 JSON/SQL 字符串拼接与转义噩梦。
+5. **API 增强：** 集合不可变工厂（`List.of` / `Map.of`）、标准异步 `HttpClient`、更友好的 `Helpful NullPointerExceptions`（精准指出链式调用中哪个变量为 `null`）。
+
+**二、GC 垃圾回收器的代际演进（最大收益项）：**
+1. **默认 GC 变更：** 从 Java 8 的 `Parallel GC`（追求吞吐、STW 长）改为 **`G1 GC`**，且 Java 17 的 G1 支持并行 Full GC、可中止混合回收（Abortable Mixed GC）和自动归还空闲堆内存给 OS，同时彻底移除了 `CMS GC`。
+2. **超低延迟 GC 生产可用（ZGC / Shenandoah）：** **ZGC**（Java 15 转正）基于**着色指针（Colored Pointers）+ 读屏障（Load Barrier）**实现几乎全并发的标记与整理，无论堆是 8GB 还是数 TB，STW 停顿稳定控制在 **1ms~10ms 以内**（且 Java 17 支持弹性归还内存），极大降低微服务与网关的 P99 毛刺。
+
+**三、JVM 底层性能优化与云原生适配：**
+1. **Compact Strings（紧凑字符串，Java 9+）：** `String` 底层由 `char[]`（每字符 2 字节 UTF-16）改为 `byte[] + coder` 标志位；纯 Latin-1（ASCII）字符串内存占用直接**减半**，大幅减轻 GC 压力并提升 CPU Cache 命中率。
+2. **云原生容器感知（Container Awareness）：** Java 8 早期会误读宿主机 CPU 核数与物理内存导致线程池膨胀和 OOMKilled；Java 17 原生精准感知 Docker/K8s 的 **Cgroups v1/v2** 限额，自动合理配置 GC 线程数与堆大小。
+3. **AppCDS 与 JFR 免费开源：** 应用程序类数据共享（AppCDS）加速容器冷启动；低开销生产级性能剖析工具 **JFR（Java Flight Recorder，开销 < 1%）** 完全开源内置，无需付费授权。
+
+**加分项：**
+
+- **生产升级避坑清单（真实实战经验）：** Java 17 落地了 **JPMS 强封装（Strong Encapsulation）**，默认禁止通过反射非法访问 `sun.misc.Unsafe`、`java.base` 等内部 API（如老版本 Kryo、Fastjson、Netty、Lombok），升级时需升级三方库或按需在启动参数显式添加 `--add-opens`；同时 `javax.*`（如 JAXB、Activation）已被移除，需单独引入 Jakarta 依赖。
+
+> **⚠️ 雷区：** 不要把 Java 21 的特性（如虚拟线程 Virtual Threads、分代 ZGC Generational ZGC、Switch 模式匹配正式版）误记成 Java 17 的特性——Java 17 中的 ZGC 还是**非分代 ZGC**，在极高对象分配速率场景下可能因并发回收跟不上分配速度而触发 Allocation Stall，选型时需对比 G1 与 ZGC 的吞吐/延迟压测数据。
+
+**常见追问**：Java 17 中的非分代 ZGC 和 Java 21 的分代 ZGC 在高并发小对象分配场景下表现有何不同？在什么情况下你会选择 G1 而不是 ZGC？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a7d2f5c0000000005028d24)
+
+---
+
+## 53. Java 中 HashMap 的底层数据结构是什么？哈希冲突处理与扩容机制是如何实现的？
+
+> 原题 ID：`q6860`
+
+**高频程度**：★★★
+
+**考察点**：Java 8+ HashMap 数组+链表+红黑树混合底层结构、扰动哈希与 2 的幂次寻址、树化/退化阈值，以及扩容高位掩码位运算重哈希机制。
+
+**回答框架**：
+
+1) 核心结论：JDK 8+ HashMap 采用“数组 + 链表 + 红黑树”结构，通过扰动函数减冲突、2^n 容量位运算寻址与 0.75 负载因子平衡时空；2) 哈希与冲突处理：高16位异或、尾插法与树化条件（8 & 64）；3) 扩容机制：2 倍扩容与 (e.hash & oldCap) 零重算拆分；4) 并发安全与工程实践。
+
+**参考回答**：
+
+**回答：**
+
+JDK 8 及之后的 `HashMap` 底层采用 **“哈希桶数组（`Node<K,V>[] table`）+ 单向链表 + 红黑树（`TreeNode`）”** 的混合数据结构。它强制数组容量为 **$2^n$**，通过高位异或扰动函数与 `(n - 1) & hash` 位运算实现 $O(1)$ 桶定位；遇到哈希冲突时采用**尾插法**挂入链表，当单个桶链表长度达到 **8** 且数组总容量达到 **64** 时转为红黑树，将极端冲突下的最坏查询复杂度从 $O(N)$ 优化至 **$O(\log N)$**。
+
+**详细展开：**
+
+**一、哈希计算与桶定位机制：**
+1. **扰动函数：** `int h = key.hashCode(); hash = (h ^ (h >>> 16));`。将 `hashCode` 的高 16 位与低 16 位异或，让高位特征也能参与低位桶下标计算，显著降低小容量数组时的哈希碰撞率。
+2. **位运算取模：** 因为容量 $n$ 始终为 $2^k$，`hash % n` 等价于 **`(n - 1) & hash`**，用单周期位与指令替代昂贵的除法取模。
+
+**二、哈希冲突处理（链表与红黑树动态转换）：**
+1. **冲突插入：** 定位到非空桶后，先比对首节点 `hash` 与 `key`（`==` 或 `equals`），命中则覆盖 value；未命中则遍历链表（JDK 8 改为**尾插法**，解决 JDK 7 头插法在并发扩容时的死循环问题）或红黑树节点。
+2. **树化条件（双门槛）：** 仅当**单桶链表长度 `>= 8`（`TREEIFY_THRESHOLD`）且数组总长度 `>= 64`（`MIN_TREEIFY_CAPACITY`）** 时才执行 `treeifyBin` 转红黑树；若数组长度 `< 64`，优先触发扩容打散冲突而非直接建树。
+3. **退化条件：** 扩容拆分或删除节点导致红黑树节点数 `<= 6`（`UNTREEIFY_THRESHOLD`）时退化回链表。8 与 6 之间留出滞回区间，防止节点在边界反复增删引发频繁树化/退化抖动。
+
+**三、扩容机制（`resize()`，精妙的高低位拆分）：**
+1. **触发时机：** 首次 `put` 懒初始化默认容量 16；当 `size > capacity * loadFactor`（默认负载因子 **0.75**，在空间利用率与碰撞概率间折中，依据泊松分布桶长达到 8 的概率不到千万分之一）时，按 **2 倍容量**扩容。
+2. **零重算 Rehash 优化：** 由于容量翻倍（$n \to 2n$），元素的新下标只取决于 `hash` 中新增的那 1 个比特位，即判断 **`(e.hash & oldCap) == 0`**：
+   - 结果为 `0`：元素留在**原索引位置 `j`**（挂入 `loHead/loTail` 链）；
+   - 结果为 `1`：元素直接移到 **`j + oldCap`** 位置（挂入 `hiHead/hiTail` 链）。
+   - 全程无需重新计算 `hashCode`，且保持链表原有相对顺序。
+
+**加分项：**
+
+- **预设初始容量避坑：** 若已知需存 `expectedSize` 个元素，初始化容量不能直接传 `expectedSize`，应设为 `(int)(expectedSize / 0.75f) + 1`（或用 Guava `Maps.newHashMapWithExpectedSize`），避免存到 75% 时触发一次不必要的翻倍扩容。
+- **`HashMap` 非线程安全：** 即使 JDK 8 修复了并发扩容链表成环，多线程并发 `put` 仍会导致**数据覆盖丢失**或 `size` 计数不准；高并发场景必须使用 `ConcurrentHashMap`（JDK 8 起用 `CAS + synchronized 锁单个桶头节点` 替代分段锁）。
+
+> **⚠️ 雷区：** ① 很多人背“链表长度达到 8 就转红黑树”，漏掉了 **`table.length >= 64`** 的前置条件；② 作为 `HashMap` 的 Key，如果重写了 `equals()` 却没重写 `hashCode()`，会导致逻辑相等的两个对象落入不同桶而无法命中；更危险的是把可变对象当 Key 并在放入后修改参与哈希计算的字段，会造成该 Entry 永久“失踪”引发内存泄漏。
+
+**常见追问**：ConcurrentHashMap 在 JDK 8 中如何支持多线程协助扩容（ForwardingNode 与 transfer 步长分配），以及为什么它不允许 key 或 value 为 null？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a7d2f5c0000000005028d24)
 
 ---

@@ -1,6 +1,6 @@
 # 多模态
 
-> 题目数量：**29** ｜ 渲染时间：自动 ｜ 源：authored/multimodal.jsonl
+> 题目数量：**31** ｜ 渲染时间：自动 ｜ 源：authored/multimodal.jsonl
 
 ---
 
@@ -978,5 +978,100 @@ Qwen-Image 是通义千问团队开源的图像生成基础模型，亮点我讲
 工程上高分辨率下显存和 attention 复杂度是瓶颈，常用 latent 分块、FlashAttention 以及 CFG 或步数蒸馏来降推理成本。
 
 **常见追问**：它和 Flux、SD3 的差异在哪？为什么中文文字渲染更难？
+
+---
+
+## 30. VLA（Vision-Language-Action）模型的输入和输出分别是什么？
+
+> 原题 ID：`q6882`
+
+**高频程度**：★★★
+
+**考察点**：考察具身智能 VLA 多模态端到端范式，重点检验多视角视觉+语言+本体状态输入，以及离散 Token 与扩散/流匹配动作输出机制。
+
+**回答框架**：
+
+1) 核心结论：VLA 是将 VLM 语义推理能力映射到物理控制空间的端到端策略，输入为“多视角视觉+自然语言指令+本体感知状态”，输出为“底层机器人动作序列（Action Chunk）”；2) 输入模态细拆；3) 输出形态与两大解码范式（自回归离散 Token vs 扩散/流匹配动作头）；4) 实时控制频率与工程落地挑战。
+
+**参考回答**：
+
+**回答：**
+
+VLA（Vision-Language-Action）模型是在多模态大语言模型（VLM）基础上扩展物理动作执行能力的端到端具身策略。它的**输入**通常包含三类多模态信息：多视角视觉观测、自然语言任务指令、以及机器人自身本体状态（Proprioception）；它的**输出**则是可直接驱动硬件执行的低层控制动作或动作块（Action Chunk），主流解码方式分为**自回归离散动作 Token**（如 RT-2、OpenVLA）和**连续扩散/流匹配动作头**（如 $\pi_0$）两大路线。
+
+**详细展开：**
+
+**1. 核心输入（Inputs）**
+- **视觉观测（Vision）**：单帧或多帧历史图像，通常包含多个固定与随动视角（例如第三人称全局相机 + 左右腕部特写相机），部分架构还融入深度图（RGB-D）或点云特征，经由 ViT/SigLIP/DINOv2 视觉编码器映射为 Visual Tokens。
+- **语言指令（Language）**：高层任务描述或阶段性子目标（如“把桌上的蓝色杯子放进洗碗机上层”），由 LLM Tokenizer 编码，提供跨任务泛化与语义条件控制。
+- **本体状态（Proprioception / Robot State）**：当前时刻的机械臂关节角、末端执行器 6D 位姿（位置 $x,y,z$ + 姿态四元数/欧拉角）、夹爪开合度、甚至力矩传感器读数，经 MLP 投影或离散化后拼入上下文，解决纯视觉无法精确感知自身构型与接触力的问题。
+
+**2. 核心输出（Outputs）与两大范式**
+- **物理动作空间定义**：典型单臂 7-DoF 增量动作向量为 $a_t = (\Delta x, \Delta y, \Delta z, \Delta \text{roll}, \Delta \text{pitch}, \Delta \text{yaw}, \text{gripper})$，双臂则为 14-DoF，或直接输出目标关节角度。为缓解复合误差与高频抖动，现代 VLA 普遍输出未来 $H$ 步（如 $H=16 \sim 50$）的 **Action Chunk** $a_{t:t+H}$。
+- **范式 A：自回归离散 Token（RT-2 / OpenVLA）**：将每个连续动作维度均匀分箱（如 256 bins）或用 FAST（基于 DCT 频域压缩）映射到 LLM 词表中不常用的 Token，直接复用 Next-Token Prediction 训练。优点是与 VLM 架构 100% 统一；缺点是离散化精度受限、高频动作自回归解码延迟高。
+- **范式 B：连续动作专家头（Diffusion / Flow Matching，如 $\pi_0$ / GR00T）**：保留 VLM 主干提取语义与视觉表征（共享 KV Cache），外挂一个轻量级 Action Expert，通过条件扩散或流匹配（Flow Matching）在几步去噪内并行生成平滑的高频连续 Action Chunk（可达 50Hz），天然支持多模态动作分布（避免 MSE 回归平均化导致撞障碍物）。
+
+**加分项：**
+
+在真实机器人部署中，VLM 主干推理往往只有 5~10Hz，而底层伺服控制需要 50~100Hz。
+
+工程上普遍采用 **异步双频架构（System 2 + System 1）**：慢速 VLM 异步输出高层语义特征/潜变量或长周期 Action Chunk，配合 **Temporal Ensembling（时间集成平滑）** 或轻量高频 Action Expert 闭环执行，同时用 KV Cache 复用静态语言指令与历史观测来压低端到端控制延迟。
+
+> **⚠️ 雷区：**
+> 切忌把 VLA 的输出简单说成“输出高层规划文本（如 `pick(cup)`）”——那是传统 LLM-as-Planner 的分层管线；真正的 VLA 输出的是**直接面向运动控制器的低层连续/离散动作向量（末端位姿增量或关节指令）**。
+
+**常见追问**：在 VLA 采用离散分箱（如 256 bins）自回归预测动作时，为什么在灵巧手或高频精细操作场景下表现不佳，FAST 编码或 Flow Matching 是如何解决的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6af12bb8000000003501c13e)
+
+---
+
+## 31. Qwen-VL 从 2 到 3 有哪些模型架构变化？DeepSeek-V3 的核心架构设计是什么？
+
+> 原题 ID：`q6883`
+
+**高频程度**：★★★
+
+**考察点**：考察 Qwen-VL 代际演进（动态分辨率/M-RoPE/ViT窗口注意力/DeepStack）与 DeepSeek-V3 核心底座（MLA/无辅助损失MoE/MTP/FP8）。
+
+**回答框架**：
+
+1) 核心结论：Qwen-VL 从 2 到 3 围绕“原生动态时空分辨率、高效率 ViT 与多层级视觉深融合”演进；DeepSeek-V3 核心是“MLA + 细粒度无辅助损失 MoE + MTP + FP8 训练”；2) Qwen2-VL -> Qwen2.5-VL -> Qwen3-VL 架构演进；3) DeepSeek-V3 四大核心架构支柱；4) 两者对推理与训练基础设施的影响。
+
+**参考回答**：
+
+**回答：**
+
+Qwen-VL 从 2 到 3 的架构演进主线是**更彻底的原生动态时空建模、更高效率的视觉编码器以及更深层的跨模态特征融合**（从动态分辨率 + M-RoPE 演进到 Window Attention ViT、绝对时间对齐与 DeepStack 多层特征注入）；而 DeepSeek-V3 则是当前稀疏大模型的标杆，其四大架构支柱为 **MLA（多头潜在注意力）、无辅助损失负载均衡的细粒度 DeepSeekMoE、MTP（多 Token 预测）以及原生 FP8 混合精度训练**。
+
+**详细展开：**
+
+**1. Qwen-VL 从 2 到 3 的核心架构变化**
+- **Qwen2-VL（奠定原生动态底座）**：
+  - 抛弃固定切块（如 448×448），提出 **Naive Dynamic Resolution**，支持任意分辨率原图输入，经 ViT 后用 2×2 空间拼接压缩器将相邻 4 个 Patch 合并为 1 个 Token。
+  - 提出 **M-RoPE（多模态旋转位置编码）**，将位置编码维度拆分为时间 $T$、高度 $H$、宽度 $W$ 三段，统一建模文本、图像与视频。
+- **Qwen2.5-VL（效率与精准时空升级）**：
+  - ViT 内部引入 **Window Attention**（大部分层做局部窗口注意力，仅少数关键层做全局注意力），大幅降低高分辨率图像的 ViT 二次方算力开销；同时将 ViT 内部对齐为 **RMSNorm + SwiGLU**。
+  - 将 M-RoPE 的时间维从相对帧序号升级为**绝对物理时间戳（Dynamic FPS）**，显著增强长视频秒级定位能力。
+- **Qwen3-VL（深层融合与长时空跃升）**：
+  - 提出 **DeepStack 多层级视觉注入**：不再只取 ViT 最后一层输出，而是把 ViT 浅/中/深多层的细粒度特征分别注入 LLM 的多个对应层，大幅提升 OCR、细小目标感知与空间推理。
+  - 升级 **Interleaved M-RoPE**（交错排布 $T/H/W$ 频率分量，避免低频全被某一维占满，强化超长视频外推），并支持 Qwen3 Dense 与 MoE 双底座及显式时间文本对齐。
+
+**2. DeepSeek-V3 核心架构设计（671B 总参 / 37B 激活）**
+- **MLA（Multi-head Latent Attention）**：对 KV 做低秩联合压缩并解耦 RoPE，将 KV Cache 压缩 90%+，同时精度不低于 MHA。
+- **细粒度 DeepSeekMoE + 无辅助损失负载均衡**：采用 1 个共享专家 + 256 个细粒度路由专家（每次激活 8 个），通过为每个专家维护**动态偏置项 $b_i$**（过载降偏置、欠载升偏置，仅影响路由选择不产生额外梯度），彻底消除传统 Auxiliary Loss 与主任务 Loss 的梯度冲突。
+- **MTP（Multi-Token Prediction）**：训练时并行预测未来多个 Token 提升数据密度，推理时可直接作为 Speculative Decoding 草稿头加速生成。
+- **原生 FP8 训练框架**：结合细粒度量化（激活 $1\times 128$ tile-wise、权重 $128\times 128$ block-wise）与高精度 FP32 累加，以极低成本完成 14.8T Token 训练。
+
+**加分项：**
+
+DeepSeek-V3 在 MoE 路由中还设置了 **Node-Limited Routing**（每个 Token 最多发往 4 个节点），从算法层强行裁剪跨机 All-to-All 通信扇出，配合 DualPipe 双向流水线调度把通信几乎完全掩盖在计算之下，是典型的“算法-硬件协同设计（Co-design）”。
+
+> **⚠️ 雷区：**
+> 切忌把 DeepSeek-V3 的无辅助损失负载均衡说成“完全不需要任何均衡约束”——它在序列级仍保留了极小权重（如 $10^{-4}$）的互补均衡项以防单条样本内路由坍缩，核心创新在于把 Batch 级均衡剥离出了反向梯度。
+
+**常见追问**：Qwen3-VL 的 DeepStack 多层级视觉注入在推理框架（如 vLLM）中如何影响 Prefill 阶段显存与 KV Cache 的管理？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a73f6e400000000050314e6)
 
 ---

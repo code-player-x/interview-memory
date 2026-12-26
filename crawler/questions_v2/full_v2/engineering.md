@@ -1,6 +1,6 @@
 # 工程化与 DevOps
 
-> 题目数量：**101** ｜ 渲染时间：自动 ｜ 源：authored/engineering.jsonl
+> 题目数量：**105** ｜ 渲染时间：自动 ｜ 源：authored/engineering.jsonl
 
 ---
 
@@ -3646,5 +3646,212 @@ PostGIS 是 PostgreSQL 的空间数据库扩展，遵循 OGC Simple Features 等
 - 这里 geometry 是平面坐标计算，geography 按球面/椭球计算，适合跨大范围的经纬度距离。
 
 **常见追问**：如何避免「1）把 PostGIS 当成独立数据库或 GIS 软件，其实它是 PostgreSQL 扩展，必须先 CREATE EXTENSION postgis」？ 「2）认为存了经纬度就能做空间查询，忽略 SRID 和坐标系，导致距离单位错误（度 vs 米）」在真实项目中应如何规避？
+
+---
+
+## 102. 构建 Docker 容器镜像时，如何控制和减小镜像体积，避免尺寸膨胀过大？
+
+> 原题 ID：`q6851`
+
+**高频程度**：★★★
+
+**考察点**：Docker 镜像分层存储机制下，通过多阶段构建、精简基础镜像、合并清理层与 .dockerignore 压减镜像体积的工程实践。
+
+**回答框架**：
+
+1) 核心结论：镜像体积由每层增量之和决定，瘦身核心是“只留运行时必需品 + 消除历史层残留”；2) 关键手段：多阶段构建、轻量 Base 镜像、单 RUN 清理缓存、.dockerignore；3) 高阶优化：BuildKit 缓存挂载、分层复用与工具诊断；4) 工程权衡：瘦身与排障便利性。
+
+**参考回答**：
+
+**回答：**
+
+Docker 镜像采用**只读层叠加（UnionFS）**机制，在后续 `RUN` 层中执行 `rm` 删除前一层的文件并不会减小镜像体积，只会写入一个“遮罩（Whiteout）”标记。
+
+因此控制镜像体积的核心原则是：**用多阶段构建彻底剥离编译工具链与源码、选用极简运行时基础镜像、在同一个 `RUN` 指令内完成安装与缓存清理，并通过 `.dockerignore` 阻断无关上下文打入镜像**。
+
+**详细展开：**
+
+1. **多阶段构建（Multi-Stage Build，收益最大）：**
+   - 在 `builder` 阶段使用包含完整 `gcc/go/maven/cuda-devel` 的大镜像编译产物；在最终 `runtime` 阶段仅通过 `COPY --from=builder` 拷贝编译好的二进制或静态产物。对于 Go/C++ 服务，镜像可从 1.5GB 骤降至 20MB~50MB。
+2. **精选极简基础镜像（Base Image）：**
+   - 按需选择 `scratch`（纯静态编译二进制）、`distroless`（Google 出品，仅含 glibc/CA 证书/时区，无 shell，安全性极高）、`alpine`（基于 musl libc，约 5MB）或 `debian-slim`（约 70MB，兼容性最好）。
+   - AI 推理场景下，严禁在线上部署直接使用 `nvidia/cuda:devel`（含 nvcc 与头文件，>5GB），应切换为 `nvidia/cuda:runtime` 或 `base` 镜像。
+3. **同层清理与减少冗余层：**
+   - 将 `apt-get update && apt-get install -y --no-install-recommends ... && rm -rf /var/lib/apt/lists/*` 合并在**同一个 `RUN` 层**中执行，避免包索引缓存残留在中间层。
+   - Python/Node 场景使用 `pip install --no-cache-dir` 或结合 BuildKit 的 **`RUN --mount=type=cache,target=/root/.cache/pip`**，既享受构建缓存加速，又完全不把缓存写入最终镜像层。
+4. **严格配置 `.dockerignore` 与优化层顺序：**
+   - 排除 `.git`、`node_modules`、`__pycache__`、本地日志和模型权重测试文件，避免 `COPY . .` 误打入大体积垃圾文件。
+   - 遵循“**低频变动在下、高频变动在上**”原则（先 `COPY requirements.txt` 安装依赖，再 `COPY` 业务代码），最大化复用公共层，减少集群拉取和存储的总增量体积。
+
+**加分项：**
+
+- 排查镜像膨胀时可使用 **`dive`** 工具逐层透视每条指令新增/修改的文件及空间浪费率（Wasted Space），快速定位是谁不小心把几百 MB 的 `.whl` 或 debug 符号表留在了中间层。
+- C++/Go 二进制可在构建阶段执行 `strip` 剥离调试符号（Go 用 `-ldflags="-s -w"`），或将大体积模型权重通过外部对象存储/PVC/只读镜像卷挂载，而非硬编码进应用镜像。
+
+> **⚠️ 雷区：** ① 生产环境盲目用 `alpine` 跑 Python/C++ 算子库常踩大坑——Alpine 使用 `musl libc` 而非 `glibc`，会导致 PyPI 预编译 `manylinux` wheel 失效、被迫源码编译，甚至出现 DNS 解析和多线程栈溢出（musl 默认线程栈极小）问题，AI/C++ 场景优先选 `debian-slim` 或 `ubuntu`；② 不要在 `RUN` 层里对已存在的大文件执行 `chmod -R` 或 `chown -R`，这会触发 OverlayFS 的 Copy-up 机制，把整份文件完整复制一份到新层，导致镜像体积翻倍！
+
+**常见追问**：在 OverlayFS 下为什么对已有大文件执行 chown/chmod 会导致镜像体积翻倍？BuildKit 中有什么新语法可以避免这种 Copy-up 开销？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b10f102000000000b03a07f)
+
+---
+
+## 103. Docker 容器与传统虚拟机（VM）的核心区别是什么？Kubernetes（K8s）包含哪些核心组件及各自职责？
+
+> 原题 ID：`q6852`
+
+**高频程度**：★★★
+
+**考察点**：Docker 容器（OS 级进程隔离）与虚拟机（硬件级 Hypervisor 虚拟化）的本质差异，以及 K8s 控制面与数据面核心组件职责。
+
+**回答框架**：
+
+1) 核心结论：容器共享宿主机内核做进程级隔离，VM 虚拟整套硬件与独立 OS；2) Docker vs VM 四维对比：架构、启动速度、资源开销与隔离性；3) K8s 控制面五大组件职责；4) K8s 节点侧三大组件与协作闭环。
+
+**参考回答**：
+
+**回答：**
+
+Docker 容器与传统虚拟机（VM）的本质区别在于**虚拟化发生的层级不同**：VM 通过 Hypervisor 在硬件层虚拟出完整物理机并运行独立的 Guest OS 内核，隔离性强但资源重、启动慢；容器则直接复用宿主机 Linux 内核，借助 **Namespace（视图隔离）+ Cgroups（资源配额）+ UnionFS（文件系统隔离）** 实现轻量级进程隔离，具备毫秒/秒级启动和极高部署密度。
+
+而 **Kubernetes（K8s）** 是管理大规模容器集群的编排操作系统，由**控制面（Control Plane）**和**工作节点（Worker Node）**两大平面协同工作。
+
+**详细展开：**
+
+**一、Docker 容器 vs 传统虚拟机核心对比：**
+1. **架构与内核：** VM 运行独立内核（Guest OS），需经过 Hypervisor（KVM/Xen）指令翻译或硬件辅助虚拟化（Intel VT-x）；容器本质上是宿主机上的一个受限普通进程，所有系统调用直接由宿主机内核处理。
+2. **性能与密度：** VM 存在独立 OS 内存占用与虚拟 I/O 损耗，单机通常跑几十台；容器几乎无额外 CPU/内存虚拟化损耗，单机可高密度部署数百甚至上千个实例，启动耗时从分钟级降至亚秒级。
+3. **安全隔离强度：** VM 隔离边界在硬件/Hypervisor 层，极难逃逸；容器共享内核，一旦宿主机内核存在高危提权漏洞可能发生容器逃逸（多租户强隔离场景因此衍生出 Kata Containers / Firecracker 等微虚拟机方案）。
+
+**二、Kubernetes 核心组件及职责：**
+- **控制面（Control Plane）：**
+  1. **`kube-apiserver`：** 集群唯一入口与状态中枢，提供 RESTful API，负责认证鉴权（RBAC）、准入控制（Admission）以及读写 etcd，所有其他组件均只与它通信。
+  2. **`etcd`：** 基于 Raft 的分布式强一致 KV 存储，持久化保存集群的全部声明式期望状态与元数据。
+  3. **`kube-scheduler`：** 监听未绑定节点的 Pod，经由 **过滤（Filter/Predicates）→ 打分（Score/Priorities）→ 绑定（Bind）** 调度管线（含亲和性、污点容忍、GPU 拓扑感知），为 Pod 选择最优宿主机。
+  4. **`kube-controller-manager`：** 运行众多控制循环（Deployment、ReplicaSet、Node、Job 等 Controller），通过 List-Watch 持续比对“期望状态 vs 实际状态”并执行调谐（Reconcile）。
+  5. **`cloud-controller-manager`：** 对接底层云厂商 API，解耦负载均衡（LB）、节点生命周期与云盘挂载。
+- **工作节点（Worker Node）：**
+  1. **`kubelet`：** 节点大管家，监听分配到本机的 PodSpec，通过 **CRI** 调用容器运行时（containerd）启停容器，通过 **CNI** 配网络、**CSI** 挂存储，并执行探针健康检查与状态上报。
+  2. **`kube-proxy`：** 监听 Service 与 EndpointSlice 变更，在宿主机维护 `iptables`、`IPVS` 或由 eBPF（如 Cilium）接管，实现 ClusterIP/NodePort 的四层负载均衡与转发。
+  3. **容器运行时（Container Runtime，如 `containerd`）：** 负责镜像拉取解压以及调用底层 OCI 运行时（`runc`）真正创建并管理容器进程。
+
+**加分项：**
+
+- K8s 组件间采用基于 **List-Watch + Informer 本地缓存 + 边缘/水平触发（Level-Triggered）** 的异步事件驱动架构，而非紧耦合 RPC 同步调用，这使得即便某个 Controller 短暂重启，也能基于 etcd 中的最终期望状态自愈收敛。
+- 在 AI 集群中，容器虽共享内核但 GPU 仍需配合 **NVIDIA Device Plugin / DRA（Dynamic Resource Allocation）** 和拓扑管理器（Topology Manager）保证 NVLink/PCIe 亲和性。
+
+> **⚠️ 雷区：** 切勿把 Docker 等同于“轻量级虚拟机”，容器里并没有独立操作系统内核；另外 K8s 自 1.24 起已彻底移除内置 `dockershim`，现代 K8s 节点直接通过 CRI 对接 `containerd` 或 `CRI-O`，面试时不要再说“kubelet 直接调用 Docker Engine”。
+
+**常见追问**：K8s 为什么要在 1.24 版本移除 dockershim，直接通过 CRI 对接 containerd 后整个容器创建调用链精简了哪几层？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0f9f760000000024003f30)
+
+---
+
+## 104. 容器镜像分层的原理是什么？containerd 在容器运行时架构中起什么作用？
+
+> 原题 ID：`q6853`
+
+**高频程度**：★★★
+
+**考察点**：容器镜像联合挂载（OverlayFS）与写时复制（CoW）原理，以及 containerd 在 K8s CRI 到 OCI 容器生命周期中的承上启下作用。
+
+**回答框架**：
+
+1) 核心结论：镜像分层通过内容寻址的只读层 + 顶层读写层实现复用与 CoW，containerd 是承接 K8s CRI 与底层 OCI 运行时的工业级守护进程；2) 镜像分层与 OverlayFS 视图合并机制；3) containerd 的核心职责与架构分层（CRI -> containerd -> shim -> runc）；4) shim 的关键价值。
+
+**参考回答**：
+
+**回答：**
+
+容器镜像分层基于**联合文件系统（UnionFS，现代 Linux 默认 OverlayFS）**实现：镜像由多层只读层（LowerDir，按内容 SHA256 哈希寻址）堆叠而成，容器启动时仅在最顶部挂载一个极轻量的可写层（UpperDir），通过**写时复制（Copy-on-Write, CoW）**实现多个容器秒级共享底层镜像且互不干扰。
+
+而 **`containerd`** 是 CNCF 毕业的行业标准高层容器运行时，在云原生架构中负责**镜像管理、快照存储、CRI 接口适配及容器全生命周期编排**，向下调用 `runc` 创建隔离进程。
+
+**详细展开：**
+
+**一、容器镜像分层与 OverlayFS 原理：**
+1. **内容寻址与分层复用：** Dockerfile 中每条变更文件系统的指令（`RUN`/`COPY`/`ADD`）生成一个不可变的只读层，并用其内容的 SHA256 Digest 标识。宿主机上多个镜像只要共享相同的底层（如同一个 Ubuntu/CUDA 基础层），磁盘和内存中只存一份，极大节省拉取带宽与磁盘空间。
+2. **OverlayFS 四目录视图合并：**
+   - **`LowerDir`：** 镜像的所有只读层叠加（支持多层）。
+   - **`UpperDir`：** 当前容器专属的读写层，初始为空。
+   - **`MergedDir`：** 合并呈现给容器内部进程的统一根目录视图（`UpperDir` 覆盖 `LowerDir` 同名文件）。
+   - **`WorkDir`：** 内核用于保证原子操作（如 rename）的内部工作目录。
+3. **写时复制（CoW）与删除遮罩（Whiteout）：**
+   - **读文件：** 先查 UpperDir，未命中则逐层向下查 LowerDir。
+   - **改文件：** 若文件在 LowerDir，内核触发 **Copy-up** 将其完整拷贝到 UpperDir 后再修改，原始只读层毫发无损。
+   - **删文件：** 在 UpperDir 创建一个特殊的字符设备文件（0/0 主次设备号，即 Whiteout 文件）遮盖下层文件，使 MergedDir 中“看不见”它。
+
+**二、containerd 在容器运行时架构中的核心作用：**
+完整调用链为：**`kubelet` --(gRPC/CRI)--> `containerd` --> `containerd-shim-runc-v2` --> `runc` (OCI) --> 容器进程**。
+1. **承上（CRI 适配与集群解耦）：** 内置 CRI 插件直接响应 `kubelet` 的 PodSandbox 创建、容器启停、日志与指标采集请求，去掉了早期 `dockershim -> dockerd` 的冗余转发。
+2. **居中（镜像、快照与命名空间管理）：** 负责镜像拉取/解压、基于 Snapshotter 插件管理 OverlayFS 挂载、容器网络/存储准备以及按命名空间（如 `k8s.io`）隔离不同上层调用方。
+3. **启下（通过 `shim` 托管 `runc`）：** `runc` 仅是一次性 CLI 工具，配置好 Namespace/Cgroups 并 `exec` 启动业务进程后即退出；`containerd` 为每个 Pod/容器拉起轻量的 **`containerd-shim`** 进程作为容器的父进程，接管 stdio 流、监听退出码并上报。这使得 **`containerd` 本身升级或重启时，宿主机上所有运行中的容器完全不会中断**。
+
+**加分项：**
+
+- 针对大模型推理镜像动辄 10GB~30GB、拉取耗时长的痛点，业界基于 containerd 的 **Remote Snapshotter** 接口衍生出 **Nydus / eStargz / SOCI** 等按需懒加载（Lazy Pulling）方案，容器无需等待整包下载解压即可秒级启动，仅在缺页访问具体文件块时按需从远端拉取。
+
+> **⚠️ 雷区：** 切勿混淆“高层运行时（containerd / CRI-O）”与“底层 OCI 运行时（runc / kata-runtime / gVisor）”——containerd 本身并不直接执行 `clone()`/`unshare()` 创建容器，而是把 OCI Bundle 交给 `runc` 去落地；另外不要在容器可写层（UpperDir）频繁修改大体积数据库文件，Copy-up 带来的 I/O 放大极严重，应挂载 Volume 绕过 OverlayFS。
+
+**常见追问**：如果 containerd 进程意外崩溃重启，正在运行的业务容器会跟着退出吗？请结合 containerd-shim 的进程树关系解释原因？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 105. Kubernetes 集群中 Pod 之间网络不通时应该如何排查？
+
+> 原题 ID：`q6854`
+
+**高频程度**：★★★
+
+**考察点**：Kubernetes Pod 跨节点/同节点网络不通的分层排障方法论（Pod 状态、DNS/Service、CNI 路由/策略、宿主机内核与抓包定位）。
+
+**回答框架**：
+
+1) 核心结论：按“控制面配置 -> 节点内网络栈 -> 跨节点 CNI 隧道/路由 -> 防火墙与安全策略”自顶向下逐层二分定位；2) 五步标准化排查链路：Pod/IP 确认、DNS/Service 校验、NetworkPolicy/iptables 检查、同节点 vs 跨节点二分、tcpdump 沿链路抓包；3) 典型根因归类；4) 生产排障工具箱。
+
+**参考回答**：
+
+**回答：**
+
+排查 K8s 中 Pod 间网络不通，最忌盲目乱试，应采用**自顶向下 + 分段二分**的方法论：先区分是**域名/Service 解析失败**还是 **Pod IP 直连不通**，再区分是**同节点不通**还是**跨节点不通**，最后沿着数据包转发路径（`Pod eth0 -> veth -> 宿主机协议栈/网桥/路由 -> CNI 隧道/物理网卡 -> 对端节点`）用 `tcpdump` 逐跳抓包，精准锁定丢包点。
+
+**详细展开：**
+
+**第一步：确认基础状态与服务监听（排除应用自身问题）**
+- 检查源/目标 Pod 是否 `Running` 且 `Ready`，查看 `kubectl get pod -o wide` 确认 Pod IP 与所在 Node。
+- 进入目标 Pod（或使用 `kubectl debug` 挂载临时排障容器，解决 distroless 无工具问题），用 `ss -tlnp` 确认进程是否监听在 `0.0.0.0:port`（而非 `127.0.0.1`），先在目标 Pod 内 `curl localhost:port` 验证服务本身健康。
+
+**第二步：剥离 DNS 与 Service 转发干扰（二分关键点）**
+- 在源 Pod 内直接访问**目标 Pod IP:Port**。
+  - 若 **Pod IP 通、Service/域名不通**：重点排查 CoreDNS 状态、`/etc/resolv.conf`（如 `ndots:5` 导致的解析超时）、`kubectl get endpoints/endpointslice` 是否为空（常见原因：Service `selector` 标签不匹配或目标 Pod Readiness 探针失败被摘除）、以及 `kube-proxy` 的 `iptables`/`IPVS` 规则是否正确生成。
+  - 若 **Pod IP 直接不通**：问题下沉至底层 CNI 网络或安全策略。
+
+**第三步：同节点 vs 跨节点二分定位**
+- **同节点 Pod 不通：** 重点查宿主机 `veth pair` 与网桥（如 `cni0`）状态、宿主机内核参数 `net.ipv4.ip_forward=1` 与 `net.bridge.bridge-nf-call-iptables=1`、以及本机 `NetworkPolicy` 规则。
+- **跨节点 Pod 不通（最常见）：**
+  1. 检查宿主机间物理连通性与云安全组/宿主机防火墙（`firewalld`/`iptables`）是否放行了 CNI 所需端口：如 Flannel VXLAN（UDP 8472）、Calico BGP（TCP 179）或 IPIP（IP 协议号 4）。
+  2. 检查宿主机路由表（`ip route`）中是否存在指向目标 Pod CIDR 的正确下一跳，以及 CNI DaemonSet Pod（如 `calico-node`、`cilium`）日志是否报 IPAM 枯竭或 BGP Peer 未建立。
+  3. 检查 **MTU 不匹配**：Overlay 网络（VXLAN/IPIP）封装会增加 20~50 字节包头，若 Pod 网卡 MTU 未相应调小（如 1450），会出现“小包 `ping` 通、大包 HTTP/TLS 握手卡死”的经典现象。
+
+**第四步：安全策略与 conntrack 检查**
+- 执行 `kubectl get networkpolicy -A` 检查是否存在默认拒绝（Default Deny）策略拦截了 Ingress/Egress。
+- 排查宿主机 `dmesg` 是否出现 **`nf_conntrack: table full, dropping packet`**（高并发短连接打满连接跟踪表导致随机丢包）。
+
+**第五步：沿链路 `tcpdump` 抓包一锤定音**
+- 按序在“源节点 `veth` -> 源节点物理网卡（如 `eth0`/`vxlan.calico`）-> 目标节点物理网卡 -> 目标节点 `veth`”抓包，看到哪一跳“有进无出”即可 100% 锁定故障模块。
+
+**加分项：**
+
+- 若集群使用 **Cilium（eBPF）**，传统 `iptables` 排查不再适用，应直接使用 **`hubble observe --pod <name> --verdict DROPPED`** 或 `cilium monitor --type drop`，能直接打印出精确的丢包原因码（如 Policy Denied、CT Map Full、Fib Lookup Failed）。
+- 对 `ping` 通但 TCP 不通的场景，还要关注宿主机 **反向路径过滤（`rp_filter`）** 在非对称路由下误丢包的问题。
+
+> **⚠️ 雷区：** 排障时不要只用 `ping` 判断通不通——很多云环境和 NetworkPolicy 默认禁 ICMP，或者存在 MTU 黑洞导致小包 `ping` 通但大包业务超时，必须结合 `nc -zv` / `curl` 以及 `ping -M do -s 1472` 验证实际端口与 MTU；同时不要在生产节点随意 `iptables -F` 清空规则，那会瞬间摧毁整机所有 K8s Service 转发。
+
+**常见追问**：如果排查发现“小包 ping 和简单健康检查都能通，但只要发起 TLS 握手或传输超过 1.5KB 的 JSON 就会超时卡死”，如何确认并修复 MTU 与 Path MTU Discovery 问题？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
 
 ---

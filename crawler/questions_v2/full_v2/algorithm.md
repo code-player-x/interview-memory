@@ -1,6 +1,6 @@
 # 算法与数据结构
 
-> 题目数量：**31** ｜ 渲染时间：自动 ｜ 源：authored/algorithm.jsonl
+> 题目数量：**67** ｜ 渲染时间：自动 ｜ 源：authored/algorithm.jsonl
 
 ---
 
@@ -1004,5 +1004,2953 @@ if (b&(1<<bitIndex1)) != 0 {
 通过分块排序和多路归并，可以在有限内存下对大规模数据进行排序。这种方法的核心思想是\*\*分而治之\*\*，将大问题分解为小问题，逐步解决。
 
 **常见追问**：为什么多路归并的路数不能无限增大？如果 URL 有大量重复，排序前先去重有什么收益？
+
+---
+
+## 32. 手撕代码：设计并实现带过期时间（TTL）的 LRU KV 缓存（支持 get/put 与时间戳过期检查，容量满时优先清理过期条目再按 LRU 淘汰，要求均摊时间复杂度 O(1) 或 O(log N)）？
+
+> 原题 ID：`q6793`
+
+**高频程度**：★★★★
+
+**考察点**：带 TTL 过期机制的 LRU 缓存数据结构设计（哈希表 + 双向链表 + 最小堆/定时队列），以及不同 TTL 策略下的 O(1) 与 O(log N) 复杂度权衡。
+
+**回答框架**：
+
+1) 核心结论：统一 TTL 时用“哈希表+双向链表（LRU）+双端队列（按写入/过期单调递增）”可实现严格 O(1)；非统一 TTL 时用“哈希表+双向链表+最小堆（惰性删除）”实现均摊 O(log N)；2) 核心语义：明确命中不延 TTL、更新重置 TTL、淘汰时先清过期再 LRU；3) 完整代码实现：给出边界完备的通用版与统一 TTL 优化思路；4) 复杂度与工程扩展：分析均摊复杂度与分片锁/Prefix Cache 落地。
+
+**参考回答**：
+
+**回答：**
+
+实现带 TTL 的 LRU KV 缓存，关键在于把**“访问热度序（LRU）”**和**“过期时间序（TTL）”**解耦维护：若所有条目共享**统一 TTL**，新写入/更新的过期时间天然单调递增，只需在标准 LRU（哈希表 + 双向链表）外挂一个 FIFO 过期双向链表即可做到**严格 $O(1)$**；若允许**任意自定义 TTL**，则引入**最小堆（Min-Heap）配合版本号惰性删除**，可在容量满时高效优先淘汰过期项，达到**均摊 $O(\log N)$**。
+
+**详细展开：**
+
+1. **核心语义与数据结构设计（通用任意 TTL 版，兼容统一 TTL）：**
+   - **哈希表 `map[key] -> Node`**：$O(1)$ 定位节点，节点保存 `key, val, expire_at, version` 及 LRU 双向链表指针。
+   - **LRU 双向链表**：维护访问顺序，头部为最近使用（MRU），尾部为最久未使用（LRU）。
+   - **最小堆 `min_heap`**：存储 `(expire_at, version, key)`，堆顶始终是最早过期的候选条目。更新同一 key 时递增 `version` 并压入新记录，旧记录在弹出时通过比对 `version` 惰性丢弃，避免在堆中 $O(N)$ 查找删除。
+   - **关键规则**：`get(key, now)` 若过期则删除并返回空，未过期则移至 LRU 头部且**不延长 TTL**；`put(key, val, now, ttl)` 先清理已过期堆顶（不占有效容量），更新则重置 `expire_at` 与 `version`，若仍满则淘汰 LRU 尾部。
+
+2. **完整可运行 Python 实现（通用版，均摊 $O(\log N)$）：**
+
+```python
+import heapq
+
+class Node:
+    __slots__ = ("key", "val", "expire_at", "ver", "prev", "next")
+    def __init__(self, key=None, val=None, expire_at=0, ver=0):
+        self.key, self.val = key, val
+        self.expire_at, self.ver = expire_at, ver
+        self.prev = self.next = None
+
+class TTLLRUCache:
+    def __init__(self, capacity: int, default_ttl: int = 60):
+        self.cap = capacity
+        self.default_ttl = default_ttl
+        self.map = {}          # key -> Node
+        self.heap = []         # (expire_at, ver, key)
+        self.head, self.tail = Node(), Node()
+        self.head.next, self.tail.prev = self.tail, self.head
+
+    def _remove(self, node: Node) -> None:
+        node.prev.next = node.next
+        node.next.prev = node.prev
+
+    def _add_front(self, node: Node) -> None:
+        node.prev, node.next = self.head, self.head.next
+        self.head.next.prev = node
+        self.head.next = node
+
+    def _evict_expired(self, now: int) -> None:
+        # 清理所有已过期及失效版本条目，确保过期项不挤占有效容量
+        while self.heap:
+            exp, ver, key = self.heap[0]
+            node = self.map.get(key)
+            if node is None or node.ver != ver:
+                heapq.heappop(self.heap)  # 惰性删除失效记录
+                continue
+            if exp <= now:
+                heapq.heappop(self.heap)
+                self._remove(node)
+                del self.map[key]
+            else:
+                break
+
+    def get(self, key, now: int):
+        node = self.map.get(key)
+        if node is None:
+            return None
+        if node.expire_at <= now:
+            self._remove(node)
+            del self.map[key]
+            return None
+        # 命中不延长 TTL，仅刷新 LRU 位置
+        self._remove(node)
+        self._add_front(node)
+        return node.val
+
+    def put(self, key, val, now: int, ttl: int = None) -> None:
+        if self.cap <= 0:
+            return
+        ttl = self.default_ttl if ttl is None else ttl
+        if ttl <= 0:
+            if key in self.map:
+                self._remove(self.map.pop(key))
+            return
+        self._evict_expired(now)
+        exp = now + ttl
+        if key in self.map:
+            node = self.map[key]
+            node.val = val
+            node.expire_at = exp
+            node.ver += 1
+            self._remove(node)
+            self._add_front(node)
+            heapq.heappush(self.heap, (exp, node.ver, key))
+        else:
+            if len(self.map) >= self.cap:
+                lru = self.tail.prev
+                self._remove(lru)
+                del self.map[lru.key]
+            node = Node(key, val, exp, 1)
+            self.map[key] = node
+            self._add_front(node)
+            heapq.heappush(self.heap, (exp, 1, key))
+```
+
+3. **复杂度分析：**
+   - **通用版（最小堆）**：每条记录最多入堆一次、出堆一次，`get` 为严格 $O(1)$，`put` 均摊 $O(\log N)$；若频繁覆盖同一个 key 导致堆膨胀，可在 `len(heap) > 2 * cap` 时重建堆，保证空间严格 $O(N)$。
+   - **统一 TTL 特化版（严格 $O(1)$）**：由于所有条目 `expire_at = now + T` 单调非减，只需把最小堆换成**第二条双向链表（按写入时间排序）**，写入/更新时移到该链表头，淘汰时直接检查其尾部是否过期，全部操作均为严格 $O(1)$，且无堆膨胀问题。
+
+**加分项：**
+
+- **LLM Prefix Cache 场景适配**：在 vLLM/SGLang 的 KV Cache 淘汰中，除 TTL/LRU 外还需维护引用计数（`ref_count > 0` 表示正在被活跃请求使用，绝对不可淘汰），且多线程高并发下通常采用 **Segmented LRU（分片锁，如 64 个分片）** 降低锁竞争。
+- **时间轮（Timing Wheel）优化**：当键数量达百万级且 TTL 离散度有限时，用分层时间轮替代最小堆可将过期清理复杂度进一步降为 $O(1)$。
+
+> **⚠️ 雷区：**
+> 1）忘记处理“同一 key 重复 `put` 更新 TTL 后，旧的过期记录仍留在堆里”，若不加 `version` 校验，旧堆顶到期时会误删已经续期的新数据；2）`put` 触发容量满时只清一个过期项或直接按 LRU 淘汰，导致大量已过期数据霸占有效配额。
+
+**常见追问**：在多线程高并发环境下改造这个 TTLLRUCache 时，为什么即使 `get` 操作也不能简单用读写锁（Read-Write Lock）的读锁来保护？应该如何优化锁粒度？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)；[小红书面经原帖2](https://www.xiaohongshu.com/explore/6ad5a506000000000c00c9e3)；[小红书面经原帖3](https://www.xiaohongshu.com/explore/6a4253f3000000002100a8d2)
+
+---
+
+## 33. 手撕算法：求无序数组中的第 K 个最大元素（Top-K / 快速选择 QuickSelect），并分析快速选择期望时间复杂度为何为 O(n)？
+
+> 原题 ID：`q6794`
+
+**高频程度**：★★★★
+
+**考察点**：快速选择（QuickSelect）的三路划分实现、防退化随机化策略以及期望 O(n) 时间复杂度的数学期望推导。
+
+**回答框架**：
+
+1) 核心结论：QuickSelect 利用快排单边递归特性将 O(n log n) 降至期望 O(n)，空间 O(1)（迭代版）；2) 完整代码实现：采用随机 Pivot + 三路划分（Dutch National Flag），完美规避大量重复元素导致的 O(n^2) 退化；3) 数学证明：用等比级数与主定理直观推导期望比较次数为线性；4) 工程对比：对比大小顶堆（流式/海量数据）与 BFPRT（最坏 O(n)）。
+
+**参考回答**：
+
+**回答：**
+
+求无序数组第 $K$ 大元素，标准最优解法是**随机化三路划分快速选择（QuickSelect）**：每次随机选取 Pivot 将数组划分为大于、等于、小于三区，只进入包含目标下标的那一侧继续查找，从而将快排的 $O(n \log n)$ 降至**期望时间复杂度 $O(n)$、迭代空间复杂度 $O(1)$**。
+
+**详细展开：**
+
+1. **完整可运行 Python 实现（随机 Pivot + 三路划分，迭代无递归栈开销）：**
+
+```python
+import random
+from typing import List
+
+def find_kth_largest(nums: List[int], k: int) -> int:
+    if not nums or k < 1 or k > len(nums):
+        raise ValueError("Invalid k")
+    # 第 k 大等价于升序后的目标下标 target = n - k
+    target = len(nums) - k
+    left, right = 0, len(nums) - 1
+
+    while left <= right:
+        pivot = nums[random.randint(left, right)]
+        # 三路划分: [left..lt-1] < pivot, [lt..gt] == pivot, [gt+1..right] > pivot
+        lt, i, gt = left, left, right
+        while i <= gt:
+            if nums[i] < pivot:
+                nums[lt], nums[i] = nums[i], nums[lt]
+                lt += 1
+                i += 1
+            elif nums[i] > pivot:
+                nums[i], nums[gt] = nums[gt], nums[i]
+                gt -= 1
+            else:
+                i += 1
+
+        if target < lt:
+            right = lt - 1
+        elif target > gt:
+            left = gt + 1
+        else:
+            return pivot
+    return nums[target]
+```
+
+2. **为什么期望时间复杂度是 $O(n)$（严密直观推导）：**
+   - **与快排的本质区别**：快排每轮划分后要递归处理**左右两半**，递推式为 $T(n) = 2T(n/2) + O(n) = O(n \log n)$；而 QuickSelect 每轮只进入**单侧子区间**。
+   - **等比级数直觉**：若每次随机 Pivot 恰好中分数组，总扫描元素数为：
+     $$n + \frac{n}{2} + \frac{n}{4} + \frac{n}{8} + \dots = 2n = O(n)$$
+   - **严格概率期望证明**：随机选 Pivot 有 $1/2$ 的概率落在数组中间的 $[25\%, 75\%]$ 区间内（称为“好划分”）。一旦命中好划分，剩余区间规模至少缩减为原来的 $\frac{3}{4}$。由几何分布可知，平均只需尝试 $2$ 次随机划分即可获得一次好划分（期间至多花费 $2n$ 扫描代价）。因此总期望代价满足：
+     $$E[T(n)] \le 2n + E\left[T\left(\frac{3}{4}n\right)\right] \implies E[T(n)] \le 2n \sum_{i=0}^{\infty} \left(\frac{3}{4}\right)^i = 8n = O(n)$$
+
+3. **复杂度与方案对比：**
+   - **三路 QuickSelect**：期望时间 $O(n)$，最坏 $O(n^2)$（随机化后概率极低），原地空间 $O(1)$；适合内存装得下且允许修改原数组的静态 Top-K。
+   - **大小为 $K$ 的小顶堆**：时间 $O(n \log K)$，空间 $O(K)$；当 $K \ll n$ 或数据是**无法全量载入内存的流式数据**时，小顶堆绝对占优。
+
+**加分项：**
+
+- **为什么一定要写三路划分而不是普通双路 Lomuto 划分**：LeetCode 和大厂测试用例常构造“10 万个全相同元素”的极端数组，普通 Lomuto 划分即使随机选 Pivot 也会每次只缩减 1 个元素，直接退化到 $O(n^2)$ 超时；三路划分遇到全等数组一轮直接 $O(n)$ 命中返回。
+- **最坏 $O(n)$ 的工程方案（IntroSelect）**：C++ STL 的 `std::nth_element` 底层采用 IntroSelect，默认跑 QuickSelect，当递归深度超过 $2 \log n$ 时自动切换为中位数的中位数（BFPRT）或堆选择，兼具快选的常数优势与最坏 $O(n)$ 保障。
+
+> **⚠️ 雷区：**
+> 1）手写划分时固定选 `nums[left]` 或 `nums[right]` 做 Pivot，遇到有序或逆序数组必退化为 $O(n^2)$；2）混淆“第 $K$ 大”与“第 $K$ 小”的下标换算（升序下第 $K$ 大是 `n - k`）。
+
+**常见追问**：在 GPU（CUDA/Triton）上实现大规模词表（如 128K Logits）的 Top-K 采样时，为什么不能直接照搬 CPU 的 QuickSelect，工程上通常采用什么并行算法？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6afec21a00000000230111b7)；[小红书面经原帖2](https://www.xiaohongshu.com/explore/6aaf4f930000000029018309)
+
+---
+
+## 34. 手撕算法：实现三数之和（3Sum，找出数组中所有和为 0 且不重复的三元组），并分析如何对三数之和进行多核并行化与输入数据切分？
+
+> 原题 ID：`q6795`
+
+**高频程度**：★★★★
+
+**考察点**：三数之和（3Sum）排序+双指针去重实现，以及面向多核 CPU 的外层循环任务切分、负载均衡（动态调度）与无锁结果归并。
+
+**回答框架**：
+
+1) 核心结论：串行版采用“排序 + 固定 i + 双指针 + 三处去重”做到 O(n^2) 时间与 O(1) 额外空间；多核并行核心在于“并行排序 + 外层 i 动态/交错切分 + 线程局部缓存无锁汇总”；2) 串行代码实现：完整边界与去重剪枝；3) 多核并行与数据切分：剖析三角形工作量分布导致的静态切分负载不均问题，给出 Cyclic/Dynamic 切分方案；4) 工程优化：缓存局部性与去重正确性。
+
+**参考回答**：
+
+**回答：**
+
+三数之和（3Sum）的串行最优解法是**排序 + 固定首元素 + 双指针夹逼**，时间复杂度 $O(n^2)$；将其多核并行化时，由于外层下标 $i$ 对应的内层双指针扫描长度是递减的**三角形负载**（$n-1-i$），切忌按连续块均分 $i$，而应采用**并行排序 + 外层下标动态调度（或交错步长切分）+ 线程局部缓冲区（Thread-local Buffer）无锁归并**。
+
+**详细展开：**
+
+1. **完整可运行 C++ 实现（含剪枝与严格去重）：**
+
+```cpp
+#include <algorithm>
+#include <vector>
+
+std::vector<std::vector<int>> threeSum(std::vector<int>& nums) {
+    std::vector<std::vector<int>> res;
+    const int n = static_cast<int>(nums.size());
+    if (n < 3) return res;
+    std::sort(nums.begin(), nums.end());
+
+    for (int i = 0; i < n - 2; ++i) {
+        if (nums[i] > 0) break;                     // 剪枝1：最小数已大于0，无解
+        if (i > 0 && nums[i] == nums[i - 1]) continue; // 外层去重
+        // 剪枝2：极值边界快速跳过
+        if ((long long)nums[i] + nums[i + 1] + nums[i + 2] > 0) break;
+        if ((long long)nums[i] + nums[n - 2] + nums[n - 1] < 0) continue;
+
+        int l = i + 1, r = n - 1;
+        while (l < r) {
+            long long sum = (long long)nums[i] + nums[l] + nums[r];
+            if (sum < 0) {
+                ++l;
+            } else if (sum > 0) {
+                --r;
+            } else {
+                res.push_back({nums[i], nums[l], nums[r]});
+                while (l < r && nums[l] == nums[l + 1]) ++l; // 左指针去重
+                while (l < r && nums[r] == nums[r - 1]) --r; // 右指针去重
+                ++l;
+                --r;
+            }
+        }
+    }
+    return res;
+}
+```
+- **复杂度**：排序 $O(n \log n)$，双指针总计 $O(n^2)$，总时间 $O(n^2)$；除排序栈空间 $O(\log n)$ 与返回值外，额外空间 $O(1)$。
+
+2. **多核并行化与输入数据切分设计：**
+   - **步骤 1（并行排序）**：先用多核归并排序或 `std::sort(std::execution::par, ...)` 完成全局排序，耗时仅 $O(\frac{n \log n}{P})$，随后只读共享排序后的数组（无数据竞争，且高度缓存友好）。
+   - **步骤 2（外层 $i$ 去重与任务切分——核心难点）**：
+     - 先收集所有不重复的有效首元素下标集合 $I = \{i \mid nums[i] \le 0 \text{ 且 } (i=0 \text{ 或 } nums[i] \ne nums[i-1])\}$。每个 $i \in I$ 之间**完全独立、天然无重复三元组**，无需跨线程去重。
+     - **为什么不能按块均分（Block Partition）**：对于索引 $i$，内层双指针工作量正比于 $n - i$。若 4 个线程直接均分 $[0, n/4), [n/4, n/2), \dots$，线程 0 承担了近 44% 的计算量，而线程 3 几乎瞬间完工，严重负载不均。
+     - **正确切分策略**：
+       1. **静态均衡切分**：采用**循环交错切分（Cyclic：`i % P == tid`）**或**首尾配对切分（Paired：`i` 与 `m-1-i` 分给同一线程）**，使每核总扫描量严格相等；
+       2. **动态调度（推荐，如 OpenMP `#pragma omp parallel for schedule(guided)`）**：因为剪枝与大量重复值会导致不同 $i$ 的真实耗时波动，采用 Guided/Dynamic 工作窃取（Work-Stealing）能兼顾低调度开销与极致负载均衡。
+   - **步骤 3（无锁归并）**：每个线程将命中的三元组写入各自的 `thread_local vector`（注意按 Cache Line 64B 对齐避免 False Sharing），全部结束后主线程按序合并，彻底消除全局互斥锁竞争。
+
+**加分项：**
+
+- **防整型溢出**：工业级 C++ 实现中三个 `int` 相加可能超出 `INT_MAX/INT_MIN`（如 `INT_MAX + INT_MAX`），必须转为 `int64_t / long long` 求和。
+- **分布式/超大数组扩展**：若 $n$ 极大无法单机装下，可按值域分桶（Bucket）结合 MapReduce 思想，在单机多核内则优先保持只读共享连续数组以最大化 L1/L2 Cache 顺序预取命中率。
+
+> **⚠️ 雷区：**
+> 1）把原始未排序数组直接切分成 $P$ 段交给各线程独立跑 3Sum，会漏掉跨段组合的三元组，思路完全错误；2）并行写入共享 `res` 时每次 `push_back` 都加全局 `std::mutex`，锁竞争开销会直接吃掉多核加速比。
+
+**常见追问**：在 OpenMP 或 C++ 线程池实现 3Sum 并行化时，静态 Cyclic 切分、Dynamic 切分和 Guided 切分分别在什么数据分布下性能最好？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6ad1a7110000000015005af0)；[小红书面经原帖2](https://www.xiaohongshu.com/explore/6a8d97d3000000002c03c045)
+
+---
+
+## 35. 手撕算法：爬楼梯问题（有 N 级台阶，每次可走 1 级或 2 级，求到达第 N 级的不同走法数，给出递推关系、边界条件及递归/动态规划实现）？
+
+> 原题 ID：`q6796`
+
+**高频程度**：★★★★
+
+**考察点**：爬楼梯问题的最优子结构与递推公式推导、边界条件定义、记忆化递归与 O(1) 空间动态规划优化。
+
+**回答框架**：
+
+1) 核心结论：到达第 N 级只能从第 N-1 级跨 1 步或第 N-2 级跨 2 步，满足斐波那契递推 f(n)=f(n-1)+f(n-2)；2) 边界与递推：明确 f(0)=1、f(1)=1、f(2)=2 的组合意义；3) 代码实现：给出记忆化递归与滚动变量 DP 两种写法；4) 复杂度进阶：从指数递归到 O(n) DP 再到 O(log n) 矩阵快速幂。
+
+**参考回答**：
+
+**回答：**
+
+爬楼梯问题是经典的线性动态规划入门题。由于最后一步只能走 1 级或 2 级，到达第 $n$ 级的总走法数等于到达第 $n-1$ 级与第 $n-2$ 级的走法数之和，即递推关系 $f(n) = f(n-1) + f(n-2)$；通过记忆化递归可将朴素递归的 $O(2^n)$ 降至 $O(n)$，而迭代滚动变量 DP 可进一步将空间复杂度压至 $O(1)$。
+
+**详细展开：**
+
+1. **递推关系与边界条件：**
+   - **状态定义**：设 $f(n)$ 为从第 $0$ 级（地面）到达第 $n$ 级台阶的不同走法数。
+   - **递推公式**：最后一步跨 1 级对应 $f(n-1)$ 种，最后一步跨 2 级对应 $f(n-2)$ 种，两者互斥且完备，故 $f(n) = f(n-1) + f(n-2)$（$n \ge 2$）。
+   - **边界条件**：$f(0) = 1$（原地不动算 1 种合法方案，保证 $f(2) = f(1) + f(0) = 2$ 自洽），$f(1) = 1$；对于 $n < 0$ 返回 $0$。
+
+2. **完整可运行 Python 实现（记忆化递归 + 滚动 DP）：**
+
+```python
+from functools import lru_cache
+
+# 方法一：记忆化递归（避免 O(2^n) 重复子问题计算）
+def climb_stairs_recursive(n: int) -> int:
+    if n < 0:
+        return 0
+    @lru_cache(maxsize=None)
+    def dfs(k: int) -> int:
+        if k <= 1:
+            return 1
+        return dfs(k - 1) + dfs(k - 2)
+    return dfs(n)
+
+# 方法二：空间优化动态规划（工业/面试推荐）
+def climb_stairs_dp(n: int) -> int:
+    if n < 0:
+        return 0
+    if n <= 1:
+        return 1
+    prev2, prev1 = 1, 1  # 分别对应 f(0), f(1)
+    for _ in range(2, n + 1):
+        prev2, prev1 = prev1, prev2 + prev1
+    return prev1
+```
+
+3. **时间与空间复杂度分析：**
+   - **朴素递归**：存在大量重叠子问题，递归树节点数呈指数级，时间 $O(2^n)$，栈空间 $O(n)$，当 $n \ge 40$ 即明显卡顿。
+   - **记忆化递归**：每个状态 $0 \dots n$ 仅计算一次，时间 $O(n)$，递归栈与缓存空间 $O(n)$（注意 Python 默认递归深度约 1000，$n$ 过大时需改迭代）。
+   - **滚动变量 DP**：仅维护前两个状态，时间 $O(n)$，空间 $O(1)$。
+
+**加分项：**
+
+- **超大 $N$ 的 $O(\log n)$ 解法（矩阵快速幂）**：将递推写成矩阵形式 $\begin{bmatrix} f(n) \\ f(n-1) \end{bmatrix} = \begin{bmatrix} 1 & 1 \\ 1 & 0 \end{bmatrix}^{n-1} \begin{bmatrix} f(1) \\ f(0) \end{bmatrix}$，配合二分快速幂可在 $O(\log n)$ 时间算出 $n = 10^{18}$ 模 $10^9+7$ 的结果。
+- **通用化变体**：若每次可走 $1 \sim m$ 级，则 $f(n) = \sum_{k=1}^{m} f(n-k)$，利用滑动窗口前缀和（`f(n) = 2*f(n-1) - f(n-m-1)`）仍可保持 $O(n)$ 时间而非 $O(nm)$。
+
+> **⚠️ 雷区：**
+> 1）直接交一份不带记忆化的纯递归代码，面试官追问 $n=50$ 时直接超时；2）在 C++/Java 中忘记 `int` 溢出（$n=46$ 即超出 32 位有符号整数上限，$n=92$ 超出 64 位上限，需使用 `uint64_t` 或按题意取模）。
+
+**常见追问**：如果限制“不能连续两次都走 2 级台阶”，状态定义和递推方程应该如何改造？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a8184c70000000006006453)；[小红书面经原帖2](https://www.xiaohongshu.com/explore/6a40e01700000000080316f6)
+
+---
+
+## 36. 手撕代码：实现一个带过期时间淘汰机制的缓存（TTLCache）？
+
+> 原题 ID：`q6797`
+
+**高频程度**：★★★
+
+**考察点**：支持按 TTL 过期淘汰的内存缓存（TTLCache）核心架构，涵盖惰性删除、定时/容量主动清理、最小堆版本号校验与线程安全控制。
+
+**回答框架**：
+
+1) 核心结论：工业级 TTLCache 通常结合“哈希表 + 最小堆（带版本号惰性清理）”与“访问时惰性检查 + 写入/后台定期主动清理”；2) 数据结构与语义：解析过期判定、更新续期与容量上限保护；3) 完整代码实现：给出带容量约束、线程安全与堆压缩的 TTLCache；4) 复杂度与工程落地：对比 Redis 抽样过期与分层时间轮。
+
+**参考回答**：
+
+**回答：**
+
+设计一个生产可用的带过期时间淘汰机制的 `TTLCache`，核心要同时解决**“读到过期数据时准确屏蔽”**与**“长期未被访问的过期数据不能造成内存泄漏”**两大问题。标准工程实现是**哈希表 + 最小堆（按过期时间排序，配合版本号惰性去重）**，并在读取时做**惰性删除**、在写入或后台线程做**主动清理**。
+
+**详细展开：**
+
+1. **核心机制设计：**
+   - **数据结构**：`store` 哈希表存 `key -> (value, expire_at, version)` 保证 $O(1)$ 查询；`min_heap` 存 `(expire_at, version, key)` 用于快速定位最早过期的键。
+   - **惰性删除（Lazy Expiration）**：`get(key)` 时检查 `now >= expire_at`，若过期则立即从 `store` 移除并返回空，开销 $O(1)$。
+   - **主动清理（Active Expiration）**：仅靠惰性删除会导致“冷键过期后永远占着内存”，因此在 `put`（或定时后台任务）中循环弹出堆顶所有 `expire_at <= now` 的条目；若版本号与 `store` 不匹配则直接丢弃（解决同一 key 多次更新导致的堆中旧记录残留）。
+   - **堆膨胀保护**：若高频覆盖同一个 key，堆中会堆积失效记录，当 `len(heap) > 2 * len(store) + 64` 时触发一次 $O(N)$ 堆重建（Compaction），保证空间严格有界。
+
+2. **完整可运行 Python 实现（线程安全 + 容量保护 + 堆压缩）：**
+
+```python
+import heapq
+import threading
+import time
+from typing import Any, Optional
+
+class TTLCache:
+    def __init__(self, max_size: int = 1024, default_ttl: float = 60.0):
+        self.max_size = max_size
+        self.default_ttl = default_ttl
+        self._store = {}       # key -> (val, expire_at, ver)
+        self._heap = []        # (expire_at, ver, key)
+        self._lock = threading.RLock()
+
+    def _purge_expired(self, now: float) -> None:
+        while self._heap:
+            exp, ver, key = self._heap[0]
+            entry = self._store.get(key)
+            if entry is None or entry[2] != ver:
+                heapq.heappop(self._heap)
+                continue
+            if exp <= now:
+                heapq.heappop(self._heap)
+                del self._store[key]
+            else:
+                break
+        # 防止高频更新同一 key 导致堆无限膨胀
+        if len(self._heap) > max(64, len(self._store) * 2):
+            self._heap = [(e[1], e[2], k) for k, e in self._store.items()]
+            heapq.heapify(self._heap)
+
+    def get(self, key: Any, now: Optional[float] = None) -> Any:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            val, exp, _ = entry
+            if exp <= now:
+                del self._store[key]
+                return None
+            return val
+
+    def put(self, key: Any, val: Any, ttl: Optional[float] = None, now: Optional[float] = None) -> None:
+        now = time.monotonic() if now is None else now
+        ttl = self.default_ttl if ttl is None else ttl
+        with self._lock:
+            self._purge_expired(now)
+            if ttl <= 0:
+                self._store.pop(key, None)
+                return
+            old = self._store.get(key)
+            ver = (old[2] + 1) if old is not None else 1
+            if old is None and len(self._store) >= self.max_size:
+                # 容量满且无过期项：淘汰最早即将过期的键（可按需替换为 LRU）
+                while self._heap:
+                    _, ev_ver, ev_key = heapq.heappop(self._heap)
+                    ev_entry = self._store.get(ev_key)
+                    if ev_entry is not None and ev_entry[2] == ev_ver:
+                        del self._store[ev_key]
+                        break
+            exp = now + ttl
+            self._store[key] = (val, exp, ver)
+            heapq.heappush(self._heap, (exp, ver, key))
+```
+
+3. **复杂度分析：**
+   - `get`：严格 $O(1)$。
+   - `put`：入堆与均摊过期清理为 $O(\log N)$；堆压缩均摊每次操作 $O(1)$。
+   - 空间复杂度：借助定期压缩，严格控制在 $O(N)$。
+
+**加分项：**
+
+- **必须使用单调时钟（`time.monotonic()` / `std::chrono::steady_clock`）**：绝不能用墙上时钟（`time.time()`），否则 NTP 时钟回拨会导致缓存条目永久不过期或瞬间大面积雪崩。
+- **超大并发的 Redis 式抽样淘汰**：当缓存达千万级 Key 时，维护全局最小堆锁竞争大；可借鉴 Redis 做法——每次定时随机抽样 20 个带 TTL 的键删除其中已过期者，若过期比例超 25% 则继续抽样，做到 $O(1)$ 无堆维护开销。
+
+> **⚠️ 雷区：**
+> 1）只写“读时检查过期”而没有主动清理机制，线上跑几天冷数据就会把内存撑爆 OOM；2）使用系统墙上时间（Wall Clock）计算 `expire_at`，遇到宿主机时间跳变直接引发缓存雪崩。
+
+**常见追问**：如果大量热点 Key 设置了相同的 TTL 并在同一秒集中过期，引发缓存雪崩（Cache Avalanche）打垮后端存储，工程上应如何防患于未然？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b28903f000000002a00de52)
+
+---
+
+## 37. 手撕编程：如何用 C++ 实现确定性逆向保序映射函数 std::vector<uint8_t> f(const std::vector<uint8_t>& input)（输入长度任意、元素范围 0~255），使得对任意两个字典序满足 a < b 的数组必有 f(a) > f(b)？
+
+> 原题 ID：`q6798`
+
+**高频程度**：★★★
+
+**考察点**：变长字节序列的逆向保序编码（Order-Reversing Encoding），核心在于处理“短串是长串前缀”时按位取反仍破坏逆序的陷阱。
+
+**回答框架**：
+
+1) 核心结论：单纯逐字节取反（255-x）无法满足前缀情形（如 a=[1], b=[1,2] 取反后 f(a) 仍是 f(b) 前缀导致 f(a)<f(b)），必须结合“前缀无关编码 + 严格最大终止符 0xFF”；2) 编码构造与严格证明：给出 0/1 转义为 [0xFE, 0x01]/[0xFE, 0x00]、其余 255-x 并追加 0xFF 的双射编码；3) 完整 C++ 代码实现：O(N) 时间与空间；4) 工业界对照：TiKV/RocksDB 的 memcomparable 降序键编码。
+
+**参考回答**：
+
+**回答：**
+
+本题最容易踩坑的地方在于**变长数组的前缀关系**：若只对每个字节做按位取反 `255 - x`，当 $a$ 是 $b$ 的真前缀（如 $a=[1], b=[1, 2]$，有 $a < b$）时，$f(a)=[254]$ 依然是 $f(b)=[254, 253]$ 的真前缀，导致 $f(a) < f(b)$，违反逆序要求！
+
+正确解法是构造**首字节值域严格小于 `0xFF` 的前缀无关逆向编码，并在末尾追加全局最大终止符 `0xFF`**。
+
+**详细展开：**
+
+1. **编码构造规则（空间开销极小，平均仅多 1 字节）：**
+   - 要保证当 $a$ 是 $b$ 的真前缀时 $f(a) > f(b)$，只需在编码末尾追加终止符 `0xFF`，且确保**任何输入字节的编码首字节都严格 $\le \text{0xFE}$**。
+   - 逐字节映射规则如下（对任意 $x \in [0, 255]$）：
+     - $x = 0 \implies \{\text{0xFE}, \text{0x01}\}$
+     - $x = 1 \implies \{\text{0xFE}, \text{0x00}\}$
+     - $x \ge 2 \implies \{255 - x\}$（值域落在 $[\text{0x00}, \text{0xFD}]$）
+   - 遍历完所有元素后，在结果末尾追加终止符 `0xFF`。
+
+2. **数学严格性证明（对任意字典序 $a < b$ 必有 $f(a) > f(b)$）：**
+   - **情形 1（在下标 $i$ 首次不同，$a[i] < b[i]$）**：前 $i$ 个字节编码完全相同且等长。在编码第 $i$ 个字节时：
+     - 若 $a[i]=0, b[i]=1$：`[0xFE, 0x01] > [0xFE, 0x00]`；
+     - 若 $a[i] \in \{0, 1\}, b[i] \ge 2$：首字节 `0xFE` > `255 - b[i]`（$\le \text{0xFD}$）；
+     - 若 $2 \le a[i] < b[i]$：单字节 `255 - a[i] > 255 - b[i]`。
+     故首处差异必满足 $f(a) > f(b)$。
+   - **情形 2（$a$ 是 $b$ 的真前缀，含 $a$ 为空串）**：前 $|a|$ 个字节编码完全相同。在紧接着的下一个位置，$f(a)$ 出现终止符 `0xFF`，而 $f(b)$ 出现 $b[|a|]$ 的编码首字节（必 $\le \text{0xFE} < \text{0xFF}$），故必有 $f(a) > f(b)$！
+
+3. **完整可运行 C++ 实现：**
+
+```cpp
+#include <cstdint>
+#include <vector>
+
+std::vector<uint8_t> f(const std::vector<uint8_t>& input) {
+    std::vector<uint8_t> out;
+    out.reserve(input.size() + 1);
+    for (uint8_t x : input) {
+        if (x == 0) {
+            out.push_back(0xFE);
+            out.push_back(0x01);
+        } else if (x == 1) {
+            out.push_back(0xFE);
+            out.push_back(0x00);
+        } else {
+            out.push_back(static_cast<uint8_t>(255 - x));
+        }
+    }
+    out.push_back(0xFF); // 严格大于任何编码首字节的终止哨兵
+    return out;
+}
+```
+- **复杂度分析**：时间复杂度严格 $O(N)$；空间复杂度 $O(N)$（最好 $N+1$ 字节，最坏全 0/1 输入为 $2N+1$ 字节），且该函数为单射（可逆解码）。
+
+**加分项：**
+
+- **工业级数据库实践（TiKV / CockroachDB / MySQL 降序索引）**：在 RocksDB 等仅支持字节序升序排列的 KV 引擎中实现 `ORDER BY col DESC` 复合索引时，标准做法是先做 **Memcomparable 8 字节分组编码**（每 8 字节后跟一个标记字节表示有效长度，解决前缀歧义），再对整个编码结果逐字节按位取反（`~byte`），同样严格满足变长键的逆向保序。
+- **空输入边界**：当 `a = {}` 且 `b = {0}` 时，`f(a) = {0xFF}`，`f(b) = {0xFE, 0x01, 0xFF}`，依然严格满足 `f(a) > f(b)`。
+
+> **⚠️ 雷区：**
+> 1）直接返回 `255 - x` 忘了前缀场景（`{1} < {1, 0}` 但 `{254} < {254, 255}`）；2）只想到末尾补 `0xFF` 却忘了输入本身包含 `0x00` 取反后也是 `0xFF`，导致 `a = {} -> {0xFF}` 与 `b = {0} -> {0xFF, 0xFF}` 依然出现前缀反转失败！
+
+**常见追问**：如果要进一步支持把多个变长字节数组拼接成一个复合键（Composite Key），并使每个字段可独立指定升序或降序，编码方案该如何扩展？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1ba9ab000000001300baf2)
+
+---
+
+## 38. 手撕算法：排序链表（LeetCode 148），请给出 O(n log n) 的思路与实现？
+
+> 原题 ID：`q6799`
+
+**高频程度**：★★★
+
+**考察点**：单链表 O(n log n) 排序的最优范式（归并排序），涵盖自顶向下快慢指针切分与自底向上 O(1) 额外空间的迭代归并。
+
+**回答框架**：
+
+1) 核心结论：链表不支持随机访问，快排和堆排缓存极差，归并排序是单链表 O(n log n) 排序最优解；2) 两种实现对比：自顶向下递归（O(log n) 栈空间，代码简洁）vs 自底向上迭代（严格 O(1) 额外空间）；3) 完整代码实现：给出面试最加分的自底向上 O(1) 空间归并排序；4) 边界与指针防断链细节。
+
+**参考回答**：
+
+**回答：**
+
+单链表不支持 $O(1)$ 随机访问，因此**归并排序（Merge Sort）**是排序链表实现 $O(n \log n)$ 时间复杂度的最优算法：其合并两个有序链表只需修改指针无需额外数组。
+
+工程上有**自顶向下递归**（空间 $O(\log n)$）和**自底向上迭代**（严格 $O(1)$ 额外空间）两种写法，面试中写出自底向上 $O(1)$ 空间版最具区分度。
+
+**详细展开：**
+
+1. **核心思路（自底向上迭代归并，严格 $O(1)$ 空间）：**
+   - 先遍历一次统计链表总长度 $n$。
+   - 维护当前归并子链表步长 `step = 1, 2, 4, 8, ...`（每次翻倍，共 $\lceil \log_2 n \rceil$ 轮）。
+   - 每轮从头到尾，每次切出相邻两段长度至多为 `step` 的有序链表 `left` 和 `right`（通过 `split(head, step)` 断开尾指针 `next = nullptr` 防成环），调用 `merge(left, right)` 合并后接回上一段的尾部 `prev`。
+
+2. **完整可运行 Python 实现（自底向上，时间 $O(n \log n)$，空间 $O(1)$）：**
+
+```python
+from typing import Optional, Tuple
+
+class ListNode:
+    def __init__(self, val: int = 0, next: Optional["ListNode"] = None):
+        self.val = val
+        self.next = next
+
+def sort_list(head: Optional[ListNode]) -> Optional[ListNode]:
+    if not head or not head.next:
+        return head
+
+    # 1. 统计链表长度
+    n, cur = 0, head
+    while cur:
+        n += 1
+        cur = cur.next
+
+    def split(node: Optional[ListNode], step: int) -> Optional[ListNode]:
+        # 切出前 step 个节点，断链并返回剩余部分的头节点
+        for _ in range(step - 1):
+            if not node:
+                break
+            node = node.next
+        if not node:
+            return None
+        nxt = node.next
+        node.next = None
+        return nxt
+
+    def merge(l1: Optional[ListNode], l2: Optional[ListNode]) -> Tuple[ListNode, ListNode]:
+        # 合并两个有序链表，返回 (新头节点, 新尾节点)
+        dummy = tail = ListNode(0)
+        while l1 and l2:
+            if l1.val <= l2.val:
+                tail.next, l1 = l1, l1.next
+            else:
+                tail.next, l2 = l2, l2.next
+            tail = tail.next
+        tail.next = l1 if l1 else l2
+        while tail.next:
+            tail = tail.next
+        return dummy.next, tail
+
+    dummy = ListNode(0, head)
+    step = 1
+    while step < n:
+        prev, cur = dummy, dummy.next
+        while cur:
+            left = cur
+            right = split(left, step)
+            cur = split(right, step)
+            m_head, m_tail = merge(left, right)
+            prev.next = m_head
+            prev = m_tail
+        step <<= 1
+    return dummy.next
+```
+
+3. **复杂度分析：**
+   - **时间复杂度**：外层 `step` 翻倍共 $\lceil \log_2 n \rceil$ 轮，每轮线性扫描切分与合并耗时 $O(n)$，总时间严格 $O(n \log n)$（无快排的最坏 $O(n^2)$ 退化风险）。
+   - **空间复杂度**：自底向上迭代仅使用常数个指针变量，严格 $O(1)$；若改用自顶向下（快慢指针找中点递归），空间为递归栈 $O(\log n)$。
+   - **稳定性**：`merge` 中采用 `l1.val <= l2.val`，属于稳定排序。
+
+**加分项：**
+
+- **自顶向下快慢指针找中点的经典陷阱**：写自顶向下递归时，若只剩 2 个节点且 `slow = fast = head` 从同一起点出发，`slow` 会停在第二个节点导致左右切分变成 `(2, 0)` 引发无限递归栈溢出！必须令 `fast = head.next`（或记录 `prev` 断开 `slow` 之前）。
+- **工业级实测缓存对比**：虽然理论 $O(n \log n)$，但链表节点内存离散导致 CPU Cache Miss 极高；在允许 $O(n)$ 辅助内存的生产代码中，把指针拷贝到连续数组排完再重连，实测往往比原地链表归并快 3~5 倍。
+
+> **⚠️ 雷区：**
+> 切分子链表时忘记将子链表尾节点的 `.next` 置为 `None`，导致 `merge` 时跨越子链表边界甚至形成死循环环路。
+
+**常见追问**：在单链表上如果强行实现快速排序，如何避免随机访问缺失并处理大量重复元素导致的 O(n^2) 退化？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b13a42d000000000402404f)
+
+---
+
+## 39. 常见的数据结构和树有哪些？使用邻接表表示有向图时，如何求节点入度，时间复杂度是多少？
+
+> 原题 ID：`q6800`
+
+**高频程度**：★★★
+
+**考察点**：常见基础数据结构与树形结构的分类对比，以及有向图邻接表存储下求解单点/全图节点入度的遍历方式与 O(V+E) 复杂度分析。
+
+**回答框架**：
+
+1) 核心结论：数据结构按逻辑分为线性、树形、图形与散列；邻接表天然存储出边，求入度必须全图扫描所有边，时间复杂度 O(V+E)；2) 常见数据结构与树谱系：系统归纳数组/链表/栈队列/哈希/堆及二叉树/BST/平衡树/B+树/Trie；3) 邻接表求入度与代码实现：给出 C++/Python 计算全图与单点入度及逆邻接表优化；4) 工程取舍：邻接表 vs 邻接矩阵 vs 逆邻接表。
+
+**参考回答**：
+
+**回答：**
+
+常见数据结构可分为**线性结构、散列结构、树形结构和图结构**；树形结构按场景分化为二叉搜索树、自平衡树（AVL/红黑树）、多路平衡查找树（B/B+ 树）、堆与前缀树（Trie）。使用标准**邻接表（存出边）**表示有向图时，求任意单个节点或所有节点的入度都必须遍历全部顶点及其出边表，**时间复杂度为 $O(V + E)$**。
+
+**详细展开：**
+
+1. **常见数据结构与树形结构核心谱系：**
+   - **基础线性与散列**：数组（连续内存、随机访问 $O(1)$）、链表（动态增删 $O(1)$）、栈/队列/双端队列、哈希表（均摊 $O(1)$ 查找）、跳表（SkipList，Redis ZSet 底层）。
+   - **常见树形结构及适用场景**：
+     - **普通二叉树 / 二叉搜索树（BST）**：有序查找，最坏退化为链表 $O(n)$。
+     - **平衡二叉搜索树（AVL 树、红黑树）**：通过旋转维持树高 $O(\log n)$；AVL 严格平衡适合读多写少，红黑树近似平衡旋转少，广泛用于 C++ `std::map`、Linux CFS 调度器与 epoll。
+     - **多路平衡树（B 树、B+ 树）**：降低树高以减少磁盘 I/O，B+ 树非叶节点只存索引、叶节点顺序链表串联，是 MySQL InnoDB 索引核心。
+     - **堆（二叉堆/斐波那契堆）**：完全二叉树实现优先队列，Top-K 与定时器核心。
+     - **前缀树（Trie / Radix Tree）**：字符串前缀匹配、路由表与 LLM 推理引擎（如 SGLang RadixAttention）的 Prefix Cache 索引。
+     - **线段树 / 树状数组（BIT）**：区间查询与单点/区间更新 $O(\log n)$。
+
+2. **邻接表表示有向图求节点入度及复杂度：**
+   - 标准邻接表 `adj[u]` 存储从顶点 $u$ 出发的所有有向边 $(u \to v)$，因此求顶点 $u$ 的**出度**只需读取 `len(adj[u])`，时间 $O(1)$。
+   - 但指向某节点 $x$ 的边分散在所有其他顶点的出边表中，无法直接定位，必须遍历全部 $V$ 个顶点及全部 $E$ 条边来统计每个节点作为终点出现的次数：
+
+```python
+from typing import List
+
+def compute_in_degrees(n: int, adj: List[List[int]]) -> List[int]:
+    in_deg = [0] * n
+    for u in range(n):            # 遍历 V 个顶点
+        for v in adj[u]:          # 总共遍历 E 条有向边
+            in_deg[v] += 1
+    return in_deg
+```
+   - **时间复杂度**：外层循环 $V$ 次，内层循环累计执行 $E$ 次，无论求单个节点还是所有节点的入度，时间复杂度均为 **$O(V + E)$**；若仅求单点入度，额外空间 $O(1)$，求全图入度空间 $O(V)$。
+
+**加分项：**
+
+- **高频查入度的工程优化**：若业务需要频繁 $O(1)$ 查询任意节点入度或反向遍历前驱节点（如计算图反向传播、依赖调度），可采取三种优化：1）加边/删边时同步维护一个 `in_deg[V]` 数组（$O(1)$ 查入度）；2）同时维护**逆邻接表（Reverse Adjacency List）**；3）使用**十字链表（Orthogonal List）**将出边与入边串联。
+- **稀疏图与稠密图存储对比**：邻接矩阵求单点入度是扫一列耗时 $O(V)$，但空间固定 $O(V^2)$，不适合百万级稀疏图（如社交网络/知识图谱）；大规模图计算通常采用 **CSR/CSC（压缩稀疏行/列）** 静态格式提升 CPU/GPU 访存连续性。
+
+> **⚠️ 雷区：**
+> 把邻接表遍历的复杂度误说成 $O(V \times E)$ 或仅说成 $O(E)$——正确写法是 $O(V + E)$，因为即使图里没有边（$E=0$），也必须遍历 $V$ 个顶点表头，不能省略 $V$。
+
+**常见追问**：在数据库引擎或内存索引中，为什么磁盘索引普遍用 B+ 树，而内存有序容器普遍用红黑树或跳表（SkipList）？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b13a42d000000000402404f)
+
+---
+
+## 40. 手撕算法：复制带随机指针的链表（深拷贝包含 next 和 random 指针的链表）的核心原理与实现要点是什么？
+
+> 原题 ID：`q6801`
+
+**高频程度**：★★★
+
+**考察点**：带随机指针链表的深拷贝问题，核心在于解决“目标节点尚未创建时的前向引用”以及通过原地节点交错实现 O(1) 额外空间。
+
+**回答框架**：
+
+1) 核心结论：深拷贝难点在于 random 指针可能指向尚未遍历到的节点或自身，可通过“哈希映射两遍扫（O(n) 空间）”或“原地交错克隆再拆分（O(1) 空间）”解决；2) 算法对比与代码实现：给出面试最优的 O(1) 空间三步法代码；3) 边界细节：空链表、random 为空、指向自身及必须完整恢复原链表结构；4) 复杂度分析。
+
+**参考回答**：
+
+**回答：**
+
+深拷贝带 `next` 和 `random` 指针的链表（LeetCode 138），核心难点是遍历到当前节点时，其 `random` 指向的节点可能**尚未创建**，导致无法直接赋值。
+
+工程上有**哈希表映射（$O(n)$ 空间）**和**原地交错拼接三步法（$O(1)$ 额外空间）**两种 $O(n)$ 时间解法，其中原地三步法最受面试官青睐。
+
+**详细展开：**
+
+1. **方法一：哈希表映射法（思路直观，时间 $O(n)$，空间 $O(n)$）：**
+   - 第一遍遍历：为每个原节点 `cur` 创建新节点并存入 `old_to_new[cur] = Node(cur.val)`。
+   - 第二遍遍历：利用映射表设置 `old_to_new[cur].next = old_to_new.get(cur.next)` 与 `old_to_new[cur].random = old_to_new.get(cur.random)`。
+
+2. **方法二：原地交错克隆三步法（最优空间，时间 $O(n)$，额外空间 $O(1)$）：**
+   - **第一步（交错插入）**：在每个原节点 $A$ 后面紧跟插入它的克隆节点 $A'$，链表变为 $A \to A' \to B \to B' \to C \to C'$。此时原节点 $X$ 的克隆节点就是 `X.next`，等价于用指针隐式替代了哈希表！
+   - **第二步（连接 random）**：遍历原节点，若 `cur.random` 非空，则 `cur.next.random = cur.random.next`。
+   - **第三步（奇偶拆分并复原原链表）**：将交错链表拆回原链表 $A \to B \to C$ 和新链表 $A' \to B' \to C'$，**务必保证原链表完全恢复**。
+
+3. **完整可运行 Python 实现（原地 $O(1)$ 空间版）：**
+
+```python
+from typing import Optional
+
+class Node:
+    def __init__(self, x: int, next: Optional["Node"] = None, random: Optional["Node"] = None):
+        self.val = int(x)
+        self.next = next
+        self.random = random
+
+def copy_random_list(head: Optional[Node]) -> Optional[Node]:
+    if not head:
+        return None
+
+    # 1. 在每个原节点后插入克隆节点
+    cur = head
+    while cur:
+        clone = Node(cur.val, cur.next, None)
+        cur.next = clone
+        cur = clone.next
+
+    # 2. 设置克隆节点的 random 指针
+    cur = head
+    while cur:
+        if cur.random:
+            cur.next.random = cur.random.next
+        cur = cur.next.next
+
+    # 3. 拆分交错链表，严格还原原链表结构
+    dummy = Node(0)
+    clone_tail = dummy
+    cur = head
+    while cur:
+        clone = cur.next
+        nxt_orig = clone.next
+        clone_tail.next = clone
+        clone_tail = clone
+        cur.next = nxt_orig  # 复原原链表的 next 指针
+        cur = nxt_orig
+
+    return dummy.next
+```
+
+4. **复杂度分析：**
+   - 时间复杂度：三次线性扫描，总计 $O(n)$。
+   - 空间复杂度：除返回的新链表节点外，额外辅助空间严格 $O(1)$。
+
+**加分项：**
+
+- **并发只读场景的工程取舍**：虽然原地三步法空间是 $O(1)$，但它**临时修改了原链表的 `next` 指针**！如果在多线程环境下原链表是只读共享的，绝不能使用原地三步法（会造成其他读线程崩溃），必须改用只读无侵入的哈希表法。
+- **推广到通用有向图深拷贝（Clone Graph）**：若节点度数任意（不仅限于 `next/random`），无法原地交错，此时统一使用 `BFS/DFS + HashMap<OldNode*, NewNode*>` 记忆化防环。
+
+> **⚠️ 雷区：**
+> 1）第二步未判空 `if cur.random:` 直接访问 `cur.random.next` 引发空指针异常；2）第三步拆分时只提取了新链表而忘了恢复原链表的 `next` 指针，导致原链表被破坏，在 LeetCode 与大厂评测中会直接判错。
+
+**常见追问**：如果链表中除了 `random` 指针外，原链表本身还可能包含环（Cycle），深拷贝代码应该如何调整才能不陷入死循环？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0f9f760000000024003f30)
+
+---
+
+## 41. 手撕代码：实现一个支持查询最大值的队列，要求入队、出队与查询当前最大值的均摊时间复杂度均为 O(1)（单调双端队列）？
+
+> 原题 ID：`q6802`
+
+**高频程度**：★★★
+
+**考察点**：支持均摊 O(1) 查询最大值的队列设计，核心机制是数据队列与单调递减双端队列（Monotonic Deque）的协同维护。
+
+**回答框架**：
+
+1) 核心结论：使用普通队列保存原始元素，辅以一个单调非递增双端队列（Deque）维护当前窗口内的潜在最大值，实现 push/pop/max_value 均摊 O(1)；2) 单调队列不变量：新元素入队时从队尾弹出所有严格小于它的元素，出队时仅当队头等于单调队列队头才同步弹出；3) 完整代码实现：处理空队列与相等重复值边界；4) 均摊 O(1) 复杂度证明。
+
+**参考回答**：
+
+**回答：**
+
+实现支持均摊 $O(1)$ 查询最大值的队列，标准方案是**主队列（FIFO）+ 辅助单调非递增双端队列（Monotonic Deque）**。核心洞察在于：如果队列中后进来的元素比前面的元素更大，那么在它出队之前，前面那些更小的元素**永远不可能成为队列的最大值**，因此可以在入队时直接将它们从辅助队列尾部淘汰。
+
+**详细展开：**
+
+1. **数据结构与核心不变量：**
+   - **`data_q`**：标准 FIFO 队列，按原样存储所有入队元素。
+   - **`max_dq`**：双端队列，始终保持**单调非递增**（队头 `max_dq[0]` 永远是当前队列的最大值）。
+   - **三大操作规则**：
+     - **`push_back(val)`**：先加入 `data_q` 队尾；然后循环弹出 `max_dq` 队尾所有**严格小于** `val` 的元素（`max_dq[-1] < val`），最后把 `val` 加入 `max_dq` 队尾。
+     - **`pop_front()`**：从 `data_q` 队头弹出 `val`；若 `val == max_dq[0]`，则同步从 `max_dq` 队头弹出。
+     - **`max_value()`**：直接返回 `max_dq[0]`。
+
+2. **完整可运行 Python 实现：**
+
+```python
+from collections import deque
+
+class MaxQueue:
+    def __init__(self):
+        self.data_q = deque()
+        self.max_dq = deque()  # 单调非递增双端队列
+
+    def max_value(self) -> int:
+        return self.max_dq[0] if self.max_dq else -1
+
+    def push_back(self, value: int) -> None:
+        self.data_q.append(value)
+        # 注意必须是严格小于 '<'，保留相等的最大值副本防止提前弹出
+        while self.max_dq and self.max_dq[-1] < value:
+            self.max_dq.pop()
+        self.max_dq.append(value)
+
+    def pop_front(self) -> int:
+        if not self.data_q:
+            return -1
+        val = self.data_q.popleft()
+        if self.max_dq and val == self.max_dq[0]:
+            self.max_dq.popleft()
+        return val
+```
+
+3. **均摊 $O(1)$ 复杂度证明（势能法/聚合分析）：**
+   - **`max_value` 和 `pop_front`**：均为严格最坏 $O(1)$。
+   - **`push_back`**：虽然单次入队中的 `while` 循环最坏可能弹出 $k$ 个元素，但**每个元素至多进入 `max_dq` 一次、从 `max_dq` 弹出一次**。因此连续 $N$ 次操作中，`while` 弹出总次数不超过 $N$，均摊时间复杂度为 **$O(1)$**。
+   - **空间复杂度**：最坏情况下（输入严格递减）`max_dq` 存满所有元素，空间 $O(N)$。
+
+**加分项：**
+
+- **严格最坏 $O(1)$ 方案（双 MaxStack 模拟队列）**：在实时系统或硬实时 SLA 场景下，如果不能接受单调队列单次 `push_back` 最坏 $O(N)$ 的毛刺，可以用两个支持 $O(1)$ 查最大值的栈（`in_stack` 与 `out_stack`）模拟队列，不过其 `pop_front` 倒栈仍是均摊 $O(1)$；而单调队列还能无缝推广到**滑动窗口最大值（LeetCode 239）**与单调队列优化 DP。
+- **相等元素计数压缩**：若队列中存在海量连续重复值，`max_dq` 可存 `(value, count)` 压缩空间占用。
+
+> **⚠️ 雷区：**
+> `while` 循环条件误写成 `<=`（把相等元素也弹出）是最高频 Bug——例如依次入队 `[5, 5]` 后再出队一个 `5`，若 `max_dq` 只留了一个 `5`，出队后 `max_dq` 变空，此时队列里明明还有一个 `5` 却返回错误的最大值！
+
+**常见追问**：如果队列需要支持同时查询最大值、最小值，以及任意删除中间某个元素（而不仅仅是队头出队），数据结构应该如何改造？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0cfc36000000002a02e91a)
+
+---
+
+## 42. 手撕代码：给定一列两两成对出现的数字，其中只有一个数字落单，请找出该落单数字的位置的核心原理与实现要点是什么？
+
+> 原题 ID：`q6803`
+
+**高频程度**：★★★
+
+**考察点**：两两成对相邻数组中单落单元素的索引奇偶规律与 O(log n) 二分查找定位，以及非相邻前提下的异或/哈希边界区分。
+
+**回答框架**：
+
+1) 核心结论：当相同数字两两相邻排列时（LeetCode 540），落单数字左侧成对元素起始于偶数下标、右侧起始于奇数下标，可用二分查找在 O(log n) 时间 O(1) 空间精准定位下标；2) 核心奇偶规律与位运算技巧：利用 mid ^ 1 一行统一奇偶配对检查；3) 完整代码实现与复杂度分析；4) 题目边界辨析：若不保证成对相邻则只能 O(n) 扫描。
+
+**参考回答**：
+
+**回答：**
+
+在“数字两两成对相邻出现、仅有一个数字落单”的标准场景下（LeetCode 540 变体），落单元素左侧的每一对相同数字必然占据 **(偶数, 奇数)** 下标，而落单元素右侧的每一对则错位为 **(奇数, 偶数)** 下标。利用这一单调结构性质，通过**二分查找**即可在 **$O(\log n)$ 时间、$O(1)$ 空间**内精准找出落单数字的下标（而非仅靠异或算出数值）。
+
+**详细展开：**
+
+1. **二分查找核心性质与 `mid ^ 1` 技巧：**
+   - 设数组长度 $n$ 必为奇数，落单元素下标为 $p$（$p$ 必为偶数）。
+   - 对于任意下标 `mid`：
+     - 若 `mid` 为偶数，其正常配对伙伴在 `mid + 1`；若 `mid` 为奇数，其正常配对伙伴在 `mid - 1`。巧妙之处在于，**`mid ^ 1` 统一表示了 `mid` 的配对下标**（偶数异或 1 加 1，奇数异或 1 减 1）！
+     - 若 `nums[mid] == nums[mid ^ 1]`，说明 `mid` 及其左侧所有元素都完美成对，落单元素必在右侧，令 `left = mid + 1`；
+     - 否则说明错位已经发生，落单元素就在 `mid` 或其左侧，令 `right = mid`。
+   - 循环结束条件 `left == right`，此时 `left` 即为落单数字的精确位置。
+
+2. **完整可运行 Python 实现（$O(\log n)$ 时间，$O(1)$ 空间）：**
+
+```python
+from typing import List
+
+def find_single_position(nums: List[int]) -> int:
+    """前提：成对数字两两相邻，仅有一个数字落单，返回其下标。"""
+    if not nums:
+        return -1
+    left, right = 0, len(nums) - 1
+    while left < right:
+        mid = (left + right) // 2
+        # mid 为偶数时 mid^1 = mid+1；mid 为奇数时 mid^1 = mid-1
+        if nums[mid] == nums[mid ^ 1]:
+            left = mid + 1
+        else:
+            right = mid
+    return left
+```
+
+3. **复杂度与前提条件辨析：**
+   - **成对相邻前提（无需全局有序！）**：注意本题二分查找**并不要求数组整体升序/降序**，只要“成对的数字彼此紧邻”即可满足索引奇偶规律！时间严格 $O(\log n)$，空间 $O(1)$。
+   - **若成对数字打散不相邻**：则不存在局部单调性，无法二分。若只求落单数字的**值**，全量异或（`XOR`）可在 $O(n)$ 时间 $O(1)$ 空间解决；若必须求**位置（下标）**，可先 $O(n)$ 异或求出目标值，再扫一遍找到其下标（总计 $O(n)$ 时间、$O(1)$ 空间，比哈希表更省内存）。
+
+**加分项：**
+
+- **避免 `mid ^ 1` 越界证明**：循环条件是 `left < right`，因此 `mid = (left + right) // 2` 严格小于 `right <= n - 1`。当 `mid` 为偶数时，`mid + 1 <= n - 1` 绝不越界；当 `mid` 为奇数时，`mid - 1 >= 0` 也绝不越界。
+- **偶数对齐写法**：也可在每轮将 `mid` 强制对齐到偶数（`mid -= mid & 1`），仅比较 `nums[mid] == nums[mid + 1]`，若相等则 `left = mid + 2`，否则 `right = mid`，同样简洁且逻辑直观。
+
+> **⚠️ 雷区：**
+> 1）面试时没先跟面试官确认“成对数字是否两两相邻”，直接上来写全量异或——异或不仅退化为 $O(n)$，而且直接算不出“位置下标”（除非再扫第二遍）；2）误以为二分法必须要求数组有序，其实只要相邻成对即可二分。
+
+**常见追问**：如果数组依然两两相邻成对，但其中有两个不同的数字落单，如何设计算法高效找出这两个落单数字的位置？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0cfc36000000002a02e91a)
+
+---
+
+## 43. 手撕算法：如何寻找两个有序数组的中位数（LeetCode 4）？
+
+> 原题 ID：`q6804`
+
+**高频程度**：★★★
+
+**考察点**：两个有序数组求中位数（LeetCode 4）的 O(log(min(m, n))) 二分切分法，核心在于短数组上寻找满足交叉不等式的划分点。
+
+**回答框架**：
+
+1) 核心结论：将中位数转化为“在较短数组上二分寻找划分线 i（长数组划分线 j=(m+n+1)/2-i），使左半区最大值 <= 右半区最小值”，时间 O(log(min(m,n)))、空间 O(1)；2) 数学约束与边界哨兵：用 -inf/+inf 优雅统一切分在数组首尾的边界情况；3) 完整代码实现：奇偶长度统一返回；4) 与第 K 小二分排除法的对比。
+
+**参考回答**：
+
+**回答：**
+
+寻找两个有序数组 `nums1`（长 $m$）和 `nums2`（长 $n$）的中位数，最优解是**在较短数组上做二分划分（Binary Search on Partition）**：将两数组各自一分为二拼成“左半部”和“右半部”，只需保证左半部元素个数等于 $\lfloor (m+n+1)/2 \rfloor$ 且左半部最大值 $\le$ 右半部最小值，即可在 **$O(\log(\min(m, n)))$ 时间、$O(1)$ 空间**内直接得出中位数。
+
+**详细展开：**
+
+1. **核心数学模型（划分线不变量）：**
+   - 始终确保 $m \le n$（若 $m > n$ 则交换两数组），保证在短数组上二分且长数组下标 $j$ 永不越界。
+   - 设左半部总元素数为 `half = (m + n + 1) // 2`（总长为奇数时左半部比右半部多 1 个，中位数恰好是左半部最大值）。
+   - 在 `nums1` 中选划分线 $i \in [0, m]$（表示 `nums1` 取前 $i$ 个进左半部），则 `nums2` 自动取前 $j = \text{half} - i$ 个进左半部。
+   - 记切分点两侧的 4 个边界值：`A_left = nums1[i-1]`（$i=0$ 时为 $-\infty$），`A_right = nums1[i]`（$i=m$ 时为 $+\infty$），`B_left = nums2[j-1]`，`B_right = nums2[j]`。
+   - **合法划分充要条件**：`A_left <= B_right` 且 `B_left <= A_right`。
+     - 若 `A_left > B_right`：说明 $i$ 太大，需向左收缩 `right = i - 1`；
+     - 否则（`B_left > A_right`）：说明 $i$ 太小，需向右扩大 `left = i + 1`。
+
+2. **完整可运行 Python 实现（$O(\log(\min(m, n)))$ 时间，$O(1)$ 空间）：**
+
+```python
+from typing import List
+
+def find_median_sorted_arrays(nums1: List[int], nums2: List[int]) -> float:
+    # 确保在较短数组上二分，防止 j 越界并最小化时间复杂度
+    if len(nums1) > len(nums2):
+        nums1, nums2 = nums2, nums1
+    m, n = len(nums1), len(nums2)
+    half = (m + n + 1) // 2
+    left, right = 0, m
+    INF = float("inf")
+
+    while left <= right:
+        i = (left + right) // 2
+        j = half - i
+
+        a_left = -INF if i == 0 else nums1[i - 1]
+        a_right = INF if i == m else nums1[i]
+        b_left = -INF if j == 0 else nums2[j - 1]
+        b_right = INF if j == n else nums2[j]
+
+        if a_left <= b_right and b_left <= a_right:
+            max_left = max(a_left, b_left)
+            if (m + n) % 2 == 1:
+                return float(max_left)
+            min_right = min(a_right, b_right)
+            return (max_left + min_right) / 2.0
+        elif a_left > b_right:
+            right = i - 1
+        else:
+            left = i + 1
+    raise ValueError("Input arrays are not sorted")
+```
+
+3. **复杂度分析：**
+   - **时间复杂度**：二分范围 $[0, \min(m, n)]$，严格 $O(\log(\min(m, n)))$。
+   - **空间复杂度**：仅使用常数个变量，严格 $O(1)$。
+
+**加分项：**
+
+- **另一种经典等价视角（求第 $K$ 小元素）**：每次比较两数组第 $k/2$ 个元素，淘汰较小一侧的前 $k/2$ 个数，时间复杂度 $O(\log(m+n))$。虽然常数略逊于划分法，但更容易推广到“求 $K$ 个有序数组的第 $M$ 小元素”。
+- **哨兵极值工程化**：在 C++ 实现中应使用 `INT_MIN / INT_MAX`（或更安全地用 `LLONG_MIN / LLONG_MAX` 防止输入恰好包含 `INT_MIN/INT_MAX` 导致边界误判）。
+
+> **⚠️ 雷区：**
+> 1）忘记先交换保证 `m <= n`，当 `m > n` 时 `j = half - i` 可能出现负数或大于 `n` 导致数组越界崩溃；2）二分右边界误写成 `m - 1` 而非 `m`——`i = m` 表示 `nums1` 全部元素都在左半部，是完全合法的划分点！
+
+**常见追问**：如果现在不是两个有序数组，而是 $K$ 个分布式存储在不同机器上的超大有序数组，如何设计算法高效求出全局中位数？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 44. 手撕算法：环形 10 个节点（编号 0 到 9），从 0 出发每步顺时针或逆时针走一步，走 n 步回到 0 一共有多少种走法？
+
+> 原题 ID：`q6805`
+
+**高频程度**：★★★
+
+**考察点**：环形图上固定步数回到起点的动态规划建模、滚动数组空间压缩、奇偶性剪枝以及大步数下的矩阵快速幂加速。
+
+**回答框架**：
+
+1) 核心结论：设 dp[s][pos] 表示走 s 步到达节点 pos 的方案数，转移方程为 dp[s][pos] = dp[s-1][(pos-1)%10] + dp[s-1][(pos+1)%10]，时间 O(10n)、滚动数组空间 O(10)；2) 奇偶性剪枝：10 为偶数（二分图），n 为奇数时走法必为 0；3) 完整代码实现：给出滚动 DP 实现；4) 进阶优化：对称性压缩与 O(log n) 矩阵快速幂。
+
+**参考回答**：
+
+**回答：**
+
+在 10 个节点（$0 \sim 9$）组成的环上，从 $0$ 出发走 $n$ 步回到 $0$ 的走法数，是经典的**图上步数动态规划**问题。因为每步只能顺时针（$+1$）或逆时针（$-1$）移动一格，第 $s$ 步到达位置 $j$ 的方案数等于第 $s-1$ 步位于其左右两邻点的方案数之和。
+
+利用滚动数组可在 **$O(n)$ 时间、$O(1)$ 空间**求解，且当 $n$ 为奇数时可直接剪枝返回 $0$。
+
+**详细展开：**
+
+1. **状态定义、转移方程与奇偶性剪枝：**
+   - **状态定义**：设 `dp[s][j]` 表示走恰好 $s$ 步后到达节点 $j \in [0, 9]$ 的总走法数。
+   - **边界条件**：`dp[0][0] = 1`，其余 `dp[0][j] = 0`（$j \ne 0$）。
+   - **状态转移**（$M = 10$ 为环长）：
+     $$dp[s][j] = dp[s-1][(j - 1 + M) \bmod M] + dp[s-1][(j + 1) \bmod M]$$
+   - **奇偶性剪枝**：因为环长 $M=10$ 是偶数，环是一个二分图——每走一步，当前节点编号的奇偶性必然翻转一次。因此走奇数步后节点编号必为奇数，**绝不可能回到偶数节点 $0$**，当 $n$ 为奇数时直接返回 $0$！
+
+2. **完整可运行 Python 实现（通用环长 $M$ + 滚动数组 $O(1)$ 空间）：**
+
+```python
+def count_ways_return_zero(n: int, m: int = 10) -> int:
+    if n < 0:
+        return 0
+    if n == 0:
+        return 1
+    # 偶数环上走奇数步不可能回到原点
+    if m % 2 == 0 and n % 2 == 1:
+        return 0
+
+    dp = [0] * m
+    dp[0] = 1
+    for _ in range(n):
+        nxt = [0] * m
+        for j in range(m):
+            nxt[j] = dp[(j - 1) % m] + dp[(j + 1) % m]
+        dp = nxt
+    return dp[0]
+```
+
+3. **复杂度分析：**
+   - **时间复杂度**：外层 $n$ 步，内层固定 $M=10$ 个节点，总计 $O(M \cdot n) = O(n)$。
+   - **空间复杂度**：使用两个长度为 $M=10$ 的一维滚动数组，额外空间严格 $O(M) = O(1)$。
+
+**加分项：**
+
+- **对称性再压缩一半计算量**：从 $0$ 出发，节点 $j$ 与节点 $10 - j$ 完全对称（`dp[s][1]==dp[s][9]`, ..., `dp[s][4]==dp[s][6]`），因此只需维护 $0 \sim 5$ 共 6 个状态即可。
+- **超大 $n$ 的 $O(\log n)$ 矩阵快速幂解法**：令 $10 \times 10$ 邻接矩阵 $A$ 满足 $A_{i, (i\pm 1)\bmod 10} = 1$，则走 $n$ 步回到 $0$ 的方案数正是 $(A^n)_{0, 0}$。当 $n = 10^{18}$ 时，利用矩阵快速幂（叠加对称性甚至可降为 $6\times 6$ 矩阵）仅需 $O(M^3 \log n)$ 即可秒出结果。
+
+> **⚠️ 雷区：**
+> 1）在 C++/Java 中写 `(j - 1) % 10` 时忘记加 `10`，当 `j = 0` 时 `-1 % 10` 结果为 `-1` 直接导致数组负下标越界崩溃（正确写法是 `(j - 1 + 10) % 10`）；2）忽略了大 $n$ 时的整型溢出（$n=60$ 时方案数已达 $10^{17}$ 级别，需确认是否用 64 位整数或取模）。
+
+**常见追问**：如果环长改为任意奇数（例如 9 个节点），走奇数步是否还能回到 0？此时上述奇偶性剪枝和状态转移方程该如何调整？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 45. 手撕算法：两数之和变体（数组中可能存在重复元素，每个元素只能使用一次）该如何实现？
+
+> 原题 ID：`q6806`
+
+**高频程度**：★★★
+
+**考察点**：两数之和变体在含重复元素且单元素仅用一次约束下的两种核心语义（不重复值对 vs 全部不重叠配对），以及双指针与哈希计数实现。
+
+**回答框架**：
+
+1) 核心结论：面对“含重复元素且每元素仅用一次”的两数之和变体，需先与面试官明确返回目标——求所有不重复值对用“排序+双指针去重”，求最大配对数或所有不重叠下标对用“哈希计数/索引队列一次消耗”；2) 两种语义完整代码实现；3) 复杂度对比：哈希法 O(n) 时间 O(n) 空间 vs 双指针 O(n log n) 时间 O(1) 额外空间；4) 特殊边界：target 为偶数且元素恰为 target/2 时的防自配对处理。
+
+**参考回答**：
+
+**回答：**
+
+两数之和在“存在重复元素且每个元素只能用一次”的约束下，面试中常见两种具体诉求：**1）返回所有不重复的值对**（如 `[2,2,2,2], target=4` 返回 `[[2,2]]`）；**2）返回不重叠的配对下标/最大配对组数**（如 `[2,2,2,2], target=4` 返回 `[(0,1), (2,3)]` 共 2 对）。
+
+前者推荐**排序 + 双指针去重**，后者推荐**哈希表按值存未使用下标队列（消耗即出队）**。
+
+**详细展开：**
+
+1. **场景 A：返回所有不重叠的合法配对下标（一次遍历，$O(n)$ 时间，$O(n)$ 空间）：**
+   - 用哈希表 `unmatched[val]` 维护一个队列/栈，记录值等于 `val` 且**尚未被配对使用**的元素下标。
+   - 遍历 `nums[i]` 时，计算 `need = target - nums[i]`：
+     - 若 `unmatched[need]` 非空，弹出一个下标 `j` 与 `i` 配对，加入结果（两元素立即消耗，永不复用）；
+     - 否则将当前下标 `i` 压入 `unmatched[nums[i]]` 等待后续匹配。
+
+```python
+from collections import defaultdict
+from typing import List, Tuple
+
+def two_sum_disjoint_indices(nums: List[int], target: int) -> List[Tuple[int, int]]:
+    """每个元素至多使用一次，返回所有不重叠的下标配对。"""
+    unmatched = defaultdict(list)
+    res = []
+    for i, x in enumerate(nums):
+        need = target - x
+        if unmatched[need]:
+            j = unmatched[need].pop()  # 消耗一个未使用的互补元素
+            res.append((j, i))
+        else:
+            unmatched[x].append(i)
+    return res
+```
+
+2. **场景 B：返回所有不重复的值对（排序 + 双指针，$O(n \log n)$ 时间，$O(1)$ 额外空间）：**
+   - 排序后左右指针夹逼，命中 `nums[l] + nums[r] == target` 后记录 `[nums[l], nums[r]]`，并同时跳过左侧与右侧相同的重复值，天然保证既不复用同一元素，又无重复值对。
+
+```python
+def two_sum_unique_pairs(nums: List[int], target: int) -> List[List[int]]:
+    """返回所有和为 target 的不重复值对，每个元素最多用一次。"""
+    nums.sort()
+    res = []
+    l, r = 0, len(nums) - 1
+    while l < r:
+        s = nums[l] + nums[r]
+        if s < target:
+            l += 1
+        elif s > target:
+            r -= 1
+        else:
+            res.append([nums[l], nums[r]])
+            lv, rv = nums[l], nums[r]
+            while l < r and nums[l] == lv:
+                l += 1
+            while l < r and nums[r] == rv:
+                r -= 1
+    return res
+```
+
+3. **复杂度对比：**
+   - **场景 A（哈希栈消耗法）**：单遍扫描，时间 $O(n)$，空间 $O(n)$，且天然规避了 `x == target / 2` 时的“自己配自己”问题（先查后插）。
+   - **场景 B（排序双指针）**：时间 $O(n \log n)$，除排序栈外额外空间 $O(1)$；若不允许修改原数组且需 $O(n)$ 时间，也可用 `seen` + `used` 双哈希集合做到 $O(n)$。
+
+**加分项：**
+
+- **先反问澄清需求**：大厂面试中这类“变体题”往往故意留白语义（要下标还是值？重复元素 `[2,2,2,2]` 算 1 对还是 2 对还是 $C_4^2=6$ 对？），主动用一个小样例和面试官对齐语义能瞬间体现高级工程师的严谨性。
+- **防溢出细节**：在 C++ 中 `target - x` 当 `target = INT_MAX` 且 `x = INT_MIN` 时会发生有符号整型溢出，需转为 `int64_t` 计算。
+
+> **⚠️ 雷区：**
+> 预先把所有元素一次性全塞进哈希表 `val -> index`，再第二遍遍历查找 `target - x`，遇到 `nums = [3, 4], target = 6` 时 `3` 会查到自己导致同一元素被重复使用两次！正确做法是“边遍历边查再入表”，或在计数法中检查 `count[x] >= 2`。
+
+**常见追问**：如果题目改为“允许同一个元素被不同对复用，但要求返回所有满足 `i < j` 且 `nums[i] + nums[j] == target` 的下标对总数量”，时间复杂度能否保持在 O(n)？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 46. 手撕算法：买卖股票的最佳时机（分别实现仅交易一次和允许多次交易两个版本）？
+
+> 原题 ID：`q6807`
+
+**高频程度**：★★★
+
+**考察点**：买卖股票单次交易与不限次交易的状态机动态规划建模，以及向 O(1) 空间贪心算法的等价退化。
+
+**回答框架**：
+
+1) 核心结论：单次交易维护“历史最低买入价”贪心求解，不限次交易累加所有相邻正收益（等价于两状态 DP），两者均做到 O(n) 时间 O(1) 空间；2) 统一状态机视角：用 hold/cash 两个状态无缝覆盖单次、无限次、冷冻期与手续费变体；3) 完整代码实现：分别给出两个版本的清晰代码；4) 边界与扩展。
+
+**参考回答**：
+
+**回答：**
+
+买卖股票系列题的本质都是**“持有股票（`hold`）”与“不持有股票（`cash`）”的二态状态机动态规划**。在仅允许交易一次（LeetCode 121）时，退化为维护迄今为止的**历史最低价**；在允许无限次交易（LeetCode 122）时，等价于**贪心收集每一段相邻的上涨差价**，两个版本均可达到 **$O(n)$ 时间、$O(1)$ 空间**。
+
+**详细展开：**
+
+1. **版本一：仅允许交易一次（LeetCode 121）：**
+   - **核心逻辑**：若在第 $i$ 天卖出，能获得的最大利润取决于前 $i-1$ 天中的最低买入价 `min_price`。单遍扫描动态维护 `min_price` 与 `max_profit = max(max_profit, price - min_price)`。
+   - **状态机等价**：`hold = max(hold, -price)`（因为只能买一次，买入前现金必为 0），`cash = max(cash, hold + price)`。
+
+2. **版本二：允许任意多次交易（LeetCode 122，同一时间至多持有一股）：**
+   - **贪心等价证明**：任何一段连续上涨区间 $[p_a, p_{a+1}, \dots, p_b]$ 的总收益 $p_b - p_a$ 恒等于相邻两天差价之和 $\sum_{k=a}^{b-1}(p_{k+1} - p_k)$。因此只需把所有满足 `prices[i] > prices[i-1]` 的正差价全部累加，即为全局最优解。
+   - **状态机等价**：`cash = max(cash, hold + price)`，`hold = max(hold, cash - price)`。
+
+3. **完整可运行 Python 实现（双版本）：**
+
+```python
+from typing import List
+
+# 版本一：最多交易 1 次（时间 O(n)，空间 O(1)）
+def max_profit_once(prices: List[int]) -> int:
+    if len(prices) < 2:
+        return 0
+    min_price = prices[0]
+    max_profit = 0
+    for p in prices[1:]:
+        if p < min_price:
+            min_price = p
+        elif p - min_price > max_profit:
+            max_profit = p - min_price
+    return max_profit
+
+# 版本二：允许多次交易（时间 O(n)，空间 O(1)）
+def max_profit_unlimited(prices: List[int]) -> int:
+    profit = 0
+    for i in range(1, len(prices)):
+        if prices[i] > prices[i - 1]:
+            profit += prices[i] - prices[i - 1]
+    return profit
+```
+
+4. **复杂度分析：**
+   - 两个版本均只需单遍线性扫描数组，**时间复杂度 $O(n)$，空间复杂度 $O(1)$**。
+
+**加分项：**
+
+- **秒杀全家桶的状态机模板**：如果在面试中被追问“加手续费 `fee`”、“加 1 天冷冻期”或“最多交易 $K$ 次（LeetCode 188）”，贪心法会失效，但状态机 DP 只需微调一行即可通杀：
+  - 加手续费：`cash = max(cash, hold + p - fee)`；
+  - 最多 $K$ 次：维护 `buy[k]` 和 `sell[k]`，其中 `buy[k] = max(buy[k], sell[k-1] - p)`、`sell[k] = max(sell[k], buy[k] + p)`（当 $K \ge n/2$ 时直接退化为版本二无限次交易以防 $O(nK)$ 超时）。
+
+> **⚠️ 雷区：**
+> 在写状态机 DP 空间压缩版时，若先更新了 `cash` 再用更新后的 `cash` 去算当天的 `hold`，对于单次/多次且无手续费问题虽碰巧不影响结果（等价于当天卖了又买），但一旦加上手续费或冷冻期就会立刻算错！稳妥做法是先用临时变量 `prev_cash, prev_hold` 保存前一天状态再同步转移。
+
+**常见追问**：如果题目改为“最多允许完成 $K$ 笔交易，且每笔交易卖出后必须冷冻 1 天”，状态转移方程和空间优化该如何写？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 47. 手撕算法：如何通过快速幂实现数值的整数次方？
+
+> 原题 ID：`q6808`
+
+**高频程度**：★★★
+
+**考察点**：快速幂（Binary Exponentiation）的二进制指数分解原理、迭代 O(log n) 实现以及负指数与 INT_MIN 溢出的边界处理。
+
+**回答框架**：
+
+1) 核心结论：将指数 n 按二进制展开，利用底数反复平方（x -> x^2 -> x^4 ...）将 O(n) 连乘降至 O(log |n|)，迭代版空间 O(1)；2) 关键边界：处理 n=0、n<0（取倒数）以及 32 位有符号整数 n=INT_MIN 取反溢出的经典陷阱；3) 完整代码实现：给出 C++/Python 边界完备的迭代快速幂；4) 复杂度与工程扩展（模幂运算）。
+
+**参考回答**：
+
+**回答：**
+
+快速幂（Binary Exponentiation，LeetCode 50）的核心思想是将整数指数 $n$ 按**二进制位展开**：$n = \sum b_k 2^k$，则 $x^n = \prod_{b_k=1} x^{2^k}$。通过每次循环将底数自乘（`base *= base`）并把指数右移一位，即可将朴素连乘的 $O(n)$ 降至 **$O(\log |n|)$ 时间、$O(1)$ 空间**。
+
+**详细展开：**
+
+1. **核心推导与边界陷阱：**
+   - **二进制分解示例**：计算 $x^{13}$，由于 $13 = (1101)_2 = 8 + 4 + 1$，故 $x^{13} = x^8 \cdot x^4 \cdot x^1$。只需在底数从 $x \to x^2 \to x^4 \to x^8$ 迭代平方的过程中，遇到当前二进制最低位为 1（`exp & 1`）时将其乘入结果 `res`。
+   - **负指数与 `INT_MIN` 溢出陷阱（高频考点）**：
+     - 当 $n < 0$ 时，$x^n = (1/x)^{-n}$。
+     - 在 C++/Java 中，若输入 $n = -2^{31} = -2147483648$（`INT_MIN`），直接执行 `n = -n` 会超出 `int32` 最大值 $2^{31}-1$ 导致**有符号整数溢出（UB）**！正确做法是先将 $n$ 提升为 `int64_t / long long` 再取反。
+   - **特殊底数与指数**：$n = 0$ 时按数学与标准库约定返回 `1.0`（含 $0^0 = 1$）；若 $x = 0$ 且 $n < 0$ 应明确报错或返回 `inf`。
+
+2. **完整可运行 C++ 实现（防 `INT_MIN` 溢出，时间 $O(\log |n|)$，空间 $O(1)$）：**
+
+```cpp
+#include <cstdint>
+#include <stdexcept>
+
+double myPow(double x, int n) {
+    // 转为 int64_t 彻底避免 n == INT_MIN (-2^31) 取反溢出
+    int64_t exp = n;
+    if (exp < 0) {
+        if (x == 0.0) {
+            throw std::invalid_argument("0 cannot be raised to a negative power");
+        }
+        x = 1.0 / x;
+        exp = -exp;
+    }
+
+    double res = 1.0;
+    double base = x;
+    while (exp > 0) {
+        if (exp & 1) {
+            res *= base;
+        }
+        base *= base;
+        exp >>= 1;
+    }
+    return res;
+}
+```
+
+3. **复杂度分析：**
+   - **时间复杂度**：指数每次右移 1 位（减半），循环次数为 $\lfloor \log_2 |n| \rfloor + 1$，严格 $O(\log |n|)$（32 位整数最多循环 32 次）。
+   - **空间复杂度**：迭代实现仅用常数个寄存器变量，严格 $O(1)$（优于递归版的 $O(\log |n|)$ 栈空间）。
+
+**加分项：**
+
+- **模快速幂（密码学 RSA / 算法竞赛）**：在求 $a^b \bmod m$ 时，每步乘法后立刻取模（`(res * base) % m`），若 $m$ 接近 $10^{18}$，在 C++ 中还需用 `__int128` 或龟速乘防止两个 64 位数相乘溢出。
+- **浮点下溢与提前终止**：在浮点 `myPow` 中，若中途 `res == 0.0` 或 `base == 1.0` 可直接 `break`；此外，对任意支持结合律的二元运算（矩阵乘法、多项式乘法、图路径转移），快速幂模板均可原封不动套用。
+
+> **⚠️ 雷区：**
+> 1）C++/Java 选手直接对 `int n` 执行 `n = -n`，在测试用例 `n = -2147483648` 上直接触发溢出死循环或算错；2）在最后一步 `exp == 1` 时若 `base` 极大，`base *= base` 可能产生无意义的 `inf`（虽然不再乘入 `res`，但若开启浮点异常或追求极致严谨，可加 `if (exp > 1) base *= base;` 避免）。
+
+**常见追问**：如果要计算一个浮点数的任意实数次方（如 $x^{2.5}$ 或 $x^{\pi}$），快速幂不再适用，底层数学库（如 `libm` 的 `pow`）是如何实现的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 48. 手撕工程题：实现一个支持过期时间的内存限流器（Rate Limiter）？
+
+> 原题 ID：`q6809`
+
+**高频程度**：★★★
+
+**考察点**：支持 Key 级过期清理的内存限流器设计，涵盖滑动窗口/令牌桶限流算法、防冷 Key 内存泄漏的 TTL 淘汰与高并发线程安全。
+
+**回答框架**：
+
+1) 核心结论：内存限流器除核心限流算法（滑动窗口或令牌桶）外，工程痛点在于海量用户 Key 长期不访问导致的内存泄漏，需结合“单 Key 滑动窗口/令牌桶 + 全局 TTL 惰性/定期淘汰”；2) 算法选型对比：固定窗口临界突刺 vs 滑动窗口精确限流 vs 令牌桶允许可控突发；3) 完整代码实现：给出线程安全、带 Key 过期淘汰的滑动窗口/令牌桶内存限流器；4) 高并发与分布式演进。
+
+**参考回答**：
+
+**回答：**
+
+实现一个生产级支持过期时间的内存限流器（Rate Limiter），需要同时解决两个问题：**1）限流精度**（用**滑动窗口**或**令牌桶**消除固定窗口的边界双倍突刺）；**2）内存有界**（对长期不活跃的用户/IP Key 引入 **TTL 过期淘汰**，防止海量一次性 Key 撑爆进程内存）。
+
+**详细展开：**
+
+1. **核心算法与过期机制设计（令牌桶 + Key 级 TTL 淘汰）：**
+   - **为什么优先选令牌桶（Token Bucket）而非滑动窗口日志**：滑动窗口日志（为每个 Key 存每次请求的时间戳队列）在限流阈值很大（如 10,000 QPS）时内存开销极高；而**令牌桶每个 Key 只需存 2 个浮点数（`tokens`, `last_refill`）**，空间 $O(1)$、时间 $O(1)$，且支持按需配置突发容量（`capacity`）与恒定速率（`rate`）。
+   - **Key 过期淘汰防内存泄漏**：若某 Key 长时间未请求，其令牌桶已完全回满，此时删除该 Key **在数学上 100% 等价于保留它**（下次来直接按满桶重建）！因此给每个 Key 维护 `expire_at = now + key_ttl`（`key_ttl >= capacity / rate`），通过**最小堆（带版本号）+ 写时惰性清理**自动回收冷 Key。
+
+2. **完整可运行 Python 实现（线程安全 + 令牌桶 + 冷 Key 自动过期回收）：**
+
+```python
+import heapq
+import threading
+import time
+from typing import Optional
+
+class ExpiringRateLimiter:
+    def __init__(self, rate: float, capacity: float, key_ttl: Optional[float] = None):
+        """
+        rate: 每秒补充令牌数；capacity: 桶最大容量（允许的最大突发）；
+        key_ttl: 不活跃 Key 的过期时间，默认至少覆盖从空桶到满桶的时间。
+        """
+        self.rate = rate
+        self.capacity = capacity
+        self.key_ttl = key_ttl if key_ttl is not None else max(60.0, capacity / rate * 2)
+        self._buckets = {}  # key -> [tokens, last_ts, expire_at, ver]
+        self._heap = []     # (expire_at, ver, key)
+        self._lock = threading.Lock()
+
+    def _cleanup_expired(self, now: float, max_steps: int = 32) -> None:
+        # 有界清理：每次请求最多清理 max_steps 个过期项，避免单次请求毛刺
+        steps = 0
+        while self._heap and steps < max_steps:
+            exp, ver, key = self._heap[0]
+            entry = self._buckets.get(key)
+            if entry is None or entry[3] != ver:
+                heapq.heappop(self._heap)
+                continue
+            if exp <= now:
+                heapq.heappop(self._heap)
+                del self._buckets[key]
+                steps += 1
+            else:
+                break
+
+    def allow(self, key: str, cost: float = 1.0, now: Optional[float] = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            self._cleanup_expired(now)
+            entry = self._buckets.get(key)
+            if entry is None or entry[2] <= now:
+                tokens = self.capacity
+                ver = (entry[3] + 1) if entry is not None else 1
+            else:
+                elapsed = max(0.0, now - entry[1])
+                tokens = min(self.capacity, entry[0] + elapsed * self.rate)
+                ver = entry[3] + 1
+
+            allowed = tokens >= cost
+            if allowed:
+                tokens -= cost
+            exp = now + self.key_ttl
+            self._buckets[key] = [tokens, now, exp, ver]
+            heapq.heappush(self._heap, (exp, ver, key))
+            return allowed
+```
+
+3. **复杂度与工程细节：**
+   - **时间复杂度**：每次 `allow()` 为均摊 $O(\log K)$（$K$ 为活跃 Key 数）；通过 `max_steps` 限制单次清理步数，消除长尾延迟抖动；若需堆压缩，在 `len(heap) > 2 * len(buckets)` 时重建即可。
+   - **空间复杂度**：严格 $O(K)$，冷 Key 到期自动释放，杜绝 OOM。
+   - **单调时钟**：使用 `time.monotonic()` 避免系统时间回拨导致 `elapsed` 变负或令牌计算异常。
+
+**加分项：**
+
+- **高并发锁优化（Sharded Lock）**：单把全局锁在多核高 QPS 下会成为瓶颈，生产中按 `hash(key) % 64` 将 `_buckets` 与 `_heap` 拆分为 64 个分片独立加锁，吞吐可线性提升数十倍。
+- **向分布式限流演进**：单机内存限流器可平滑演进为“**本地多级预取配额 + Redis Lua 令牌桶**”（如每隔 50ms 从 Redis 批量拉取一批令牌放本地消耗），兼顾全局精确度与毫秒级延迟。
+
+> **⚠️ 雷区：**
+> 1）若选滑动窗口日志实现，忘了对长期无请求的 Key 做过期清理，攻击者用百万随机 IP 刷一遍就会直接把服务内存打爆；2）`key_ttl` 设置得比 `capacity / rate` 还短，会导致一个刚把令牌耗光的恶意 Key 在还没回满前就被过早清理掉，下次来直接喜提满桶，被绕过限流！
+
+**常见追问**：在微服务网关的多实例部署场景下，如何将单机内存限流器改造成支持百万 QPS 的分布式限流器，同时避免每次请求都同步访问 Redis 带来高延迟？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 49. 手撕代码：给定一个可能有环的链表，如何找到链表入环的第一个节点？
+
+> 原题 ID：`q6810`
+
+**高频程度**：★★★
+
+**考察点**：Floyd 判圈算法（快慢指针）检测链表环并精准定位入环第一个节点的数学推导与无额外空间实现。
+
+**回答框架**：
+
+1) 核心结论：使用快慢指针（步长 2 vs 1）先判环并求相遇点，再将一指针重置回表头与另一指针同步走 1 步，再次相遇处必为入环首节点，时间 O(n)、空间 O(1)；2) 严密数学证明：推导 a = c + (k-1)(b+c) 的同余关系；3) 完整代码实现：处理空链表、单节点无环与自环等边界；4) 与哈希表法对比。
+
+**参考回答**：
+
+**回答：**
+
+寻找有环链表入环的第一个节点（LeetCode 142），最优解是 **Floyd 判圈算法（快慢指针）**：先让 `fast`（每次走 2 步）与 `slow`（每次走 1 步）从表头出发找到相遇点，再让一个指针回到 `head`，两指针**同速每次走 1 步**，再次相遇的节点必定是入环的第一个节点。
+
+整体**时间复杂度 $O(n)$、额外空间复杂度 $O(1)$**。
+
+**详细展开：**
+
+1. **严密数学证明（为什么重置后同速走必在入环点相遇）：**
+   - 设表头到入环点的距离为 $a$，入环点顺着环走到首次相遇点的距离为 $b$，相遇点继续走回入环点的剩余环长为 $c$（故环周长 $L = b + c$）。
+   - 首次相遇时，`slow` 走了 $S = a + b$（注：因为 `fast` 相对 `slow` 每步逼近 1 格，在 `slow` 走完第一圈前必被追上，故 `slow` 不会绕完整圈）；`fast` 走了 $F = a + b + kL$（$k \ge 1$ 为 `fast` 多绕的圈数）。
+   - 由速度关系 $F = 2S$ 得：
+     $$a + b + k(b + c) = 2(a + b) \implies a = k(b + c) - b = c + (k - 1)L$$
+   - **物理意义**：从表头出发走 $a$ 步到达入环点，恰好等于从相遇点出发走 $c$ 步到达入环点后再绕环 $(k-1)$ 整圈！因此两指针分别从 `head` 和相遇点出发、每次各走 1 步，必然恰好在**入环第一个节点**相遇。
+
+2. **完整可运行 Python 实现：**
+
+```python
+from typing import Optional
+
+class ListNode:
+    def __init__(self, x: int, next: Optional["ListNode"] = None):
+        self.val = x
+        self.next = next
+
+def detect_cycle(head: Optional[ListNode]) -> Optional[ListNode]:
+    slow = fast = head
+    # 阶段一：快慢指针判环
+    while fast and fast.next:
+        slow = slow.next
+        fast = fast.next.next
+        if slow is fast:
+            # 阶段二：重置一指针到表头，同速步进找入环口
+            ptr = head
+            while ptr is not slow:
+                ptr = ptr.next
+                slow = slow.next
+            return ptr
+    return None  # 无环
+```
+
+3. **复杂度分析：**
+   - **时间复杂度**：阶段一 `slow` 最多走 $a + L \le n$ 步，阶段二 `ptr` 走 $a < n$ 步，总计严格 $O(n)$。
+   - **空间复杂度**：仅使用 3 个指针变量，严格 $O(1)$（相比哈希表存已访问节点的 $O(n)$ 空间更优）。
+
+**加分项：**
+
+- **为什么快指针步长选 2 而不是 3**：选步长 2 时，`fast` 相对 `slow` 速度差为 1，保证进入环后**绝不会跳过 `slow`** 且最多绕 1 圈内必定相遇；若选步长 3（速度差 2），在偶数环长且初始奇偶错位时虽最终仍可能相遇（或需讨论奇偶），不仅证明复杂，步数常数也更差。
+- **拓展应用（LeetCode 287 寻找重复数）**：将长度为 $n+1$、值域 $[1, n]$ 的数组看作隐式链表 `i -> nums[i]`，重复数字正是该隐式链表的**入环第一个节点**，可直接用 Floyd 判圈在 $O(n)$ 时间、$O(1)$ 空间、不修改原数组的前提下找出重复数。
+
+> **⚠️ 雷区：**
+> 1）循环条件漏写 `fast.next` 判空（只写 `while fast:`），当无环且链表长度为奇数时 `fast.next.next` 直接空指针崩溃；2）初始化时把 `slow = head, fast = head.next`，破坏了 $F = 2S$ 的起点对齐假设，导致阶段二找出的节点比真正入环点错位 1 格！
+
+**常见追问**：如果链表中存在环，如何在此基础上进一步求出环的长度，以及如何判断两个可能各自有环的链表是否相交并找到第一个交点？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0461f4000000002b011a47)
+
+---
+
+## 50. 手撕算法与调度追问：给定 N 个推理任务，每个任务各有 Prefill（P）和 Decode（D）耗时，两套集群分别只做 P 和只做 D，求最优执行顺序使总完工时间最短。进一步追问：若扩展为 P 加两档 D 的三集群、任务存在依赖不能乱序、P 和 D 可部分重叠、或任务实时到达，调度算法应如何调整？
+
+> 原题 ID：`q6811`
+
+**高频程度**：★★★
+
+**考察点**：两机流水车间调度 Johnson 算法的最优性证明，以及三集群、DAG 依赖、P/D 重叠与在线到达下的调度演进
+
+**回答框架**：
+
+1) 核心结论：两集群 P/D 最小完工时间用 Johnson 贪心算法 O(N log N) 求全局最优；2) 数学证明与代码：基于邻项交换法推导分组排序规则并手写实现；3) 四大追问拆解：三集群退化与 NEH 启发式、DAG 关键路径、P/D 重叠建模、在线到达动态调度；4) 工程落地边界：PD 分离推理中 KV Transfer 延迟与批处理动态性。
+
+**参考回答**：
+
+**回答：**
+
+这是一个经典的两机流水作业调度问题（$F2 \parallel C_{\max}$），最优解由 **Johnson 算法**在 $O(N \log N)$ 时间内精确求得：将任务按 $P_i \le D_i$ 和 $P_i > D_i$ 分为两组，第一组按 $P_i$ 升序排列（让 D 集群尽快启动），第二组按 $D_i$ 降序排列（让结尾 P 空闲时 D 尽量少拖尾），先执行第一组再执行第二组。
+
+面对三集群、依赖约束、部分重叠或在线到达时，问题大多退化为 NP-Hard 或在线竞争问题，需要分别结合 Johnson 特殊归约/NEH 启发式、DAG 关键路径、时滞流水线和滚动批处理来求解。
+
+**详细展开：**
+
+**1. Johnson 算法核心原理与代码实现：**
+
+通过邻项交换法，比较相邻任务 $(i, j)$ 与 $(j, i)$ 的完工时间，可得 $i$ 排在 $j$ 前更优的充要条件为 $\min(P_i, D_j) \le \min(P_j, D_i)$，等价于上述两组排序规则。
+
+```python
+from typing import List, Tuple
+
+def johnson_schedule(tasks: List[Tuple[int, int]]) -> Tuple[List[int], int]:
+    """tasks[i] = (P_i, D_i)，返回最优任务索引顺序与最小总完工时间"""
+    group_a = [i for i, (p, d) in enumerate(tasks) if p <= d]
+    group_b = [i for i, (p, d) in enumerate(tasks) if p > d]
+    group_a.sort(key=lambda i: tasks[i][0])               # P 升序
+    group_b.sort(key=lambda i: tasks[i][1], reverse=True) # D 降序
+    order = group_a + group_b
+
+    p_time = d_time = 0
+    for idx in order:
+        p, d = tasks[idx]
+        p_time += p
+        d_time = max(p_time, d_time) + d  # D 必须等 P 完成且 D 集群空闲
+    return order, d_time
+```
+
+- **复杂度：** 时间 $O(N \log N)$，空间 $O(N)$。
+
+**2. 四大进阶追问的调度调整：**
+
+- **三集群（P + 两档 D1/D2）：** 一般 $F3 \parallel C_{\max}$ 为强 NP-Hard。若中间阶段不构成瓶颈，即满足 $\min_i P_i \ge \max_i D_{1,i}$ 或 $\min_i D_{2,i} \ge \max_i D_{1,i}$，可归约为两机 Johnson（令 $P'_i = P_i + D_{1,i},\, D'_i = D_{1,i} + D_{2,i}$）；否则工程上用 **NEH 启发式**（按总耗时降序逐个插入当前局部最优位置）或分支定界。
+- **存在 DAG 依赖：** 不能全局重排，先拓扑排序并计算每个节点到汇点的**关键路径剩余权重**，用 List Scheduling（优先调度关键路径最长或后继最多的就绪节点），必要时结合状态压缩 DP。
+- **P 和 D 可部分重叠（如 Chunked Prefill / KV 流式传输）：** 设任务 $i$ 的 P 只需完成前 $L_i$ 即可启动 D，等价于带**时滞（Time Lag）**的流水调度，状态转移变为 $t_D = \max(t_D, t_P - (P_i - L_i)) + D_i$，可用带时滞的 Johnson 变体或 MILP 建模。
+- **任务实时到达（Online）：** 离线最优不可达，需按竞争比设计在线策略：在 P 集群采用 **SRPT/SJF** 缩短平均等待并防长 Prompt 队头阻塞；定期以**滚动时间窗（Rolling Horizon）**对当前就绪队列运行 Johnson 排序，并预留显存水位防 D 集群 OOM。
+
+**加分项：**
+
+- 在真实 LLM PD 分离架构（如 Mooncake、DistServe）中，P 到 D 之间存在 **KV Cache RDMA 传输耗时** $T_{\text{kv}}$，可将其建模为三机流水线中的中间阶段；若 RDMA 带宽充足使 $T_{\text{kv}}$ 远小于 $P$ 或 $D$，恰好满足 Johnson 三机归约条件，可近似最优排程。
+
+> **⚠️ 雷区：** 切忌把 $F2 \parallel C_{\max}$ 的 Johnson 规则直接套用到 3 台机器，三机无特殊条件时贪心无法保证全局最优；另外在代码模拟完工时间时，容易漏掉 `d_time = max(p_time, d_time) + d` 中两者的同步等待关系。
+
+**常见追问**：在真实 PD 分离集群里，Decode 阶段支持 Continuous Batching 并行执行多个请求，这会如何改变上述单机流水线模型的优化目标？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0131da000000002a02b82c)
+
+---
+
+## 51. 手撕代码：给定一个正整数 N（原题记作 X），每次将一个大于 1 的数拆成两个正整数相加，代价为拆成的两个正整数相乘，求最终将其拆成 N 个 1 的最小总代价的核心原理与实现要点是什么？
+
+> 原题 ID：`q6812`
+
+**高频程度**：★★★
+
+**考察点**：整数拆分乘积代价的不变量数学证明（组合计数与数学归纳法），以及 DP 思路与防溢出实现
+
+**回答框架**：
+
+1) 核心结论：无论采用何种拆分路径，总代价恒为 N(N-1)/2；2) 两种证明：数学归纳法与组合双计数（任意两个 1 恰好被分离一次）；3) 代码实现：给出 O(1) 解析解与防 64 位整数溢出细节；4) 面试延伸：为何不能盲目写 O(N^2) DP 以及如何推广到带权合并。
+
+**参考回答**：
+
+**回答：**
+
+这道题表面上像区间 DP 或贪心（每次均分还是拆出 1），但本质上是一个**路径无关的不变量问题**：无论每一步如何拆分，将正整数 $N$ 拆成 $N$ 个 $1$ 的总代价**恒等于 $\frac{N(N-1)}{2}$**，最大代价与最小代价完全相同。
+
+因此不需要动态规划，直接用 $O(1)$ 时间和 $O(1)$ 空间即可求解。
+
+**详细展开：**
+
+**1. 两种严格证明：**
+
+- **组合意义（最直观）：** 把初始的 $N$ 看作一个包含 $N$ 个相互连边的顶点的完全图 $K_N$（共有 $\binom{N}{2} = \frac{N(N-1)}{2}$ 条边）。每次将大小为 $a+b$ 的连通块拆成大小分别为 $a$ 和 $b$ 的两个子块时，恰好切断了连接两子块的 $a \times b$ 条边，这正好等于本次拆分的代价。最终拆成 $N$ 个孤立的 $1$，意味着完全图中的所有边都被不重不漏地切断了一次，因此总代价恒为 $\binom{N}{2} = \frac{N(N-1)}{2}$。
+- **数学归纳法：** 设 $f(N) = \frac{N(N-1)}{2}$。基础情况 $f(1) = 0$ 成立。假设对所有 $k < N$ 成立，将 $N$ 拆为 $a$ 和 $b$（$a+b=N$），则总代价为：
+  $$f(a) + f(b) + ab = \frac{a(a-1)}{2} + \frac{b(b-1)}{2} + ab = \frac{(a+b)^2 - (a+b)}{2} = \frac{N(N-1)}{2}$$
+  与 $a, b$ 的具体取法完全无关。
+
+**2. 代码实现（C++ 防溢出版本）：**
+
+```cpp
+#include <cstdint>
+
+// 当 N <= 4e9 时 uint64_t 可精确表示；若 N 更大需用 __int128
+uint64_t min_split_cost(uint64_t n) {
+    if (n <= 1) return 0;
+    // 先除 2 再相乘，避免 n * (n - 1) 提前溢出
+    if (n % 2 == 0) {
+        return (n / 2) * (n - 1);
+    } else {
+        return n * ((n - 1) / 2);
+    }
+}
+```
+
+- **复杂度：** 时间 $O(1)$，空间 $O(1)$。
+
+**加分项：**
+
+- 面试时可以先口述暴力 DP 状态转移 $dp[n] = \min_{1 \le a < n}(dp[a] + dp[n-a] + a(n-a))$，然后手算 $N=2,3,4$ 发现不同拆法结果一致，顺势给出完全图割边的组合证明，体现极强的数学建模与化简能力。
+
+> **⚠️ 雷区：** 切忌凭直觉回答“每次尽量对半分代价最小”或“每次拆出 1 代价最小”；写 `n * (n - 1) / 2` 时若未先对偶数项除 2，在 `n = 2^32` 附近会发生中间结果 64 位整数溢出。
+
+**常见追问**：如果把每次拆分的代价改为 a + b（或者改为 min(a, b)），最优拆分策略和最小总代价会如何变化？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6afec21a00000000230111b7)
+
+---
+
+## 52. 手撕算法：如何求解最大连续子数组和（LeetCode 53）？
+
+> 原题 ID：`q6813`
+
+**高频程度**：★★★
+
+**考察点**：最大连续子数组和的 Kadane 动态规划 O(n) 实现、全负数边界处理，以及分治线段树扩展
+
+**回答框架**：
+
+1) 核心结论：使用 Kadane 动态规划算法 O(n) 时间 O(1) 空间求解；2) 状态定义与转移：dp[i] 表示以 nums[i] 结尾的最大子数组和，滚动压缩为单变量；3) 完整代码实现与全负数边界处理；4) 进阶扩展：分治法（支持区间动态查询）与输出起止下标。
+
+**参考回答**：
+
+**回答：**
+
+求解最大连续子数组和（LeetCode 53）的标准最优解是 **Kadane 算法**（一维动态规划 + 空间压缩）：核心思想是维护以当前元素 `nums[i]` **结尾**的最大连续子数组和 `cur`，如果之前的累加和 `cur < 0`，说明它对后续元素只有拖累作用，直接丢弃并从 `nums[i]` 重新开始；全局最大值 `ans` 在遍历过程中同步更新，时间复杂度 $O(n)$，空间复杂度 $O(1)$。
+
+**详细展开：**
+
+**1. 状态转移方程：**
+
+定义 $dp[i]$ 为**必须包含 `nums[i]` 且以其结尾**的最大连续子数组和，则：
+$$dp[i] = \max(nums[i],\; dp[i-1] + nums[i])$$
+全局答案为 $\max_{0 \le i < n} dp[i]$。由于 $dp[i]$ 只依赖 $dp[i-1]$，可用单个变量 `cur` 滚动替代数组。
+
+**2. 代码实现（含起止下标与全负数处理）：**
+
+```python
+from typing import List, Tuple
+
+def max_subarray(nums: List[int]) -> Tuple[int, int, int]:
+    """返回 (最大和, 起始下标, 结束下标)，要求 nums 非空"""
+    if not nums:
+        raise ValueError("nums must not be empty")
+    cur = ans = nums[0]
+    cur_start = best_l = best_r = 0
+
+    for i in range(1, len(nums)):
+        if cur < 0:
+            cur = nums[i]
+            cur_start = i
+        else:
+            cur += nums[i]
+        if cur > ans:
+            ans = cur
+            best_l, best_r = cur_start, i
+    return ans, best_l, best_r
+```
+
+- **复杂度：** 时间 $O(n)$，额外空间 $O(1)$。
+
+**3. 分治法（线段树思想，应对多次区间查询）：**
+
+对任意区间 $[l, r]$ 维护 4 个信息：区间总和 `iSum`、最大前缀和 `lSum`、最大后缀和 `rSum`、区间最大子段和 `mSum`。合并左右子区间 `L` 和 `R` 时：
+- `iSum = L.iSum + R.iSum`
+- `lSum = max(L.lSum, L.iSum + R.lSum)`
+- `rSum = max(R.rSum, R.iSum + L.rSum)`
+- `mSum = max(L.mSum, R.mSum, L.rSum + R.lSum)`
+单次建树 $O(n)$，支持后续任意区间 $[L, R]$ 的 $O(\log n)$ 在线查询与单点修改。
+
+**加分项：**
+
+- 若题目允许**环形数组**（LeetCode 918），答案是 `max(最大子数组和, 数组总和 - 最小子数组和)`，但需特判全负数场景（此时总和等于最小子数组和，不能取空数组，直接返回最大子数组和）。
+
+> **⚠️ 雷区：** 常见错误是将 `ans` 初始化为 `0`，当数组全为负数（如 `[-3, -2, -5]`）时会误返回 `0` 而非 `-2`；必须用 `nums[0]` 或 `-inf` 初始化。
+
+**常见追问**：如果数组长度非常大且需要支持高并发的单点修改和任意区间最大子数组和查询，你会如何设计数据结构？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6afc74e9000000002303f1e6)
+
+---
+
+## 53. 手撕算法题：给定一组正整数，请按照每个正整数后三位组成的数值（即 x % 1000）从小到大进行稳定排序（后三位数值相同时保持原输入相对顺序）。例如输入 [1223, 22, 1016, 3232, 3016, 2016]，排序后输出 [1016, 3016, 2016, 22, 1223, 3232]的核心原理与实现要点是什么？
+
+> 原题 ID：`q6814`
+
+**高频程度**：★★★
+
+**考察点**：有限键值域（x % 1000 ∈ [0, 999]）下的 O(n + K) 计数/桶稳定排序与通用 O(n log n) 归并排序取舍
+
+**回答框架**：
+
+1) 核心结论：键值域固定为 [0, 999]，最优解是计数排序或桶排序，O(n+K) 时间且天然稳定；2) 稳定排序实现要点：桶列表法或前缀和逆序回填法；3) 完整代码实现与复杂度对比；4) 工程与语言库边界：C++ std::stable_sort vs std::sort，负数取模陷阱。
+
+**参考回答**：
+
+**回答：**
+
+本题排序关键字 `key = x % 1000` 严格落在有限非负整数区间 $[0, 999]$（$K = 1000$），因此最优算法不是通用的 $O(n \log n)$ 比较排序，而是**计数排序（Counting Sort）或桶排序（Bucket Sort）**，可以在 **$O(n + K)$ 线性时间**内完成且严格保证**稳定性**（相同后三位的元素保持原输入相对顺序）。
+
+**详细展开：**
+
+**1. 核心原理与稳定性保证：**
+
+- **桶排序法（最清晰）：** 开辟 1000 个 FIFO 列表（桶）`buckets[0..999]`，按原数组顺序将每个 `x` 追加到 `buckets[x % 1000]` 尾部，最后按桶号 `0 -> 999` 依次拼接输出。由于每个桶内部遵循先进先出，天然保证稳定性。
+- **标准计数排序（内存更紧凑）：** 统计频次 `cnt[0..999]` -> 计算前缀和 `cnt[k] += cnt[k-1]`（此时 `cnt[k]` 表示键值 `<= k` 的元素总数）-> **从右向左逆序遍历原数组**，将 `x` 放入 `res[--cnt[x % 1000]]`。逆序回填是计数排序保证稳定性的关键。
+
+**2. 代码实现（C++ 计数排序版，O(n + K) 稳定）：**
+
+```cpp
+#include <vector>
+#include <array>
+
+std::vector<int> stable_sort_by_last3(const std::vector<int>& nums) {
+    constexpr int K = 1000;
+    std::array<int, K> cnt{};
+    for (int x : nums) {
+        cnt[x % K]++;
+    }
+    // 前缀和：cnt[k] 为 key <= k 的元素个数
+    for (int k = 1; k < K; ++k) {
+        cnt[k] += cnt[k - 1];
+    }
+    std::vector<int> res(nums.size());
+    // 必须逆序遍历原数组，保证同 key 元素相对顺序不变
+    for (int i = static_cast<int>(nums.size()) - 1; i >= 0; --i) {
+        int key = nums[i] % K;
+        res[--cnt[key]] = nums[i];
+    }
+    return res;
+}
+```
+
+- **复杂度：** 时间 $O(n + K)$（$K=1000$），空间 $O(n + K)$。
+- **示例验证：** 输入 `[1223, 22, 1016, 3232, 3016, 2016]`，对应 `key` 为 `[223, 22, 16, 232, 16, 16]`，输出 `[1016, 3016, 2016, 22, 1223, 3232]`，三个 `16` 严格保持 `1016 -> 3016 -> 2016` 顺序。
+
+**加分项：**
+
+- 如果面试官要求直接调用标准库：Python 的 `sorted(nums, key=lambda x: x % 1000)` 底层是 **Timsort**，天然稳定；C++ 则必须用 `std::stable_sort`（底层通常为自底向上归并排序），绝不能用 `std::sort`（Introsort，不稳定）。
+
+> **⚠️ 雷区：** 计数排序最后一步若错误地**正序**遍历原数组并用 `--cnt[key]` 回填，会导致同 key 元素的相对顺序完全反转而破坏稳定性；另外若扩展到负数，C++ 中 `-1016 % 1000 == -16` 会导致数组越界，需先取绝对值或 `((x % 1000) + 1000) % 1000`。
+
+**常见追问**：如果要排序的数据规模达到 100GB 无法全部装入内存，如何按后三位数值进行外部稳定排序？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6af9c91c00000000220394e4)
+
+---
+
+## 54. 请手写算法题：旋转矩阵（将 NN 二维矩阵顺时针原地旋转 90 度）的核心原理与实现要点是什么？
+
+> 原题 ID：`q6815`
+
+**高频程度**：★★★
+
+**考察点**：N×N 矩阵原地顺时针旋转 90° 的坐标映射规律、转置加行翻转实现与缓存局部性分析
+
+**回答框架**：
+
+1) 核心结论：坐标映射为 (r, c) -> (c, N-1-r)，原地旋转有两种 O(N^2) 时间 O(1) 空间实现；2) 两种解法推导：转置+行翻转（代码最简）与四元环逐层原地交换；3) 完整代码实现与复杂度分析；4) 硬件优化视角：大矩阵转置的 Cache Tiling 分块优化。
+
+**参考回答**：
+
+**回答：**
+
+将 $N \times N$ 矩阵原地顺时针旋转 90°（LeetCode 48），核心坐标变换公式为 $(r, c) \to (c, N - 1 - r)$。面试中最推荐**“主对角线转置 + 每行左右翻转”**的两步法：先将 $(r, c)$ 与 $(c, r)$ 交换，再将每行左右反转变为 $(c, N - 1 - r)$，代码简洁不易写错下标；也可以用**分层四元环原地交换**，单次遍历完成，两种方法均为时间 $O(N^2)$、额外空间 $O(1)$。
+
+**详细展开：**
+
+**1. 两种原地旋转方案对比：**
+
+- **方案一：转置 + 水平翻转**（推荐，极易验证）
+  - 转置：$(r, c) \to (c, r)$，仅遍历上三角 $c > r$。
+  - 水平翻转：$(c, r) \to (c, N - 1 - r)$。
+  - 延伸：若改为**逆时针旋转 90°**，只需改为“主对角线转置 + 每列上下翻转”（或“先水平翻转 + 再主对角线转置”）。
+- **方案二：四元环原地循环交换**（访存次数更少，每个元素只写一次）
+  - 四个对称位置构成闭合环：$(r, c) \to (c, N-1-r) \to (N-1-r, N-1-c) \to (N-1-c, r) \to (r, c)$。
+  - 枚举范围只需覆盖左上象限：$r \in [0, \lfloor N/2 \rfloor)$，$c \in [0, \lceil N/2 \rceil)$，避免重复交换（$N$ 为奇数时中心元素无需动）。
+
+**2. 代码实现（C++ 两种写法）：**
+
+```cpp
+#include <vector>
+#include <algorithm>
+
+// 方案一：转置 + 每行翻转（最稳妥）
+void rotate_transpose(std::vector<std::vector<int>>& mat) {
+    int n = static_cast<int>(mat.size());
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            std::swap(mat[i][j], mat[j][i]);
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        std::reverse(mat[i].begin(), mat[i].end());
+    }
+}
+
+// 方案二：四元环单趟原地交换（写回次数减半）
+void rotate_four_way(std::vector<std::vector<int>>& mat) {
+    int n = static_cast<int>(mat.size());
+    for (int r = 0; r < n / 2; ++r) {
+        for (int c = 0; c < (n + 1) / 2; ++c) {
+            int tmp = mat[r][c];
+            mat[r][c] = mat[n - 1 - c][r];
+            mat[n - 1 - c][r] = mat[n - 1 - r][n - 1 - c];
+            mat[n - 1 - r][n - 1 - c] = mat[c][n - 1 - r];
+            mat[c][n - 1 - r] = tmp;
+        }
+    }
+}
+```
+
+- **复杂度：** 时间 $O(N^2)$，额外空间 $O(1)$。
+
+**加分项：**
+
+- 当 $N$ 很大（例如 $4096 \times 4096$ 图像/Tensor 矩阵）时，普通转置按列访问 `mat[j][i]` 会引发严重的 **L1 Cache Miss 与 TLB 抖动**；高性能实现（如 OpenCV / CUDA）会对转置采用 **Cache Blocking / Tiling**（按 $32 \times 32$ 分块转置，在 GPU 上配合 Shared Memory + Padding 消除 Bank Conflict）。
+
+> **⚠️ 雷区：** 转置循环若写成 `for (int j = 0; j < n; ++j)` 会把每个元素交换两次导致矩阵复原；四元环交换若将内层循环上界误写成 `n / 2`，当 $N$ 为奇数时会漏掉中间十字线上的元素。
+
+**常见追问**：如果输入不是方阵而是 M×N 矩阵，如何设计旋转 90° 的内存布局与原地置换算法？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6af12e150000000033022b69)
+
+---
+
+## 55. 手撕算法：如何求解最长有效括号（LeetCode 32）？
+
+> 原题 ID：`q6816`
+
+**高频程度**：★★★
+
+**考察点**：最长有效括号的栈哨兵法、一维动态规划与 O(1) 空间双向扫描三种 O(n) 解法对比
+
+**回答框架**：
+
+1) 核心结论：推荐栈哨兵法 O(n) 时间 O(n) 空间，进阶可用双向计数实现 O(1) 空间；2) 核心机制：栈底始终维护最后一个未匹配的右括号下标作为长度计算锚点；3) 完整代码实现（栈法 + 双向扫描法）；4) 易错点对比：栈法与 DP 转移细节。
+
+**参考回答**：
+
+**回答：**
+
+求解最长有效括号子串（LeetCode 32）有三种主流 $O(n)$ 解法：**下标栈（哨兵法）**、**一维 DP** 和 **双向计数器扫描**。面试首选**下标栈法**：在栈底预先压入哨兵 `-1` 表示“最后一个未匹配的右括号位置”，遇到 `(` 压入下标，遇到 `)` 先弹栈——若栈空说明当前 `)` 无法匹配，将其下标作为新哨兵入栈；否则用 `i - stack[-1]` 更新最大长度。
+
+若追问 $O(1)$ 空间，则给出左右双向遍历计数法。
+
+**详细展开：**
+
+**1. 下标栈哨兵法（时间 $O(n)$，空间 $O(n)$）：**
+
+- **不变量：** 栈底元素始终是“当前连续有效区间前一个无法匹配的 `)` 下标”（初始为 `-1`）。
+- 每次匹配成功弹出一个 `(` 后，新栈顶就是左侧最近的未匹配位置，因此 `i - st[-1]` 精确覆盖了形如 `()()` 拼接与 `(())` 嵌套的完整有效长度。
+
+**2. 双向计数器扫描（时间 $O(n)$，空间 $O(1)$）：**
+
+- 从左向右统计 `left` 和 `right`：当 `left == right` 时更新 `ans = max(ans, 2 * right)`；当 `right > left` 时不可能再匹配，清零重新计数。
+- 仅左到右会漏掉 `(()` 这种左括号始终偏多的情况，因此再**从右向左**对称扫描一次（`left > right` 时清零），即可覆盖所有情况。
+
+**3. 代码实现（Python）：**
+
+```python
+def longest_valid_parentheses_stack(s: str) -> int:
+    st = [-1]  # 哨兵：最后一个未匹配 ')' 的下标
+    ans = 0
+    for i, ch in enumerate(s):
+        if ch == '(':
+            st.append(i)
+        else:
+            st.pop()
+            if not st:
+                st.append(i)  # 当前 ')' 成为新的分割点
+            else:
+                ans = max(ans, i - st[-1])
+    return ans
+
+def longest_valid_parentheses_o1(s: str) -> int:
+    ans = 0
+    # 左到右扫描
+    left = right = 0
+    for ch in s:
+        if ch == '(': left += 1
+        else: right += 1
+        if left == right: ans = max(ans, 2 * right)
+        elif right > left: left = right = 0
+    # 右到左扫描
+    left = right = 0
+    for ch in reversed(s):
+        if ch == '(': left += 1
+        else: right += 1
+        if left == right: ans = max(ans, 2 * left)
+        elif left > right: left = right = 0
+    return ans
+```
+
+**加分项：**
+
+- 若用 **DP** 解法，`dp[i]` 表示以 `i` 结尾的最长有效括号长度：当 `s[i] == ')'` 且 `s[i-1] == '('` 时 `dp[i] = dp[i-2] + 2`；当 `s[i] == ')'` 且 `s[i-1] == ')'` 时，需检查对称位 `j = i - dp[i-1] - 1` 是否为 `'('`，若是则 `dp[i] = dp[i-1] + 2 + dp[j-1]`（注意不要漏加前面拼接的 `dp[j-1]`）。
+
+> **⚠️ 雷区：** 栈法最容易忘记先压入 `-1` 哨兵，或在弹栈后栈为空时没有将当前 `)` 的下标压回作为新锚点，导致后续计算长度越界或把被非法 `)` 隔开的两段错误拼在一起。
+
+**常见追问**：如果字符串中包含通配符 `*`（可代表左括号、右括号或空串），如何判断整个字符串是否有效或求最长有效子串？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6addb53400000000330310db)
+
+---
+
+## 56. 手撕代码：判断括号平衡（通过统计左右括号差值），先阐述思路再编码，并优化为单循环实现？
+
+> 原题 ID：`q6817`
+
+**高频程度**：★★★
+
+**考察点**：单类型括号平衡判断的计数差值法、中途负值早停剪枝与单循环 O(n)/O(1) 优化
+
+**回答框架**：
+
+1) 核心结论：仅含单一圆括号时无需栈，单循环维护左右括号差值 balance 即可 O(n) 时间 O(1) 空间判定；2) 两个充要条件：遍历中 balance 永不为负，且结束时 balance == 0；3) 完整代码实现（含单循环与早期剪枝）；4) 边界扩展：多类型括号必须退回栈结构。
+
+**参考回答**：
+
+**回答：**
+
+对于只包含单一类型括号（`(` 和 `)`）的平衡性判断，不需要额外的栈空间，只需在**单次循环**中维护一个整数差值 `balance = 左括号数 - 右括号数`：遇到 `(` 加 1，遇到 `)` 减 1。字符串括号平衡的**充要条件**有两条：一是遍历任意前缀时 `balance >= 0`（一旦 `< 0` 立即 `return false` 早停），二是遍历结束时 `balance == 0`。
+
+整体时间复杂度 $O(n)$，空间复杂度 $O(1)$。
+
+**详细展开：**
+
+**1. 思路演进（从朴素到单循环优化）：**
+
+- **朴素错误思路：** 只统计全局 `left_count == right_count`，会被 `")("` 或 `"())(()"` 击穿。
+- **栈思路：** 遇 `(` 入栈，遇 `)` 弹栈，时空均为 $O(n)$。因为栈中只存同一种字符 `(`，栈的唯一有效信息其实就是栈的**深度**。
+- **单循环 O(1) 空间优化：** 用标量 `balance` 代替栈深度，单趟遍历即可同时检查前缀合法性与最终配对完整性；还可附加一个剪枝优化：若当前 `balance > 剩余字符数`，说明剩余字符全为 `)` 也无法消完，可直接早停返回 `false`。
+
+**2. 代码实现（C++ 单循环 + 早停剪枝）：**
+
+```cpp
+#include <string>
+
+bool is_balanced_parentheses(const std::string& s) {
+    int balance = 0;
+    const int n = static_cast<int>(s.size());
+    for (int i = 0; i < n; ++i) {
+        if (s[i] == '(') {
+            ++balance;
+            // 剪枝：未闭合的左括号数超过剩余字符数，必不可能平衡
+            if (balance > n - 1 - i) return false;
+        } else if (s[i] == ')') {
+            if (--balance < 0) return false;  // 右括号提前溢出，立即早停
+        }
+    }
+    return balance == 0;
+}
+```
+
+- **复杂度：** 时间 $O(n)$（最坏遍历一遍，非法输入可 $O(1)$ 早停），空间 $O(1)$。
+
+**加分项：**
+
+- 若输入为超大文本（如 GB 级日志或括号表达式）且支持多线程并行校验，可用**分治/并行归约**思想：每个分块单循环统计二元组 `(min_prefix_balance, total_balance)`，相邻两块合并为 `(min(A.min, A.total + B.min), A.total + B.total)`，最终全局 `min >= 0 && total == 0` 即平衡。
+
+> **⚠️ 雷区：** 如果面试官追问包含多种括号 `()[]{}`，绝对不能继续用三个独立计数器 `diff1, diff2, diff3` 替代栈，因为计数器无法识别 `"([)]"` 这种交叉非法嵌套，此时必须使用栈。
+
+**常见追问**：如果要计算最少需要插入多少个括号（或删除多少个括号）才能使给定字符串平衡，如何依然在单循环 O(1) 空间内完成？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6adac91a000000002c0180f5)
+
+---
+
+## 57. 手撕代码：实现一个简单的 URL 解析器，解析出协议、主机名、端口、路径、查询参数等字段？
+
+> 原题 ID：`q6818`
+
+**高频程度**：★★★
+
+**考察点**：基于 RFC 3986 的确定性 URL 解析器实现：分段剥离顺序、IPv6 端口处理与查询参数解析
+
+**回答框架**：
+
+1) 核心结论：按固定分隔符顺序做确定性线性解析，避免正则回溯风险；2) 分段解析规则：先拆 fragment/query，再拆 scheme、authority（host/port）和 path；3) 完整可运行代码实现（含 IPv6、默认端口、Query 键值拆解）；4) 工程边界：URL 百分号解码、非法字符与安全校验。
+
+**参考回答**：
+
+**回答：**
+
+实现一个轻量级 URL 解析器（遵循 RFC 3986 通用语法 `scheme://[userinfo@]host[:port][/path][?query][#fragment]`），工程上应采用**按分隔符由外向内分段切分的线性扫描**（时间 $O(n)$），而非复杂正则表达式（易受 ReDoS 灾难性回溯影响）。
+
+标准切分顺序为：**先剥离 `#fragment` -> 再剥离 `?query` -> 解析 `scheme://` -> 拆分 `authority` 与 `path` -> 从 `authority` 解析 `host`（兼容 IPv6 `[...]`）和 `port`**。
+
+**详细展开：**
+
+**1. 解析顺序的关键设计：**
+
+- 必须**先截断 `#` 和 `?`**，因为 `query` 参数值本身可能包含 `://` 或 `/`（如 `?redirect=https://a.com/b`），如果先找 `/` 或 `://` 会把跳转参数误当成主路径。
+- 解析 `port` 时需兼容 IPv6 地址（如 `http://[::1]:8080/api`），不能简单按第一个 `:` 切分，需判断 `host` 是否以 `[` 开头并查找 `]:`。
+- 端口缺失时可根据 `scheme`（`http -> 80`、`https -> 443`）补齐默认端口。
+
+**2. 代码实现（Python 完整版）：**
+
+```python
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+@dataclass
+class ParsedURL:
+    scheme: str = ""
+    host: str = ""
+    port: Optional[int] = None
+    path: str = "/"
+    query: Dict[str, List[str]] = field(default_factory=dict)
+    fragment: str = ""
+
+def parse_url(url: str) -> ParsedURL:
+    res = ParsedURL()
+    s = url.strip()
+    # 1. 剥离 fragment
+    if "#" in s:
+        s, res.fragment = s.split("#", 1)
+    # 2. 剥离 query 并解析多值参数
+    if "?" in s:
+        s, query_str = s.split("?", 1)
+        for pair in query_str.split("&"):
+            if not pair:
+                continue
+            k, v = (pair.split("=", 1) + [""])[:2]
+            res.query.setdefault(k, []).append(v)
+    # 3. 解析 scheme
+    if "://" in s:
+        scheme, s = s.split("://", 1)
+        res.scheme = scheme.lower()
+    # 4. 拆分 authority 与 path
+    slash_idx = s.find("/")
+    if slash_idx != -1:
+        authority, res.path = s[:slash_idx], s[slash_idx:]
+    else:
+        authority, res.path = s, "/"
+    # 5. 忽略可选 userinfo@ 并解析 host / port（兼容 IPv6）
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        end_bracket = authority.find("]")
+        if end_bracket == -1:
+            raise ValueError("Invalid IPv6 host")
+        res.host = authority[:end_bracket + 1]
+        rest = authority[end_bracket + 1:]
+        if rest.startswith(":"):
+            res.port = int(rest[1:])
+    elif ":" in authority:
+        host, port_str = authority.rsplit(":", 1)
+        res.host = host.lower()
+        res.port = int(port_str)
+    else:
+        res.host = authority.lower()
+    if res.port is None and res.scheme in DEFAULT_PORTS:
+        res.port = DEFAULT_PORTS[res.scheme]
+    return res
+```
+
+- **复杂度：** 整个解析过程为线性扫描，时间 $O(n)$，空间 $O(n)$。
+
+**加分项：**
+
+- 生产级解析器（如 C++ `ada-url`、Nginx HTTP parser）会使用 `std::string_view` 做**零拷贝切片**，并对 Query 参数执行 Percent-Decoding（`%20` -> 空格）以及路径归一化（消解 `/../` 防目录穿越攻击）。
+
+> **⚠️ 雷区：** 常见漏洞包括：未先切 `?` 导致被重定向 URL 中的 `://` 干扰；将 Query 存为 `Dict[str, str]` 覆盖同名多值参数（如 `?tag=a&tag=b`）；以及未处理端口非数字或超出 `[1, 65535]` 的校验。
+
+**常见追问**：在 C++ 高并发网关中解析海量 HTTP URL 时，如何实现零堆内存分配（Zero-Allocation）并防范 SSRF 绕过？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6adb7594000000002c0133b4)
+
+---
+
+## 58. 手撕算法：不使用标准库 pow 函数，如何实现浮点数的指数幂运算？
+
+> 原题 ID：`q6819`
+
+**高频程度**：★★★
+
+**考察点**：浮点指数幂的整数快速幂（防 INT_MIN 溢出）与任意实数幂 x^y = exp(y·ln x) 范围归约加级数展开
+
+**回答框架**：
+
+1) 核心结论：按指数类型分两层，整数幂用二进制快速幂 O(log |n|)，实数幂转化为 exp(y * ln(x))；2) 数值计算原理：范围归约（Range Reduction）将自变量压缩到小区间后用泰勒/反双曲正切级数加速收敛；3) 完整代码实现与边界处理；4) 精度与硬件优化：IEEE 754 指数提取与 FMA 指令。
+
+**参考回答**：
+
+**回答：**
+
+不使用标准库 `pow` 实现浮点指数幂，面试需先与面试官确认指数 $y$ 是**整数**还是**任意浮点数**：
+1. **整数幂 $x^n$（LeetCode 50）：** 采用**二进制快速幂**，按 $n$ 的二进制位迭代平方累乘，时间 $O(\log |n|)$，注意用 `int64_t` 承接 `-n` 防止 `INT_MIN` 取反溢出。
+2. **任意实数幂 $x^y$（$x > 0$）：** 利用恒等式 $x^y = e^{y \ln x}$，分别手写高精度 `my_ln(x)` 和 `my_exp(z)`。关键在于**范围归约（Range Reduction）**：把 `x` 缩放到 $[0.5, 1.5]$ 计算 `ln`，把 `z` 拆成 $k \ln 2 + r$（$|r| \le \frac{\ln 2}{2}$）计算 `exp`，再用泰勒级数在 15~20 项内收敛到 `double` 机器精度（$10^{-15}$）。
+
+**详细展开：**
+
+**1. 核心数学推导：**
+
+- **快速收敛的 `ln(x)`：** 将 $x$ 乘除 2 归一化为 $x = m \cdot 2^k$（$m \in [\frac{\sqrt{2}}{2}, \sqrt{2}]$），令 $t = \frac{m-1}{m+1}$（$|t| < 0.172$），利用反双曲正切展开：
+  $$\ln m = 2\left(t + \frac{t^3}{3} + \frac{t^5}{5} + \cdots\right), \quad \ln x = k \ln 2 + \ln m$$
+- **快速收敛的 `exp(z)`：** 令 $k = \text{round}(z / \ln 2)$，$r = z - k \ln 2$（$|r| \le 0.35$），则 $e^z = 2^k \cdot e^r$，其中 $e^r = \sum_{i=0}^{20} \frac{r^i}{i!}$ 极快收敛，$2^k$ 可直接用整数快速幂计算。
+
+**2. 代码实现（C++ 兼顾整数快速幂与任意浮点幂）：**
+
+```cpp
+#include <cstdint>
+#include <cmath>
+#include <limits>
+
+constexpr double LN2 = 0.693147180559945309417;
+
+// 整数快速幂 O(log |n|)
+double pow_int(double x, int64_t n) {
+    if (n == 0) return 1.0;
+    if (n < 0) { x = 1.0 / x; n = -n; }
+    double res = 1.0;
+    while (n > 0) {
+        if (n & 1) res *= x;
+        x *= x;
+        n >>= 1;
+    }
+    return res;
+}
+
+double my_ln(double x) {
+    int k = 0;
+    while (x > 1.4142135623730951) { x *= 0.5; ++k; }
+    while (x < 0.7071067811865476) { x *= 2.0; --k; }
+    double t = (x - 1.0) / (x + 1.0), t2 = t * t;
+    double sum = 0.0, term = t;
+    for (int i = 1; i <= 25; i += 2) {
+        sum += term / i;
+        term *= t2;
+        if (std::abs(term) < 1e-17) break;
+    }
+    return k * LN2 + 2.0 * sum;
+}
+
+double my_exp(double z) {
+    int64_t k = static_cast<int64_t>(z / LN2 + (z >= 0 ? 0.5 : -0.5));
+    double r = z - k * LN2;
+    double sum = 1.0, term = 1.0;
+    for (int i = 1; i <= 25; ++i) {
+        term *= r / i;
+        sum += term;
+        if (std::abs(term) < 1e-17) break;
+    }
+    return pow_int(2.0, k) * sum;
+}
+
+double my_pow(double x, double y) {
+    if (y == 0.0) return 1.0;
+    if (x == 0.0) return y > 0 ? 0.0 : std::numeric_limits<double>::infinity();
+    // 若 y 为整数，直接走快速幂（支持负数底数）
+    if (static_cast<double>(static_cast<int64_t>(y)) == y) {
+        return pow_int(x, static_cast<int64_t>(y));
+    }
+    if (x < 0.0) return std::numeric_limits<double>::quiet_NaN();
+    return my_exp(y * my_ln(x));
+}
+```
+
+- **复杂度：** 整数幂 $O(\log |n|)$；浮点幂范围归约 $O(\log |\log x|)$，级数展开常数项 $O(1)$，额外空间 $O(1)$。
+
+**加分项：**
+
+- 工业级数学库（如 glibc `libm` / CUDA `__expf`）不会用 `while` 循环做范围归约，而是直接用位操作解析 **IEEE 754** 的 11 位阶码提取 $k$，并用 **Remez 极小极大逼近多项式** + **FMA** 指令在 5~6 次乘加内达到 $< 1\text{ ULP}$ 误差。
+
+> **⚠️ 雷区：** 直接对任意大的 $z$ 展开 $e^z$ 泰勒级数在负数时会出现严重的**大数相消（Catastrophic Cancellation）**导致精度崩溃；另外整数快速幂中 `n = INT_MIN` 直接写 `-n` 会触发有符号 32 位整数溢出 UB。
+
+**常见追问**：在 GPU 推理算子（如 Softmax / GELU）中，如何利用 IEEE 754 位操作和多项式逼近实现极速低精度的 fast_exp？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6adb7594000000002c0133b4)
+
+---
+
+## 59. 手撕算法：如何非递归实现二叉树的后序遍历？
+
+> 原题 ID：`q6820`
+
+**高频程度**：★★★
+
+**考察点**：二叉树非递归后序遍历的显式栈 + prev 指针状态判定机制，与双栈/逆序前序法的工程对比
+
+**回答框架**：
+
+1) 核心结论：最标准解法是单栈配合 prev 指针追踪最近访问节点，严格按左-右-根顺序输出；2) 核心机制：栈顶节点何时可出栈的充要条件（右子树为空或右子树刚被访问完）；3) 完整代码实现与复杂度分析；4) 两种方法对比：单栈 prev 法 vs 根-右-左逆序法。
+
+**参考回答**：
+
+**回答：**
+
+非递归实现二叉树后序遍历（左 -> 右 -> 根）的关键难点在于：**第一次经过根节点时不能直接访问并出栈，必须等其右子树全部遍历完后才能访问**。最正统且能应对“释放树节点/流式输出”场景的解法是**单栈 + `prev` 指针法**：一路向左压栈，查看栈顶节点 `top`，只有当 `top->right == nullptr` 或 `top->right == prev`（右子树刚访问完）时才访问 `top` 并出栈更新 `prev`，否则转向 `top->right`。
+
+时间复杂度 $O(n)$，空间复杂度 $O(h)$。
+
+**详细展开：**
+
+**1. 单栈 + `prev` 指针状态机：**
+
+- 维护当前指针 `cur` 与上一次刚访问完毕的节点 `prev`。
+- 内层循环将 `cur` 及其所有左后代压栈，直到 `cur == nullptr`。
+- 查看栈顶 `node = st.back()`：
+  - 若 `node->right != nullptr && node->right != prev`：说明右子树存在且尚未访问，令 `cur = node->right` 继续处理右子树。
+  - 否则：说明左、右子树均已处理完毕，弹出 `node` 并记录结果，置 `prev = node`（保持 `cur = nullptr` 以便下轮继续检查新栈顶）。
+
+**2. 代码实现（C++）：**
+
+```cpp
+#include <vector>
+#include <stack>
+
+struct TreeNode {
+    int val;
+    TreeNode *left, *right;
+};
+
+std::vector<int> postorder_iterative(TreeNode* root) {
+    std::vector<int> res;
+    std::stack<TreeNode*> st;
+    TreeNode* cur = root;
+    TreeNode* prev = nullptr;
+
+    while (cur != nullptr || !st.empty()) {
+        // 1. 一路向左压栈
+        while (cur != nullptr) {
+            st.push(cur);
+            cur = cur->left;
+        }
+        // 2. 查看栈顶，判断右子树是否已访问
+        TreeNode* top = st.top();
+        if (top->right != nullptr && top->right != prev) {
+            cur = top->right;
+        } else {
+            st.pop();
+            res.push_back(top->val);
+            prev = top;  // 标记已完成访问
+        }
+    }
+    return res;
+}
+```
+
+- **复杂度：** 每个节点最多入栈一次、出栈一次，时间 $O(n)$；栈空间 $O(h)$（最坏退化链为 $O(n)$，平衡树为 $O(\log n)$）。
+
+**加分项：**
+
+- **与“逆序前序法（根-右-左再 reverse）”对比：** 逆序法代码虽短，但它是把所有结果暂存后再整体反转，**无法实现真正的按后序实时操作**（例如非递归 `delete` 销毁整棵二叉树时，必须先释放子节点再释放父节点，此时只能用单栈 `prev` 法）；若追求 $O(1)$ 空间，则可使用 **Morris 后序遍历**（通过反转左子树右边界链表实现）。
+
+> **⚠️ 雷区：** 弹出 `top` 后忘记将 `cur` 保持为 `nullptr`（或误写 `cur = top->right`）会导致死循环；另外若面试官明确考“非递归销毁二叉树”，千万不要给“根-右-左 + reverse”的取巧解法。
+
+**常见追问**：如果在极度受限的内存环境下要求 O(1) 额外空间（不能使用显式栈或递归），Morris 后序遍历是如何实现的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6ad99bac000000002c010b80)
+
+---
+
+## 60. 手撕算法：给定一个二维网格，如何使用深度优先搜索（DFS）解决岛屿连通块类问题？
+
+> 原题 ID：`q6821`
+
+**高频程度**：★★★
+
+**考察点**：二维网格岛屿连通块 DFS 搜索模板、四方向遍历、原地标记 vs 访问数组与大网格栈溢出防护
+
+**回答框架**：
+
+1) 核心结论：遍历网格寻找未访问陆地并触发 DFS 淹没整块连通区域，时间 O(MN)；2) 核心要点：越界检查、防重复访问（原地修改或 visited 数组）与四方向增量数组；3) 完整代码实现（以岛屿数量/最大面积为例）；4) 工程边界：超大网格递归爆栈改迭代 DFS/BFS 或并查集。
+
+**参考回答**：
+
+**回答：**
+
+二维网格的岛屿连通块问题（如 LeetCode 200 岛屿数量、695 最大岛屿面积）本质是**隐式无向图的连通分量遍历**。标准 DFS 做法是双重循环扫描每个格子，每遇到一个未访问的陆地 `'1'`，就将连通块计数加 1（或计算面积），并启动 DFS 向**上下左右四个方向**递归扩张，把同一岛屿内的所有 `'1'` 标记为已访问（原地改为 `'0'` 或记录在 `visited` 中）。
+
+每个格子最多被访问常数次，时间复杂度 $O(MN)$，最坏空间复杂度 $O(MN)$。
+
+**详细展开：**
+
+**1. 核心模板设计要点：**
+
+- **入队/递归前或入口统一判界：** 在 DFS 入口检查 `r < 0 || r >= m || c < 0 || c >= n || grid[r][c] != '1'`，代码最干净。
+- **防环与防重复：** 进入合法陆地后**立刻**标记为 `'0'`（或 `'2'` 以便后续恢复原数组），再向四个方向递归。
+- **灵活扩展：** DFS 返回 `1 + sum(四方向返回值)` 即可直接求最大岛屿面积；统计触碰边界或水域的边数即可求岛屿周长。
+
+**2. 代码实现（Python 递归版 + 防爆栈迭代版）：**
+
+```python
+from typing import List
+
+def num_islands_and_max_area(grid: List[List[str]]) -> tuple[int, int]:
+    if not grid or not grid[0]:
+        return 0, 0
+    m, n = len(grid), len(grid[0])
+    dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    count = max_area = 0
+
+    # 使用显式栈做迭代 DFS，彻底避免大网格蛇形路径导致的 RecursionError
+    def dfs_iter(sr: int, sc: int) -> int:
+        stack = [(sr, sc)]
+        grid[sr][sc] = '0'  # 入栈时立即标记，防止同节点被重复压栈
+        area = 0
+        while stack:
+            r, c = stack.pop()
+            area += 1
+            for dr, dc in dirs:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < m and 0 <= nc < n and grid[nr][nc] == '1':
+                    grid[nr][nc] = '0'
+                    stack.append((nr, nc))
+        return area
+
+    for i in range(m):
+        for j in range(n):
+            if grid[i][j] == '1':
+                count += 1
+                max_area = max(max_area, dfs_iter(i, j))
+    return count, max_area
+```
+
+- **复杂度：** 时间 $O(MN)$；空间最坏 $O(MN)$（全陆地网格）。
+
+**加分项：**
+
+- 当网格尺寸达到 $1000 \times 1000$ 时，蛇形全陆地网格的递归深度可达 $10^6$，Python 默认递归深度（1000）和 C++ 默认线程栈（8MB）都会**栈溢出**，因此生产代码应首选**显式栈迭代 DFS** 或 **队列 BFS**；如果输入数组是只读的（不能原地改 `'0'`），需改用 `visited` 位图，或事后将 `'2'` 还原为 `'1'`。
+
+> **⚠️ 雷区：** 迭代 DFS/BFS 最容易犯的错是在**出栈/出队时**才标记已访问，这会导致相邻节点被多次重复压入栈/队列，引发内存暴涨和超时，必须在**入栈/入队瞬间**就完成标记。
+
+**常见追问**：如果网格是动态变化的，支持逐个把水域变成陆地并实时查询当前岛屿数量（LeetCode 305），算法该如何改造？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6ad87988000000002a0300ce)
+
+---
+
+## 61. 手撕算法：如何实现二叉树的前序遍历与层序遍历？
+
+> 原题 ID：`q6822`
+
+**高频程度**：★★★
+
+**考察点**：二叉树前序遍历（迭代栈先右后左压栈）与层序遍历（BFS 队列按层定长快照）的核心实现
+
+**回答框架**：
+
+1) 核心结论：前序遍历遵循根-左-右（DFS，用栈），层序遍历按深度逐层展开（BFS，用队列）；2) 关键细节：前序迭代需先压右孩子再压左孩子，层序需在每层开始锁定当前队列长度 sz；3) 完整代码实现（含双算法）；4) 复杂度与工程扩展：空间最坏情况对比。
+
+**参考回答**：
+
+**回答：**
+
+二叉树的前序遍历（根 -> 左 -> 右）属于 **DFS**，非递归实现借助**栈（LIFO）**：弹出栈顶访问后，**先压入右子节点、再压入左子节点**以保证左子树先被弹出。层序遍历属于 **BFS**，借助**队列（FIFO）**：在每一层开始时先记录当前队列长度 `level_size`，内层循环恰好弹出 `level_size` 个节点并将它们的左右孩子依次入队，从而精准划分层级。
+
+两者时间复杂度均为 $O(n)$。
+
+**详细展开：**
+
+**1. 核心实现机制：**
+
+- **前序遍历（迭代栈）：** 栈的后进先出特性决定了必须“右先进、左后进”，才能实现“左先出、右后出”。空节点不入栈可减少无效循环。
+- **层序遍历（BFS 队列）：** 如果不记录 `level_size`，所有节点会混成一维序列；锁定当前层节点数后，可以轻松扩展出“锯齿形（Z字形）层序遍历”、“右视图（每层最后一个节点）”和“每层最大值”。
+
+**2. 代码实现（C++）：**
+
+```cpp
+#include <vector>
+#include <stack>
+#include <queue>
+
+struct TreeNode {
+    int val;
+    TreeNode *left, *right;
+};
+
+// 迭代前序遍历：时间 O(n)，空间 O(h)
+std::vector<int> preorder_traversal(TreeNode* root) {
+    std::vector<int> res;
+    if (!root) return res;
+    std::stack<TreeNode*> st;
+    st.push(root);
+    while (!st.empty()) {
+        TreeNode* cur = st.top();
+        st.pop();
+        res.push_back(cur->val);
+        if (cur->right) st.push(cur->right); // 先压右
+        if (cur->left)  st.push(cur->left);  // 后压左
+    }
+    return res;
+}
+
+// 层序遍历（按层分组）：时间 O(n)，空间 O(w)（w 为最大层宽，最坏 n/2）
+std::vector<std::vector<int>> level_order_traversal(TreeNode* root) {
+    std::vector<std::vector<int>> res;
+    if (!root) return res;
+    std::queue<TreeNode*> q;
+    q.push(root);
+    while (!q.empty()) {
+        int sz = static_cast<int>(q.size()); // 锁定本层节点数
+        std::vector<int> level;
+        level.reserve(sz);
+        for (int i = 0; i < sz; ++i) {
+            TreeNode* cur = q.front();
+            q.pop();
+            level.push_back(cur->val);
+            if (cur->left)  q.push(cur->left);
+            if (cur->right) q.push(cur->right);
+        }
+        res.push_back(std::move(level));
+    }
+    return res;
+}
+```
+
+**加分项：**
+
+- **空间复杂度差异的工程选型：** 对**满二叉树/极宽树**，层序 BFS 队列最坏需存 $n/2$ 个节点，而前序 DFS 栈只需 $O(\log n)$；反之对**极深退化链状树**，DFS 栈需 $O(n)$ 而 BFS 队列只需 $O(1)$。因此树形检索时应根据树的“宽深比”权衡内存峰值。
+
+> **⚠️ 雷区：** 前序遍历迭代写反左右入栈顺序（先压左后压右）会变成“根-右-左”；层序遍历若直接在 `for` 循环条件里写 `i < q.size()` 而不是提前缓存 `sz`，由于循环中不断 `push` 新节点，会导致整棵树被合并到同一层。
+
+**常见追问**：如果只给你一棵二叉树的前序遍历序列和中序遍历序列，如何以 O(n) 时间重建这棵二叉树？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a8c8eaa000000002903c4f0)
+
+---
+
+## 62. 手撕代码：如何基于数组从零实现一个 Map（哈希表）？
+
+> 原题 ID：`q6823`
+
+**高频程度**：★★★
+
+**考察点**：基于数组手写哈希表的冲突解决（拉链法 vs 开放寻址）、位运算取模、负载因子与动态 Rehash 扩容
+
+**回答框架**：
+
+1) 核心结论：哈希表 = 底层数组 + 哈希函数 + 冲突解决 + 动态扩容；2) 关键设计：2 的幂容量位掩码取模、拉链法/线性探测删除墓碑、负载因子 0.75 触发 2 倍 Rehash；3) 完整可运行代码实现（支持 put/get/remove/resize）；4) 工业级优化：SwissTable SIMD 分组探测与哈希洪水防御。
+
+**参考回答**：
+
+**回答：**
+
+基于数组从零实现一个 Map（哈希表），核心由四大模块组成：**底层连续数组**、**哈希函数与桶索引映射**、**哈希冲突解决策略**（拉链法或开放寻址法）以及**基于负载因子的动态扩容（Rehash）**。面试手写推荐**数组 + 开放寻址（线性探测 + 墓碑标记）**或**数组 + 拉链法**：保持数组容量为 $2^k$（用 `hash & (cap - 1)` 替代昂贵的取模运算），当负载因子 `size / cap > 0.75` 时触发 2 倍扩容并重新散列，均摊插入/查找/删除均为 $O(1)$。
+
+**详细展开：**
+
+**1. 核心机制与工程细节：**
+
+- **冲突解决选型：**
+  - **拉链法（Separate Chaining）：** 每个桶挂一条链表，删除简单、耐高负载因子，但指针跳转对 CPU Cache 不友好。
+  - **开放寻址（Open Addressing，如线性探测）：** 所有键值紧凑存在连续数组中，Cache 局部性极佳；但删除时**不能直接置空**（否则会截断后续冲突键的探测链），必须标记为 `DELETED`（墓碑状态），插入时可复用墓碑槽位，扩容时统一清理墓碑。
+- **扩容条件：** 开放寻址下不仅有效元素 `size` 占槽位，墓碑 `tombstones` 也拉长探测链，因此应按 `(size + tombstones) / cap > 0.75` 触发 Rehash。
+
+**2. 代码实现（Python 基于数组 + 线性探测开放寻址）：**
+
+```python
+class ArrayHashMap:
+    _EMPTY = object()
+    _DELETED = object()  # 墓碑标记，防止截断线性探测链
+
+    def __init__(self, init_cap: int = 8):
+        cap = 1
+        while cap < init_cap:
+            cap <<= 1
+        self._cap = cap
+        self._size = 0
+        self._used = 0  # 有效槽位 + 墓碑槽位
+        self._keys = [self._EMPTY] * cap
+        self._vals = [None] * cap
+
+    def _probe(self, key) -> tuple[int, bool]:
+        mask = self._cap - 1
+        idx = hash(key) & mask
+        first_deleted = -1
+        while True:
+            k = self._keys[idx]
+            if k is self._EMPTY:
+                return (first_deleted if first_deleted != -1 else idx), False
+            if k is self._DELETED:
+                if first_deleted == -1:
+                    first_deleted = idx
+            elif k == key:
+                return idx, True
+            idx = (idx + 1) & mask
+
+    def put(self, key, val) -> None:
+        if (self._used + 1) * 4 > self._cap * 3:  # 负载因子 > 0.75 扩容
+            self._resize(self._cap * 2)
+        idx, found = self._probe(key)
+        if not found:
+            if self._keys[idx] is self._EMPTY:
+                self._used += 1
+            self._size += 1
+            self._keys[idx] = key
+        self._vals[idx] = val
+
+    def get(self, key, default=None):
+        idx, found = self._probe(key)
+        return self._vals[idx] if found else default
+
+    def remove(self, key) -> bool:
+        idx, found = self._probe(key)
+        if not found:
+            return False
+        self._keys[idx] = self._DELETED
+        self._vals[idx] = None
+        self._size -= 1
+        return True
+
+    def _resize(self, new_cap: int) -> None:
+        old_keys, old_vals = self._keys, self._vals
+        self._cap = new_cap
+        self._size = self._used = 0
+        self._keys = [self._EMPTY] * new_cap
+        self._vals = [None] * new_cap
+        for k, v in zip(old_keys, old_vals):
+            if k is not self._EMPTY and k is not self._DELETED:
+                self.put(k, v)
+```
+
+- **复杂度：** 均摊 `put/get/remove` 均为 $O(1)$；单次扩容 $O(n)$；空间 $O(n)$。
+
+**加分项：**
+
+- 现代高性能哈希表（如 Google **Abseil SwissTable**、Rust `hashbrown`）在开放寻址基础上，用独立的 1 字节控制元数据数组配合 **SSE2/NEON SIMD 指令**一次并行比对 16 个槽位的 7-bit 哈希指纹，将高负载（87.5%）下的探测退化降至极低。
+
+> **⚠️ 雷区：** 开放寻址删除元素时直接设为 `EMPTY` 是最经典的致命 Bug，会导致同一探测链后面的 key 查不到；此外扩容后如果只按 `size` 而非 `used`（含墓碑）触发，大量删插后数组会填满墓碑导致 `_probe` 死循环。
+
+**常见追问**：在 Redis 等高并发内存数据库中，如果哈希表数据量达到千万级，一次性 Rehash 阻塞主线程怎么办？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a8184c70000000006006453)
+
+---
+
+## 63. 手撕算法：如何实现二分查找？
+
+> 原题 ID：`q6824`
+
+**高频程度**：★★★
+
+**考察点**：二分查找的区间不变量维护（闭区间 vs 左闭右开）、防整数溢出中点计算与 lower_bound 边界模板
+
+**回答框架**：
+
+1) 核心结论：二分查找在单调序列上每次折半缩小搜索空间，时间 O(log n) 空间 O(1)；2) 不变量原则：严格统一区间定义（如 [l, r)）决定循环条件与边界更新；3) 完整代码实现（精确查找 + lower_bound 通用模板）；4) 进阶应用：二分答案（在单调解空间上搜索）。
+
+**参考回答**：
+
+**回答：**
+
+二分查找的核心在于**严格维护搜索区间的循环不变量**，每轮比较中点 `mid` 后排除一半不可能的区间，从而在 $O(\log n)$ 时间、$O(1)$ 空间内定位目标。工程与面试中最推荐统一掌握**左闭右开 `[l, r)`** 的 `lower_bound` 模板（寻找第一个 `>= target` 的下标）：它既能直接处理精确查找、重复元素的左右边界，也能无缝迁移到“二分答案”类最优化问题。
+
+**详细展开：**
+
+**1. 循环不变量与防溢出细节：**
+
+- **防溢出中点：** 必须写 `mid = l + ((r - l) >> 1)`，绝不能写 `(l + r) / 2`（当 `l + r > INT_MAX` 时发生有符号整数溢出）。
+- **精确查找（闭区间 `[l, r]`）：** 循环条件 `l <= r`，区间为空时退出；每次排除 `mid` 本身，更新 `l = mid + 1` 或 `r = mid - 1`。
+- **左边界 `lower_bound`（左闭右开 `[l, r)`）：** 循环条件 `l < r`，初始 `l = 0, r = n`；若 `nums[mid] < target` 则 `l = mid + 1`，否则 `r = mid`。退出时 `l == r` 即为第一个 `>= target` 的位置（若全小于则返回 `n`）。
+- **右边界 `upper_bound`：** 只需把判断条件改为 `nums[mid] <= target`，即可找到第一个 `> target` 的位置。
+
+**2. 代码实现（C++ 精确查找 + 通用 lower_bound）：**
+
+```cpp
+#include <vector>
+
+// 精确查找：存在返回任意匹配下标，否则返回 -1
+int binary_search_exact(const std::vector<int>& nums, int target) {
+    int l = 0, r = static_cast<int>(nums.size()) - 1;
+    while (l <= r) {
+        int mid = l + ((r - l) >> 1);
+        if (nums[mid] == target) return mid;
+        if (nums[mid] < target) l = mid + 1;
+        else r = mid - 1;
+    }
+    return -1;
+}
+
+// 返回第一个 >= target 的下标（范围为 [0, n]）
+int lower_bound_idx(const std::vector<int>& nums, int target) {
+    int l = 0, r = static_cast<int>(nums.size());
+    while (l < r) {
+        int mid = l + ((r - l) >> 1);
+        if (nums[mid] < target) l = mid + 1;
+        else r = mid;
+    }
+    return l;
+}
+```
+
+- **复杂度：** 时间 $O(\log n)$，空间 $O(1)$。
+
+**加分项：**
+
+- 在现代 CPU 上，标准二分查找由于分支预测失误率高达 50%（每次跳转几乎随机），在热路径上常改用 **Branchless Binary Search**（利用条件移动指令 `cmov` 消除分支跳转）或 **Eytzinger 内存布局**（将二分树按 BFS 层序排布提升 Cache 预取命中率）。
+
+> **⚠️ 雷区：** 混用闭区间和左闭右开规则（例如 `while (l < r)` 却写 `r = mid - 1` 或 `l = mid`）极易引发漏检最后一个元素或死循环；此外在求 `lower_bound` 后若要判断目标是否存在，必须先校验 `idx < n && nums[idx] == target`。
+
+**常见追问**：如果数组经过了未知次数的循环旋转（如 [4,5,6,7,0,1,2]），且可能包含重复元素，二分查找的边界条件和时间复杂度会如何变化？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a700d7400000000350155ba)
+
+---
+
+## 64. 手撕算法：如何基于前缀和与哈希表求解连续子数组和问题？
+
+> 原题 ID：`q6825`
+
+**高频程度**：★★★
+
+**考察点**：前缀和配哈希表将 O(n^2) 区间和枚举降维为 O(n) 的两数之差问题，及含负数/同余变体处理
+
+**回答框架**：
+
+1) 核心结论：利用区间和 pre[j] - pre[i] = k，将问题转化为哈希表统计历史前缀和 pre[j] - k 的出现次数；2) 关键细节：初始插入 {0: 1}，边遍历边查表再更新防跨位误计；3) 完整代码实现（和为 K 的子数组 + 同余倍数的变体）；4) 适用边界：为何含负数时不能用滑动窗口。
+
+**参考回答**：
+
+**回答：**
+
+求解连续子数组和问题（如 LeetCode 560“和为 $k$ 的子数组个数”、LeetCode 523“和为 $k$ 倍数的连续子数组”）的核心范式是**前缀和 + 哈希表**：设 $P[j] = \sum_{t=0}^{j-1} nums[t]$，则子数组 $nums[i..j-1]$ 的和为 $P[j] - P[i] = k$，等价于查找在 $j$ 之前有多少个位置 $i$ 满足 $P[i] = P[j] - k$。
+
+通过哈希表实时记录每个前缀和出现的次数（或最早下标），可在 **$O(n)$ 时间、$O(n)$ 空间**内完成求解，彻底摆脱 $O(n^2)$ 双重枚举。
+
+**详细展开：**
+
+**1. 核心逻辑与两类高频题型：**
+
+- **计数型（和为 $k$，LeetCode 560）：** 哈希表存 `{前缀和: 出现次数}`，初始化 `{0: 1}` 代表空前缀（支持从下标 0 开始的子数组）。遍历到当前前缀和 `pre` 时，先累加 `cnt[pre - k]` 到答案，再将 `cnt[pre] += 1`。
+- **存在性/最长长度型（和为 $k$ 的倍数，LeetCode 523）：** 根据同余定理，$(P[j] - P[i]) \bmod k == 0 \iff P[j] \bmod k == P[i] \bmod k$。哈希表改存 `{余数: 最早出现下标}`（初始 `{0: -1}`），当相同余数再次出现且 `j - first_idx[rem] >= 2` 时即找到长度 $\ge 2$ 的合法子数组。
+
+**2. 代码实现（Python）：**
+
+```python
+from typing import List
+from collections import defaultdict
+
+# 题型 1：统计和为 k 的连续子数组个数（支持负数与 0）
+def subarray_sum_count(nums: List[int], k: int) -> int:
+    cnt = defaultdict(int)
+    cnt[0] = 1  # 空前缀和为 0，出现 1 次
+    pre = ans = 0
+    for x in nums:
+        pre += x
+        ans += cnt[pre - k]  # 必须先查后存，防止 k=0 时把当前位置算作自身
+        cnt[pre] += 1
+    return ans
+
+# 题型 2：是否存在长度 >= 2 且和为 k 倍数的连续子数组
+def check_subarray_sum_multiple(nums: List[int], k: int) -> bool:
+    first_idx = {0: -1}
+    pre = 0
+    for i, x in enumerate(nums):
+        pre += x
+        rem = pre % k if k != 0 else pre
+        if rem in first_idx:
+            if i - first_idx[rem] >= 2:
+                return True
+        else:
+            first_idx[rem] = i  # 只保留最早下标以最大化子数组长度
+    return False
+```
+
+- **复杂度：** 时间 $O(n)$，空间 $O(\min(n, k))$（同余题）或 $O(n)$（精确和题）。
+
+**加分项：**
+
+- 当面试官追问“能否用双指针/滑动窗口做到 $O(1)$ 空间”时，应精准指出：**仅当数组元素全为非负数时**，窗口右扩和单调不减、左缩和单调不增，才可用滑动窗口；一旦存在负数，单调性被破坏，滑动窗口失效，必须用前缀和 + 哈希表。
+
+> **⚠️ 雷区：** 忘记初始化 `cnt[0] = 1` 会漏掉所有从索引 0 开始的合法子数组；若在 `k == 0` 时错误地先执行 `cnt[pre] += 1` 再累加 `cnt[pre - k]`，会把空子数组误计入答案；此外在 C++ 中做同余取模时，负数前缀和需用 `((pre % k) + k) % k` 归一化到非负区间。
+
+**常见追问**：如果把一维数组扩展为二维矩阵，如何高效统计元素和等于目标值 target 的子矩阵个数（LeetCode 1074）？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a6b6aee0000000005022bc0)
+
+---
+
+## 65. 手撕算法与底层原理：求解斐波那契数列时，递归相比动态规划有哪些不足（如时间复杂度与栈溢出）？递归与动态规划编译生成的底层汇编指令分别有什么特点？
+
+> 原题 ID：`q6826`
+
+**高频程度**：★★★
+
+**考察点**：斐波那契朴素递归与动态规划的时空复杂度差异，以及两者编译后 x86-64 汇编在栈帧、调用与寄存器流水上的本质区别
+
+**回答框架**：
+
+1) 核心结论：朴素递归存在指数级重复计算与栈溢出风险，DP 压缩为 O(n) 时间 O(1) 空间；2) 代码对比：给出递归、滚动 DP 与 O(log n) 矩阵快速幂思路；3) 底层汇编对比：递归高频 call/push/ret 栈帧开销 vs DP 纯寄存器紧循环高 IPC；4) 编译器优化边界：尾递归优化为何不适用于双分支朴素递归。
+
+**参考回答**：
+
+**回答：**
+
+求解斐波那契数列时，朴素递归 `fib(n-1) + fib(n-2)` 相比动态规划有两大硬伤：一是**大量重叠子问题导致指数级时间复杂度 $O(\phi^n)$（约 $O(1.618^n)$）**，二是**递归深度 $O(n)$ 消耗调用栈，深度过大直接触发 Stack Overflow**；而滚动变量 DP 只需 **$O(n)$ 时间、$O(1)$ 空间**。
+
+在底层汇编层面，递归版本充斥着栈帧开辟、寄存器压栈、`call`/`ret` 跳转与访存开销，而 DP 版本经 `-O2` 编译后退化为**零栈帧、纯寄存器运算（`add`/`mov`/`dec`/`jne`）的紧循环**，指令流水线与缓存效率天差地别。
+
+**详细展开：**
+
+**1. 代码实现对比（C++）：**
+
+```cpp
+#include <cstdint>
+
+// 朴素递归：时间 O(1.618^n)，栈空间 O(n)
+uint64_t fib_rec(int n) {
+    if (n <= 1) return n;
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+// 滚动动态规划：时间 O(n)，空间 O(1)
+uint64_t fib_dp(int n) {
+    if (n <= 1) return n;
+    uint64_t a = 0, b = 1;
+    for (int i = 2; i <= n; ++i) {
+        uint64_t c = a + b;
+        a = b;
+        b = c;
+    }
+    return b;
+}
+```
+
+**2. 编译生成的底层汇编特点（x86-64 `-O2` 视角）：**
+
+- **递归汇编特点（高栈帧与控制流开销）：**
+  - 每次调用需执行函数序言（`push rbx`、`sub rsp, ...`）保存被调用者保存寄存器和返回地址，并在栈上维护局部状态。
+  - 存在两次函数调用（`call fib_rec`）：第一次调用返回后将结果暂存到 `rbx`，再发起第二次递归调用（即使编译器对第二个分支做了部分尾递归循环化，第一个 `call` 仍无法消除），最后 `add`、`pop rbx`、`ret`。
+  - 频繁压栈/弹栈消耗栈空间并干扰返回地址预测栈（RSB），分支与调用密度高。
+- **动态规划汇编特点（纯寄存器紧循环）：**
+  - **完全不分配栈帧**（无 `push`/`pop`/`sub rsp`），`a, b, i` 全程驻留在通用寄存器（如 `rax, rdx, rcx`）中。
+  - 核心循环体仅需 3~4 条指令（`lea r8, [rax + rdx]`、`mov rax, rdx`、`mov rdx, r8`、`dec ecx`、`jne .L_loop`），无内存读写，CPU 超标量乱序执行 IPC 极高，且 `-O3` 还可自动**循环展开（Loop Unrolling）**进一步降低分支比例。
+
+**加分项：**
+
+- 当 $n$ 极大（如 $n = 10^{18}$ 取模）时，可利用状态转移矩阵 $\begin{pmatrix}1 & 1 \\ 1 & 0\end{pmatrix}^n$ 做**矩阵快速幂**，将时间复杂度进一步降至 **$O(\log n)$**；而单分支尾递归 `fib_tail(n, a, b)` 在开启 `-O2` 后可被编译器执行 **TCO（尾调用优化）**，直接生成与 DP 等价的纯寄存器跳转循环。
+
+> **⚠️ 雷区：** 容易误以为开启 `-O2` 就能把朴素递归 `fib(n-1) + fib(n-2)` 自动优化成 $O(n)$ 迭代——实际上它属于**树形双递归**而非尾递归，编译器无法将其自动消除为单循环；另外 `uint64_t` 最多精确存储到 `fib(93)`，`fib(94)` 起就会溢出。
+
+**常见追问**：如果把斐波那契 DP 改为带备忘录的记忆化递归（Top-Down Memoization），它的汇编行为和缓存局部性与自底向上迭代 DP 相比还有哪些差距？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a61dc310000000001002466)
+
+---
+
+## 66. 手撕算法：如何实现无精度误差的数组平均数计算（防止求和溢出与浮点误差累积，如采用 __int128 结合长除法模拟高精度小数输出）？
+
+> 原题 ID：`q6827`
+
+**高频程度**：★★★
+
+**考察点**：大数组精确均值计算的 __int128 防求和溢出、负数符号处理与整数长除法模拟任意精度小数输出
+
+**回答框架**：
+
+1) 核心结论：先用 __int128 累加防 64 位求和溢出，再用整数长除法模拟小数位输出，彻底消除 IEEE 754 浮点舍入误差；2) 核心细节：负数取模/符号分离、商与余数拆分、指定小数位四舍五入；3) 完整 C++ 代码实现与复杂度分析；4) 备选方案：无 __int128 环境下的商余累加法。
+
+**参考回答**：
+
+**回答：**
+
+计算整数数组的无精度误差平均值面临两个经典陷阱：一是**直接累加发生 64 位整数溢出**（例如 $10^6$ 个 $10^{18}$ 量级的 `int64_t` 相加超过 $2^{63}-1$），二是**转为 `double` 计算引入 IEEE 754 53-bit 尾数截断误差**（如 $1/3$ 或大数加小数丢失低位）。
+
+标准解法是：**使用 `__int128` 精确累加总和，分离正负号后求出整数部分 `sum / n` 和余数 `sum % n`，再通过模拟手工长除法（每次 `rem *= 10; digit = rem / n; rem %= n`）精确输出任意位数的小数**，全程零浮点运算。
+
+**详细展开：**
+
+**1. 核心算法与边界处理：**
+
+- **防求和溢出：** GCC/Clang 在 64 位平台原生支持 `__int128`（最大约 $1.7 \times 10^{38}$），足以安全容纳 $10^{18}$ 个 `int64_t` 求和而不溢出。若编译器不支持 `__int128`（如 MSVC），可用**商余累加法**：维护 `(quotient, remainder)`，每加一个 `x`，更新 `q += x / n; r += x % n; q += r / n; r %= n`。
+- **负数处理：** 必须先判断总和 `sum < 0`，记录负号后转为无符号 `unsigned __int128`（避免 `-INT128_MIN` 溢出），再统一对非负数做整数除法与长除法。
+- **四舍五入（可选）：** 若要求保留 `precision` 位小数并四舍五入，多算第 `precision + 1` 位，若 $\ge 5$ 则向高位模拟十进制进位（注意 `9.999` 连续进位到整数部分的情况）。
+
+**2. 代码实现（C++ `__int128` + 长除法，支持负数与任意小数位）：**
+
+```cpp
+#include <vector>
+#include <string>
+#include <cstdint>
+#include <algorithm>
+
+static std::string u128_to_string(unsigned __int128 v) {
+    if (v == 0) return "0";
+    std::string s;
+    while (v > 0) {
+        s.push_back(static_cast<char>('0' + (v % 10)));
+        v /= 10;
+    }
+    std::reverse(s.begin(), s.end());
+    return s;
+}
+
+// 计算整数数组的精确均值，输出 precision 位小数（截断或可扩展四舍五入）
+std::string exact_average(const std::vector<int64_t>& nums, int precision) {
+    if (nums.empty()) return "0";
+    __int128 sum = 0;
+    for (int64_t x : nums) sum += x;
+
+    bool neg = sum < 0;
+    unsigned __int128 abs_sum = neg
+        ? static_cast<unsigned __int128>(-(sum + 1)) + 1
+        : static_cast<unsigned __int128>(sum);
+    unsigned __int128 n = static_cast<unsigned __int128>(nums.size());
+
+    unsigned __int128 int_part = abs_sum / n;
+    unsigned __int128 rem = abs_sum % n;
+
+    std::string res;
+    if (neg && (int_part > 0 || rem > 0)) res.push_back('-');
+    res += u128_to_string(int_part);
+    if (precision > 0) {
+        res.push_back('.');
+        for (int i = 0; i < precision; ++i) {
+            rem *= 10;
+            res.push_back(static_cast<char>('0' + (rem / n)));
+            rem %= n;
+        }
+    }
+    return res;
+}
+```
+
+- **复杂度：** 时间 $O(N + P)$（$N$ 为数组长度，$P$ 为小数位数），空间 $O(P)$。
+
+**加分项：**
+
+- 如果输入本身是**浮点数数组**而非整数数组，防止大数吃小数误差的工业标准做法是 **Kahan 求和算法**（维护补偿变量 `c` 捕获每次加法的低位舍入误差）或 **Welford 在线均值/方差算法**（`mean += (x - mean) / k`，常用于 LayerNorm / BatchNorm 数值稳定计算）。
+
+> **⚠️ 雷区：** 切忌用 `avg += (double)x / n` 以为能防溢出且无误差——每次除法都会引入截断误差并随 $N$ 累积；此外当 `sum < 0` 且整数部分为 `0`（如 `-0.25`）时，容易漏掉负号或对负余数直接长除导致输出非法 ASCII 字符。
+
+**常见追问**：如果数组元素是分布式存储在 1000 台机器上的超大规模浮点流，如何设计数值稳定的分布式均值与方差归约算法？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a5439b6000000001603e5dc)
+
+---
+
+## 67. 手撕算法：如何实现合并两个有序链表？
+
+> 原题 ID：`q6828`
+
+**高频程度**：★★★
+
+**考察点**：合并两个有序链表的哨兵头节点（Dummy Node）迭代拼接 O(1) 空间实现，及递归爆栈与多路归并扩展
+
+**回答框架**：
+
+1) 核心结论：使用哨兵头节点 dummy + 尾指针 tail 迭代比较并复用原节点，时间 O(m+n) 空间 O(1)；2) 关键细节：退出循环后直接拼接剩余非空链表，无需逐个遍历；3) 完整代码实现与复杂度分析；4) 进阶扩展：合并 K 个有序链表的最小堆与分治归并。
+
+**参考回答**：
+
+**回答：**
+
+合并两个升序链表（LeetCode 21）的最优解法是**哨兵节点（Dummy Node）+ 双指针迭代拼接**：在栈上创建一个虚拟头节点 `dummy` 和游标指针 `tail`，每轮比较 `l1->val` 与 `l2->val`，将较小节点直接挂到 `tail->next` 并推进对应指针；当其中一条链表耗尽时，**直接把另一条非空链表的剩余整段接到 `tail->next`**。
+
+整个过程复用原链表节点、无堆内存分配，时间复杂度 $O(m + n)$，空间复杂度 $O(1)$。
+
+**详细展开：**
+
+**1. 迭代法 vs 递归法取舍：**
+
+- **迭代法（生产首选）：** 空间严格 $O(1)$，引入 `dummy` 哨兵后彻底消除了“初始化结果链表头节点”的空指针特判分支，代码简洁且无爆栈风险。
+- **递归法：** 虽然代码仅 5 行，但调用栈深度高达 $m + n$，当链表长度超过 $10^5$ 时会直接触发 **Stack Overflow**，不适合工程使用。
+
+**2. 代码实现（C++ 迭代版）：**
+
+```cpp
+struct ListNode {
+    int val;
+    ListNode* next;
+    ListNode(int x = 0, ListNode* n = nullptr) : val(x), next(n) {}
+};
+
+ListNode* merge_two_lists(ListNode* l1, ListNode* l2) {
+    ListNode dummy(0);       // 栈上哨兵节点，避免 new/delete 堆开销与泄漏
+    ListNode* tail = &dummy;
+
+    while (l1 != nullptr && l2 != nullptr) {
+        if (l1->val <= l2->val) { // <= 保证归并排序的稳定性
+            tail->next = l1;
+            l1 = l1->next;
+        } else {
+            tail->next = l2;
+            l2 = l2->next;
+        }
+        tail = tail->next;
+    }
+    // 直接挂载剩余非空链表，O(1) 完成收尾
+    tail->next = (l1 != nullptr) ? l1 : l2;
+    return dummy.next;
+}
+```
+
+- **复杂度：** 时间最坏 $O(m + n)$，最好 $O(\min(m, n))$；额外空间 $O(1)$。
+
+**加分项：**
+
+- 比较条件写成 `l1->val <= l2->val`（而非 `<`）可以保持**稳定性**，这对将此函数作为**链表归并排序（LeetCode 148）**的子例程非常关键。
+- 若扩展为**合并 $K$ 个有序链表（LeetCode 23）**，有两种 $O(N \log K)$ 解法：一是维护大小为 $K$ 的**最小堆**（空间 $O(K)$），二是**自底向上两两分治归并**（空间可优化到 $O(1)$）。
+
+> **⚠️ 雷区：** C++ 中习惯用 `ListNode* dummy = new ListNode(0);` 却在 `return dummy->next;` 前忘记 `delete dummy` 会造成内存泄漏，直接声明栈对象 `ListNode dummy(0);` 即可根治；此外切忌在循环结束后再用 `while` 逐个遍历剩余链表，直接指针赋值 `tail->next = l1 ? l1 : l2` 即可。
+
+**常见追问**：如果要求对一条无序单链表进行 O(n log n) 时间、O(1) 空间的原地排序（LeetCode 148），如何复用合并两个有序链表来实现？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a40e01700000000080316f6)
 
 ---

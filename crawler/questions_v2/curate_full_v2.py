@@ -69,6 +69,13 @@ AI_DOMAINS = {
 # them in the same deterministic pipeline, but retain separately reviewed
 # rules and a separate raw-record archive so provenance remains clear.
 EXTRA_DOMAINS = {
+    "cpp": "C++",
+    "ai-platform": "AI 平台与集群调度",
+    "ai-kvcache": "KV Cache 与显存优化",
+    "ai-inference": "推理引擎与框架",
+    "ai-distributed": "分布式训练与集合通信",
+    "ai-cuda": "算子、CUDA 与编译优化",
+    "ai-coding": "AI Infra 手撕与编程",
     "algorithm": "算法与数据结构",
     "behavioral": "行为与项目面试",
     "design-pattern": "设计模式",

@@ -1,6 +1,6 @@
 # 大模型预训练
 
-> 题目数量：**55** ｜ 渲染时间：自动 ｜ 源：authored/llm-pretraining.jsonl
+> 题目数量：**58** ｜ 渲染时间：自动 ｜ 源：authored/llm-pretraining.jsonl
 
 ---
 
@@ -1763,5 +1763,151 @@ ZeRO-3 每步前向确实要 all-gather 参数，通信量约为模型参数量�
 实际调参时常用 ds_config 里的 stage3_prefetch_bucket_size、stage3_param_persistence_threshold、stage3_max_live_parameters 等控制显存与通信的权衡。
 
 **常见追问**：一次对话烧了 10 万 token，你会从哪些环节降本？
+
+---
+
+## 56. 大模型训练中 FP16 与 BF16 在数值稳定性上有何区别（为何 FP16 需要 Loss Scaling 而 BF16 可能出现静默精度退化）？线上训练遇到 Loss Spike 时应如何排查和处理？
+
+> 原题 ID：`q6879`
+
+**高频程度**：★★★
+
+**考察点**：考察混合精度底层 IEEE 754 数值表示、FP16 下溢与 BF16 舍入误差机理，以及线上大规模训练 Loss Spike 的系统化排障。
+
+**回答框架**：
+
+1) 核心结论：FP16 指数位窄导致梯度下溢/激活上溢，必须 Loss Scaling；BF16 指数位与 FP32 一致无需 Loss Scaling，但尾数位仅 7-bit 易在大权重小更新下发生静默精度退化；2) IEEE 754 位宽与定量边界对比；3) 静默退化机制与对策（FP32 Master Weights / 随机舍入）；4) 线上 Loss Spike 四步排障与止血手册。
+
+**参考回答**：
+
+**回答：**
+
+FP16 与 BF16 的核心数值差异源于指数位与尾数位的分配：FP16（1+5+10）动态范围极窄，反向梯度极易下溢为 0，必须配合动态 Loss Scaling；BF16（1+8+7）拥有与 FP32 相同的动态范围，基本免疫上下溢，但 7-bit 尾数导致相对精度仅约 $0.78\%$，在长周期训练或无 FP32 Master Weights 时会出现更新被吞噬、累加误差放大等**静默精度退化**。
+
+面对线上 Loss Spike，需按“止血隔离 -> 数据/梯度定位 -> 数值/架构根治”的闭环排查。
+
+**详细展开：**
+
+**1. FP16 vs BF16 数值特性与稳定性对比**
+- **FP16（1 符号 + 5 指数 + 10 尾数）**：最大正规数 $65504$，最小正规数 $6.1\times 10^{-5}$。反向传播中大量梯度落在 $10^{-6} \sim 10^{-8}$，直接下溢归零导致权重不更新；而大激活值又容易超 $65504$ 变 `Inf/NaN`。因此必须用 **Dynamic Loss Scaling**：前向后将 Loss 乘以缩放因子 $S$（如 $2^{16}$），把梯度整体右移进 FP16 表示区，反传后再除以 $S$ 并在遇到 `Inf/NaN` 时自动跳过该步并减半 $S$。
+- **BF16（1 符号 + 8 指数 + 7 尾数）**：最大约 $3.39\times 10^{38}$，与 FP32 一致，无需 Loss Scaling。但它的最小相对步长（ULP）为 $2^{-7} \approx 0.0078$：当权重 $|w| = 1.0$ 而单步更新 $|\eta g| = 10^{-4}$ 时，在 BF16 下 $1.0 + 10^{-4} = 1.0$（更新被完全舍入吞噬）；此外在超长序列归约、Softmax 或大 Batch 梯度累加中，低尾数位会引起显著的**静默精度退化**（Loss 不炸但收敛天花板变差）。
+- **应对**：严格维护 **FP32 Master Weights + FP32 优化器状态 + FP32 梯度累加与归约（AllReduce）**；若显存受限做纯 BF16 权重更新，需开启 **Stochastic Rounding（随机舍入）** 保证无偏期望。
+
+**2. 线上 Loss Spike 排查与处理 SOP**
+- **第一步：现场监控取证**：拉取 Spike 前后 50 步的 `grad_norm`、`max_abs_logit`、每层激活范数、Adam 二阶矩 `v_t` 及触发 step 的数据样本 ID，判断是“单点尖刺后自愈”还是“不可逆发散”。
+- **第二步：数据与硬件排雷**：将触发步的 Micro-batch 单独复现。80% 的突发尖刺源于脏数据（超长重复乱码、损坏多模态样本、未截断的极端长文本）或单卡硬件静默计算错误（SDC / ECC 报错）。
+- **第三步：快速止血恢复**：回滚到 Spike 前 100~200 步的健康 Checkpoint，跳过异常数据区间（Skip Bad Data），必要时临时将学习率下调 10%~20% 或增大梯度裁剪阈值敏感度（如 `clip_grad_norm=1.0`）。
+- **第四步：架构与超参根治**：若频繁复发，检查是否缺少 **QK-Norm** 或 **Z-loss**（抑制 `lm_head` logits 漂移），调小 AdamW $\beta_2$（如从 0.999 降至 0.95）加快二阶矩对突变的响应，增大 `eps`（如 $10^{-8} \to 10^{-6}$），并确保 Softmax / RMSNorm / Cross-Entropy 强制在 FP32 下执行。
+
+**加分项：**
+
+在千卡级集群训练中，若跳过数据且回滚后仍在随机位置频繁爆 Loss Spike，需高度怀疑 **GPU 静默数据损坏（SDC，Silent Data Corruption）**：某些故障卡不报 Xid/ECC 错误但偶尔算错几个 bit，导致 AllReduce 污染全局梯度。生产中需通过轻量级确定性校验（如周期性对固定输入做前向 Checksum 对比或运行 `dcgmi diag`）踢出坏卡。
+
+> **⚠️ 雷区：**
+> 切忌以为“用了 BF16 就完全不会出数值问题，可以全链路纯 BF16”；若把优化器状态、Master Weights 或 Softmax/Cross-Entropy 也降到 BF16，极易出现 Loss 平台期抬高、下游评测莫名掉点的静默退化，排查成本极高。
+
+**常见追问**：在 FP8 混合精度训练（如 DeepSeek-V3）中，为什么必须引入细粒度（Tile-wise / Block-wise）动态缩放因子，而不能像 FP16 那样只用全局 Tensor-wise Loss Scaling？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b24faa90000000013006956)
+
+---
+
+## 57. 在大模型预训练中，为什么训练数据必须做 Shuffle、去重和领域配比？Tokenizer 词表大小应如何确定，以及序列 Packing 是如何实现的？
+
+> 原题 ID：`q6880`
+
+**高频程度**：★★★
+
+**考察点**：考察大模型预训练数据工程与输入管线核心机制，涵盖 Shuffle/去重/配比原理、Tokenizer 词表权衡及 FlashAttention 序列 Packing 实现。
+
+**回答框架**：
+
+1) 核心结论：数据工程决定模型能力上限与收敛效率，Tokenizer 决定压缩率与算力分配，Packing 决定 GPU MFU；2) Shuffle、去重与领域配比的数学与实证依据；3) 词表大小的四维权衡；4) 序列 Packing 的防跨文档污染实现（4D Mask / cu_seqlens / Position IDs 重置）。
+
+**参考回答**：
+
+**回答：**
+
+- 预训练数据的 Shuffle、去重与领域配比分别解决 **SGD 分布平稳性、记忆过拟合与多能力帕累托最优**三大问题；
+- Tokenizer 词表大小本质是在“序列压缩率（省 Attention 算力）”与“Embedding/`lm_head` 显存算力及长尾词欠训练”之间找平衡；
+- 而序列 Packing 则通过将短文档拼接到固定上下文长度并隔离跨文档注意力，消除 Padding 浪费、将有效 Token 利用率（MFU）推近 100%。
+
+**详细展开：**
+
+**1. 数据预处理三大核心操作**
+- **全局 Shuffle**：SGD/Adam 假设每个 Batch 近似独立同分布（i.i.d.）。若按数据源或网站顺序喂入，梯度方向会出现严重时序相关性，导致模型剧烈震荡与灾难性遗忘。生产中需做分布式全局 Shuffle（或大窗口分层 Shuffle），确保每步梯度的领域方差最小。
+- **去重（Deduplication）**：包含 Exact Dedup（URL/文档级哈希）与 Fuzzy Dedup（MinHash + LSH 近似去重、语义去重）。大量重复语料不仅浪费宝贵算力，还会引发严重记忆化（逐字背诵隐私/模板）并显著恶化 Loss 曲线（Double Descent 退化）。
+- **领域配比（Domain Mixing）**：不同语料（网页、代码、数学、论文、书籍）的信息密度和 Scaling 曲线截然不同。需借助小模型代理实验（如 DoReMi、RegMix）寻找最优配比，并在退火阶段（Annealing/Decay）大幅拉高高质数学、代码与合成数据占比。
+
+**2. Tokenizer 词表大小如何确定**
+- **增大词表的收益**：压缩率提高（同样文本切出的 Token 数更少），直接降低 Prefill/Decode 长度与 $O(L^2)$ 注意力开销，尤其对中文、多语言和代码收益显著。
+- **增大词表的代价**：① `embed_tokens` 与 `lm_head` 参数量为 $2 V \cdot d$，在大词表（如 152K）+ 轻量模型上占比极大，且 Cross-Entropy 显存峰值与 $B \cdot L \cdot V$ 成正比；② 词表过大导致低频长尾 Token 出现次数不足，出现“欠训练/幽灵 Token”。
+- **经验区间**：纯英模型常选 32K~64K，现代多语言/代码主力模型普遍收敛在 **100K~152K**（如 LLaMA3 128K、Qwen 152K），并对齐 64/128 的倍数以适配 Tensor Core。
+
+**3. 序列 Packing 的工程实现**
+- **朴素拼接的问题**：将多条短文档用 `<eos>` 拼满 4K/8K 窗口，如果不加隔离，后一篇文档的 Token 会 Attend 到前一篇无关文档（Cross-document Contamination），污染语义和长距离依赖。
+- **标准防污染实现**：
+  1. **打包算法**：采用 Best-Fit Decreasing（BFD）或贪心拼接，减少尾段 Padding 与文档截断。
+  2. **块对角注意力掩码（Block-Diagonal Mask）**：在 FlashAttention-2/3 中不显式构造巨大的 $O(L^2)$ 4D Mask，而是传入累积序列长度数组 `cu_seqlens = [0, l1, l1+l2, ...]` 调用 `flash_attn_varlen_func`，在 SRAM 内核级直接屏蔽跨文档交互，零额外显存。
+  3. **重置 Position IDs**：每遇到新文档边界，将 RoPE 的 `position_ids` 重置为 `0, 1, 2, ...`，防止后段文档被迫从大位置索引开始。
+
+**加分项：**
+
+在 Packing 场景下，若开启了 **Sequence Parallel / Context Parallel（CP，如 Ring Attention）**，不同卡切分到的子序列包含的文档长度分布极不均衡，容易出现负载倾斜（Load Imbalance）。高阶工程实践会采用 **Zig-Zag / Striped 切分** 或在 Packing 阶段做 **Document-length Balanced Packing**，确保每张卡的 Attention 有效计算量严格一致。
+
+> **⚠️ 雷区：**
+> 切忌只讲“把短文本拼成一条长文本并用 `<eos>` 分隔”就结束——如果漏掉 `cu_seqlens` 块对角隔离和 `position_ids` 重置，在 SFT 阶段尤其致命，会导致模型把上一条指令的回答风格错误迁移到下一条完全无关的样本上。
+
+**常见追问**：在使用 `flash_attn_varlen_func` 做序列 Packing 时，每条样本的 Token 数量差异很大，计算 Cross-Entropy Loss 时应该按“Token 级平均”还是“文档级平均”，两者对训练动态有何不同？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b24faa90000000013006956)
+
+---
+
+## 58. BF16 训练中 Attention Logits 溢出是如何发生的？Softmax、LayerNorm/RMSNorm、参数初始化与残差缩放如何影响训练稳定性？
+
+> 原题 ID：`q6881`
+
+**高频程度**：★★★
+
+**考察点**：考察深层 Transformer 数值稳定性根因，涵盖 BF16 Attention Logits 溢出机理、安全 Softmax、RMSNorm/QK-Norm 及残差缩放初始化。
+
+**回答框架**：
+
+1) 核心结论：Logits 爆炸源于权重范数增长与 Q/K 高度共线导致的点积发散，需通过架构归一化、数值安全算子与尺度守恒初始化协同抑制；2) Attention Logits 溢出与熵坍缩机理；3) Softmax 与 RMSNorm/QK-Norm 的稳定作用；4) 参数初始化与残差缩放公式（$1/\sqrt{2L}$ / $\mu$P）。
+
+**参考回答**：
+
+**回答：**
+
+BF16 虽然动态范围高达 $3.39\times 10^{38}$、不易像 FP16 那样直接算术上溢，但 Attention Logits $s_{ij} = \frac{q_i^T k_j}{\sqrt{d_k}}$ 若持续飙升（如超过 $10^2 \sim 10^3$），会在 Softmax 中触发**指数饱和与梯度消失（Attention Entropy Collapse）**，或因 BF16 低尾数位在 `exp` 与累加时产生剧烈数值震荡，最终引发 Loss Spike 甚至 `NaN`。
+
+解决该问题必须靠**安全 FP32 Softmax、Pre-RMSNorm + QK-Norm、以及深度相关的残差缩放初始化**四道防线。
+
+**详细展开：**
+
+**1. BF16 下 Attention Logits 溢出的发生链路**
+- 随着训练推进，$W_Q, W_K$ 权重谱范数增大，且部分 Token（如 Sink Token）的隐藏状态幅值出现离群峰值（Outlier）。即便除以 $\sqrt{d_k}$，点积 $q_i^T k_j / \sqrt{d_k}$ 仍可能飙升至数百甚至上千。
+- **双杀后果**：① 若未做安全缩放，`exp(89)` 就会突破 FP32/BF16 的有限边界（$e^{88.72} \approx 3.4\times 10^{38}$）直接产出 `Inf/NaN`；② 即使减去最大值防 `Inf`，极端大的 Logit 差值也会让 Softmax 退化为近似 One-hot 分布，雅可比矩阵 $J = \text{diag}(p) - p p^T \to 0$，导致反向梯度断崖式衰减或局部突变。
+
+**2. Softmax 与 LayerNorm / RMSNorm 的稳定机制**
+- **Safe Softmax（FP32 强制升级）**：必须执行 $\text{softmax}(x_i) = \frac{e^{x_i - m}}{\sum_j e^{x_j - m}}$（$m = \max_j x_j$），且 `exp` 和求和操作强制提升至 FP32 精度（FlashAttention 内部用 FP32 维护 online `m` 和 `l`）。
+- **Pre-Norm（RMSNorm）**：相比 Post-Norm，Pre-Norm 保留了一条直通底层的无损恒等残差路径，显著缓解深层梯度消失；但缺点是随着层数加深，残差流方差呈线性增长（$\text{Var}(x_L) \propto L$），导致深层输入幅值偏大。
+- **QK-Norm 与 Logit Soft-Capping**：在点积前对 $Q$ 和 $K$ 分别做 RMSNorm（如 ViT-22B、Gemma2、Qwen3），直接把点积上界锁定在 $\sqrt{d_k}$ 量级，从源头彻底消灭 Attention Logits 爆炸；Gemma2 还辅以 $\text{cap} \cdot \tanh(\text{logits} / \text{cap})$ 硬截断。
+
+**3. 参数初始化与残差缩放**
+- **基础方差初始化**：线性层通常采用 $\mathcal{N}(0, \sigma^2)$（如 $\sigma = 0.02$ 或 Xavier/He 的 $1/\sqrt{d_{\text{in}}}$），保证首步前向激活方差为 $O(1)$。
+- **残差分支输出缩放（GPT-2 / DeepSeek 通用做法）**：每个 Transformer 层包含 Attention 和 FFN 两个残差支路，共 $2L$ 次累加。若不缩放，第 $L$ 层残差方差将膨胀 $2L$ 倍。工程上将每层输出投影矩阵（`W_O` 和 FFN `W_down`）的初始化标准差额外乘以 $\frac{1}{\sqrt{2L}}$，使初始阶段总残差方差保持 $O(1)$。
+
+**加分项：**
+
+当模型从 1B 扩展到 100B+ 时，固定初始化和学习率会失效。引入 **$\mu$P（Maximal Update Parametrization）** 对输入层、隐藏层和输出层分别按宽度 $d$ 设定差异化的初始化方差与学习率缩放（如隐藏层 $\eta \propto 1/d$，Attention 缩放改用 $1/d_k$ 而非 $1/\sqrt{d_k}$），不仅能直接跨尺寸迁移超参，还能保证任意宽度下每层激活更新量严格为 $\Theta(1)$。
+
+> **⚠️ 雷区：**
+> 切忌把“BF16 不会发生数值溢出”当成绝对真理；BF16 的指数上限仍是 $e^{88.72}$，未经 `max`-shift 的 `exp(logits)` 一样瞬间变 `Inf`，且即便不溢出，Logits 过大导致的 Softmax 饱和与梯度爆炸同样是线上 Loss Spike 的头号元凶。
+
+**常见追问**：在 Pre-Norm 架构中，为什么深层 Transformer 的残差流会出现“激活幅值随深度线性膨胀”，以及 DeepNorm 或 Sandwich-Norm 是如何权衡解决这个问题的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6abb5bc7000000001b02e684)
 
 ---

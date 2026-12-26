@@ -16,13 +16,20 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = ROOT / "crawler" / "questions_v2" / "authored"
-CURATED_QUESTION_COUNT = 2582
+CURATED_QUESTION_COUNT = 3494
 # 固定 64 位整数咨询锁键（小于 signed int64 上限），用于在 PostgreSQL 上按来源串行化
 # questions_v2 导入/替换，避免空表时 FOR UPDATE 无行可锁导致双份重复导入。
 PG_IMPORT_V2_LOCK_KEY = 0x515632494D504F52
 MYSQL_IMPORT_V2_LOCK_NAME = "interview_memory_import_questions_v2"
 
 DOMAIN_LABELS = {
+    "cpp": "C++",
+    "ai-platform": "AI 平台与集群调度",
+    "ai-kvcache": "KV Cache 与显存优化",
+    "ai-inference": "推理引擎与框架",
+    "ai-distributed": "分布式训练与集合通信",
+    "ai-cuda": "算子、CUDA 与编译优化",
+    "ai-coding": "AI Infra 手撕与编程",
     "agent": "Agent 架构与工程",
     "ai-product": "AI 产品与应用",
     "algorithm": "算法与数据结构",
