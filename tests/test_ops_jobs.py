@@ -48,11 +48,12 @@ def ops_api(cross_backend_db, monkeypatch):
         appmod.app.dependency_overrides.pop(get_db, None)
 
 
-def test_scheduler_status_transitions_and_next_runs(ops_api, monkeypatch):
+def test_scheduler_status_transitions_and_next_runs(ops_api):
     client, _sessions = ops_api
 
     # 1. Disabled when app.state.scheduler is None
-    monkeypatch.setattr(appmod.app.state, "scheduler", None, raising=False)
+    # ops_api owns restoration of Starlette's dynamic state on teardown.
+    assert appmod.app.state.scheduler is None
     disabled = client.get("/api/admin/jobs")
     assert disabled.status_code == 200
     body = disabled.json()
@@ -76,7 +77,7 @@ def test_scheduler_status_transitions_and_next_runs(ops_api, monkeypatch):
     assert body["latest_delivery"] is None
 
     # 2. Unavailable when app.state.scheduler is _NullScheduler()
-    monkeypatch.setattr(appmod.app.state, "scheduler", _NullScheduler(), raising=False)
+    appmod.app.state.scheduler = _NullScheduler()
     unavailable = client.get("/api/admin/jobs").json()
     assert unavailable["scheduler"] == "unavailable"
     assert unavailable["next_runs"] == {}
@@ -100,7 +101,7 @@ def test_scheduler_status_transitions_and_next_runs(ops_api, monkeypatch):
                 SimpleNamespace(id="pending_judgments", next_run_time=next_retry),
             ]
 
-    monkeypatch.setattr(appmod.app.state, "scheduler", RunningStub(), raising=False)
+    appmod.app.state.scheduler = RunningStub()
     running = client.get("/api/admin/jobs").json()
     assert running["scheduler"] == "running"
     assert running["last_worker_events"] == events
@@ -273,7 +274,7 @@ def test_worker_return_vs_smtp_confirmation_and_listener_events(ops_api, monkeyp
     real_sched = scheduler_mod.start_scheduler()
     try:
         assert getattr(real_sched, "running", False) is True
-        monkeypatch.setattr(appmod.app.state, "scheduler", real_sched, raising=False)
+        appmod.app.state.scheduler = real_sched
 
         # Day 1: SMTP returns False -> task returns cleanly (0), delivery status is "unknown",
         # while APScheduler's EVENT_JOB_EXECUTED listener separately records "returned".
