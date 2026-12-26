@@ -597,9 +597,13 @@ def _persist_answer_result(
     error_reason: str,
     source: str,
     *,
+    question_locked: bool = False,
     judge_input: Optional[tuple[str, Optional[str]]] = None,
 ):
-    """写入一次作答及其本地副作用。调用方已经锁定并校验记录，在最后统一提交。"""
+    """默认锁定题目后再写入。仅在同一事务内已由 _lock_submission_rows 校验时跳过。"""
+    if not question_locked and not db.query(models.Question).filter_by(id=question.id).update(
+            {"id": models.Question.id}, synchronize_session=False):
+        raise HTTPException(404, "题目已删除，无法保存本次作答")
     now = utcnow_naive()
     submission = models.Submission(
         question_id=question.id,
@@ -1210,7 +1214,7 @@ def _save_answer(db, payload, claim, snapshots, judgment):
     question_text, reference_answer, _ = snapshots[q.id]
     is_correct, explanation, error_reason, source = judgment
     sid = _persist_answer_result(db, q, payload.user_answer, is_correct, explanation,
-                                 error_reason or "", source, judge_input=(question_text, reference_answer))
+                                 error_reason or "", source, question_locked=True, judge_input=(question_text, reference_answer))
     response = {"submission_id": sid, "is_correct": is_correct, "explanation": explanation,
                 "error_reason": error_reason or "", "source": source,
                 "reference_answer": reference_answer or ""}
@@ -1274,7 +1278,7 @@ def _save_quiz(db, items, claim, snapshots, results):
             result = (None, "判题服务暂不可用", "judge_exception", "pending")
         is_correct, explanation, error_reason, source = result
         sid = _persist_answer_result(db, q, item.user_answer, is_correct, explanation,
-                                     error_reason or "", source, judge_input=snapshots[q.id][:2])
+                                     error_reason or "", source, question_locked=True, judge_input=snapshots[q.id][:2])
         out_results.append(QuizResultItem(question_id=q.id, submission_id=sid, is_correct=is_correct,
                                          explanation=explanation or "", error_reason=error_reason or "",
                                          judge_by=source or "", reference_answer=reference,
