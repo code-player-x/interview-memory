@@ -40,7 +40,7 @@ def test_followup_corrections_preserve_ids_and_rendered_domains():
             assert item["id"] not in rows
             rows[item["id"]] = (source.stem, item)
 
-    assert len(rows) == 2582
+    assert len(rows) == 3494
     assert all(rows[qid][0] == "redis" for qid in ("q0411", "q0412", "q0413"))
     assert rows["q0583"][0] == "mysql"
     assert "score < :last_score" in rows["q0583"][1]["answer"]

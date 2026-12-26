@@ -1,6 +1,6 @@
 # 系统设计
 
-> 题目数量：**42** ｜ 渲染时间：自动 ｜ 源：authored/system-design.jsonl
+> 题目数量：**50** ｜ 渲染时间：自动 ｜ 源：authored/system-design.jsonl
 
 ---
 
@@ -2459,5 +2459,561 @@ PS：这里的可靠事件中心，Svrkit MQ都是微信的组件，这里保留
 选择原则是预览若只是只读展示优先用 iframe 或独立路由，避免引入微前端复杂度；若需要嵌入主应用、共享登录态和动态换肤，才用 qiankun 或 Module Federation。同时要注意安全，预览用户上传文件时存在 XSS、SSRF 和恶意文件解析漏洞。
 
 **常见追问**：qiankun 的 JS 沙箱在什么情况下会降级？预览转换服务如何避免重复转换？
+
+---
+
+## 43. 相同数据被重复导入两次时，平台如何基于内容哈希、批次版本与规则/授权口径判断是否需要重新验收，以及如何复用已有预处理结果？
+
+> 原题 ID：`q6905`
+
+**高频程度**：★★★
+
+**考察点**：数据平台重复导入时的复合指纹判定（内容哈希+规则版本+授权口径）、重新验收决策矩阵与 CAS/DAG 产物复用。
+
+**回答框架**：
+
+1) 核心结论：不能仅靠内容哈希判重，必须用“内容指纹 + 规则版本 + 授权口径”三元组决定是否重验与复用；2) 决策矩阵：分四种组合明确跳过验收、增量重算或强隔离重验；3) 预处理复用：CAS 内容寻址存储 + 算子级 DAG 缓存 + 批次指针引用；4) 边界治理：血缘追踪、引用计数 GC 与授权隔离。
+
+**参考回答**：
+
+**回答：**
+
+相同数据重复导入两次时，平台不能只看文件 MD5/SHA-256 一刀切跳过，因为**“数据字节相同”不等于“合规授权与加工口径相同”**。
+
+工程上必须建立以 **内容哈希（Content Hash）、加工/验收规则版本（Rule Version）、授权与密级口径（Auth/License Scope）** 为核心的三维指纹模型，据此决定是直接复用历史验收结果、增量重跑部分预处理算子，还是强制重新验收；底层则通过内容寻址存储（CAS）与算子级缓存实现零冗余复用。
+
+**详细展开：**
+
+**1. 三维复合指纹与批次建模**
+- **物理内容层（Content Fingerprint）**：对原始数据做规范化哈希（如文件级 SHA-256 + 样本级/块级 Merkle Hash，避免仅因打包顺序或压缩头时间戳不同导致误判为新数据）。
+- **加工与验收口径（Rule Fingerprint）**：将清洗、去重、格式校验、敏感词/质检规则集及所用的模型版本打包计算 `rule_version_hash`。
+- **授权与隔离口径（Auth Fingerprint）**：记录数据来源方、授权协议（如商用/科研/仅内部训练）、租户域、有效期与密级标签，生成 `auth_scope_hash`。
+- **批次版本（Batch Version）**：每次导入无论是否重复，都生成独立的逻辑批次记录 `batch_id`，用于审计、计费与血缘追溯，但底层物理对象可指向已有副本。
+
+**2. 是否需要重新验收的决策矩阵**
+- **场景 A：内容相同 + 规则相同 + 授权口径相同（完全命中）**：无需重新预处理与重新验收。直接创建新 `batch_id` 逻辑视图，复用历史预处理产物和验收结论，标记状态为 `REUSED_PASSED` 并保留血缘指向原验收单。
+- **场景 B：内容相同 + 规则升级 + 授权相同**：复用与新规则无关的上游解析产物（如 OCR、音视频转码、格式解压），仅对规则变更涉及的下游算子及受影响的质检项执行增量重算与重新验收。
+- **场景 C：内容相同 + 授权/密级口径变化**：**必须重新验收授权合规性**。物理原始层是否可复用取决于合规要求（若要求租户级 KMS 独立密钥加密，则不可共享物理明文/密文）；即使复用了中性的格式解析结果，也严禁复用带旧授权标签或旧租户脱敏策略的下游产物。
+- **场景 D：历史验收未通过或已过期**：即使三维指纹一致，也需按策略阻断（快速失败并提示历史失败原因）或在强制重验开关打开时重新执行。
+
+**3. 已有预处理结果的工程复用机制**
+- **CAS（内容寻址存储）+ 算子级 DAG 缓存**：每个预处理算子的输出以 `ArtifactKey = Hash(InputContentHash, OperatorName, OperatorVersion, Params)` 索引。重复导入时调度器自顶向下查表，命中缓存节点直接跳过计算并复用存储路径。
+- **引用计数与生命周期治理**：多个 `batch_id` 共享同一物理产物时，通过元数据引用计数（RefCount）和只读不可变（Immutable）约束防止删除某批次时误删其他批次依赖的数据；若历史产物处于冷存储或已被 GC 清理，则自动降级为重算。
+
+**加分项：**
+
+- 对于超大规模数据集（如 TB 级 Parquet/Tar 包），仅做全文件哈希复用粒度太粗（改一行就全量失效），工程上会做**分片/Record 级内容寻址**，实现局部复用与增量验收。
+- 在“快速复用跳过验收”时，建议仍执行一次极轻量的元数据完整性校验（如文件大小与抽样哈希），防止底层对象存储静默损坏（Bit Rot）或人工误覆盖。
+
+> **⚠️ 雷区：**不要仅用文件名或上传时间戳判断重复导入，也不要在不同授权域之间无条件复用预处理缓存——例如租户 A 上传的公开数据与租户 B 上传的同源数据，如果直接共享脱敏结果或标注缓存，极易引发跨租户数据泄漏与侧信道探测风险。
+
+**常见追问**：如果平台引入了“增量规则升级”，如何自动识别一条多阶段预处理 DAG 中哪些算子的历史缓存可以安全复用、哪些必须失效重算？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1ec040000000001003f133)
+
+---
+
+## 44. 数据资产审核系统收到同一处问题的两类告警时，应如何排查并设计告警归并策略，在合并重复提示的同时保留独立并列缺陷？
+
+> 原题 ID：`q6906`
+
+**高频程度**：★★★
+
+**考察点**：数据审核告警的同因重复与同位并列缺陷区分、结构化指纹归并、根因依赖抑制与两级聚合建模。
+
+**回答框架**：
+
+1) 核心结论：先区分“同因重复上报”与“同位置并列独立缺陷”，再用锚点聚合+子缺陷保留的两级模型归并；2) 排查路径：按规则重叠、上游重试、依赖衍生、聚合过粗四类定位根因；3) 归并策略：结构化指纹、父子依赖 DAG 抑制与时间窗去重；4) 工程落地：两级工单模型、状态联动与误合并防护。
+
+**参考回答**：
+
+**回答：**
+
+数据资产审核系统在同一位置收到两类告警时，核心在于准确区分**“同因重复告警（同一根因被多条重叠规则或衍生检查重复触发）”**与**“同位并列缺陷（同一数据位置客观存在多个相互独立的违规项）”**。
+
+工程上应先从规则血缘与触发链路排查根因，再通过**“问题锚点聚合 + 独立缺陷列表保留 + 规则依赖 DAG 抑制”**的归并策略，既消除告警风暴，又不吞掉任何需要独立修复的缺陷。
+
+**详细展开：**
+
+**1. 收到同一处两类告警的排查步骤**
+- **查触发源与规则定义**：比对两条告警的 `rule_id`、`detector_id` 与版本，确认是否是新旧两套规则并行灰度、不同团队写了语义等价的重复规则（如正则和 NLP 模型同时报 PII 泄露）。
+- **查因果依赖关系**：判断是否属于“上游基础故障引发下游连锁报错”，例如“CSV 列错位/编码损坏”导致后续“字段为空”“格式非法”“数值越界”同时告警。
+- **查数据链路与幂等性**：排查是否因任务重试、分片边界重叠或流批双链路重复扫描导致同一缺陷以不同编码上报两次。
+- **查是否确属并列缺陷**：验证两条告警的修复动作是否正交。例如同一字段既包含“未脱敏身份证号（安全合规缺陷）”又存在“与主键表外键不一致（数据质量缺陷）”，修好其中一个并不能自动消除另一个。
+
+**2. 告警归并策略设计（去重不丢缺陷）**
+- **两级模型解耦（Incident vs. Defect）**：
+  - **外层聚合单（Alert Group / Issue）**：按展示和派单维度聚合，如 `GroupKey = (asset_id, partition, field/loc_anchor, owner)`，让审核员/数据负责人只看到 1 条聚焦到该位置的聚合告警，避免刷屏。
+  - **内层独立缺陷项（Defect Record）**：按最小独立语义指纹 `DefectKey = (asset_id, loc_anchor, defect_taxonomy_id)` 去重。同一 `defect_taxonomy_id` 下多条重叠检测器（如正则 + 模型）归并为 1 条 Defect 并记录多证据源（`evidence_sources`）；不同 `defect_taxonomy_id` 的正交缺陷则以列表形式并列挂载在同一个 Issue 下，各自独立维护修复状态。
+- **规则依赖 DAG 抑制（Root-Cause Suppression）**：在规则引擎中维护显式的因果依赖图（如 `ParseError -> SchemaViolation -> FieldNull`）。当父节点告警触发时，自动将同锚点下的衍生子告警标记为 `SUPPRESSED_BY_PARENT` 折叠收纳，而非直接丢弃，待父问题修复后若子问题仍在则自动解除抑制。
+- **时间窗防抖与严重度冒泡**：对同一 `DefectKey` 在滑动时间窗内合并计数（`occurrence_count`、`first_seen`、`last_seen`）；外层聚合单的优先级取所有活跃子缺陷的 `max(severity)`，且只有当**所有**独立子缺陷均通过复检关闭后，外层告警单才允许流转至 `RESOLVED`。
+
+**加分项：**
+
+- 工程上可为每条规则标注**修复域（Remediation Domain）**，仅把同修复域的冗余告警强合并；跨修复域（如安全脱敏 vs. 业务口径修复）即使在同一字段也显式拆分为并列子任务，防止派单给错误责任人。
+- 引入“归并准确率回溯指标”（如工单重新打开率 Reopen Rate 和人工拆分率），持续校准过度归并或归并不足的规则映射。
+
+> **⚠️ 雷区：**切忌仅按 `(asset_id, field_name)` 做粗粒度去重覆盖——后到的低危告警可能覆盖高危告警，或者修完一个缺陷就草率关闭整条告警导致另一个并列缺陷漏网；同时不要用无语义的告警文本哈希做归并键，微小的文案或动态数值变化就会导致去重完全失效。
+
+**常见追问**：如果系统接入了上百条由不同业务线自定义的审核规则，如何通过离线分析或自动化手段发现语义高度重叠的冗余规则，而不是全靠人工维护依赖图？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1ec040000000001003f133)
+
+---
+
+## 45. 在企业级数据加工平台中，如何隔离不同数据来源的授权与访问权限？
+
+> 原题 ID：`q6907`
+
+**高频程度**：★★★
+
+**考察点**：企业级数据加工平台多来源数据的授权隔离体系（元数据标签、存储/密钥隔离、计算态权限污点传播与统一鉴权审计）。
+
+**回答框架**：
+
+1) 核心结论：隔离必须贯穿“接入-存储-计算-消费”全链路，防止加工合并环节发生权限逃逸；2) 接入与存储隔离：不可变授权标签、物理/KMS 加密隔离与 RLS/CLS；3) 计算态隔离：作业级临时凭证、容器沙箱与多源合并的权限污点传播；4) 消费与审计：统一 ABAC 网关、动态脱敏水印与血缘审计。
+
+**参考回答**：
+
+**回答：**
+
+在企业级数据加工平台中，隔离不同数据来源的授权与访问权限，难点不在于静态存储加把锁，而在于**多源数据经过 ETL/Join/特征衍生后，如何防止高敏或限域授权数据“洗白”流出**。
+
+工程上必须构建贯穿**元数据标签层、存储与密钥层、计算执行层、消费审计层**的四层纵深隔离体系，并以 ABAC（基于属性的访问控制）+ 权限污点传播（Taint Propagation）作为核心底座。
+
+**详细展开：**
+
+**1. 接入与元数据层：授权契约强绑定**
+- 数据入湖/入库瞬间即注入不可变元数据标签：`source_id`、`tenant_id`、`license_type`（如仅内部研发/可商用/禁止模型训练）、`security_level`（L1~L4）与 `expire_at`。
+- 将业务授权协议沉淀为统一的 **Policy-as-Code**（如 Apache Ranger / OPA），权限判断不再绑定硬编码的表名，而是直接绑定到标签属性（ABAC）。
+
+**2. 存储层：按合规级别分级物理/逻辑隔离**
+- **强合规/外部采购/高敏数据**：采用**物理隔离**（独立对象存储 Bucket、独立数据库实例或 Schema）+ **独立 KMS CMK 密钥信封加密**。即使发生逻辑层 Bug，没有对应 KMS 解密权限的账号也无法读取密文。
+- **同级多源常规数据**：采用命名空间前缀隔离，并在数仓/湖仓引擎（如 Iceberg/Delta + Trino/Spark）上启用 **行级权限（RLS）与列级权限（CLS）**，不同角色查同一张宽表自动过滤无权限来源行与敏感列。
+
+**3. 计算与加工层：防多源混合“权限洗白”**
+- **作业级最小临时凭证（Zero Static Key）**：调度引擎（Spark/Flink/Ray）运行加工任务时，严禁挂载平台超级 AK/SK，而是按任务声明的输入源动态签发短期 STS Token，仅授予本次任务所需路径的只读权限与指定输出目录的写权限。
+- **权限污点传播（Taint Propagation）**：当加工任务同时读取来源 A（可商用、公开）和来源 B（仅内部、不可商用）并做 Join/聚合时，平台基于血缘引擎自动按**最严交集原则（Least Permissive）**将输出表标记为“仅内部、不可商用”，或直接拦截违规跨源混算。
+- **中间态与缓存隔离**：Shuffle 临时目录、特征缓存、中间落盘文件必须继承源数据隔离域，并在任务结束后自动清理。
+
+**4. 消费与审计层：统一出口与可追溯**
+- 所有下游查询、导出、模型训练读取统一收敛至数据代理/鉴权网关，结合动态脱敏（Masking）与数字水印（Watermark）。
+- 完整记录 `who / which job / which source_id / what policy / when` 不可篡改审计日志，授权到期时可基于血缘一键定位并回收/清理所有衍生数据集。
+
+**加分项：**
+
+- 在 AI 训练数据平台中，常面临“某数据源授权撤回（Right to be Forgotten / License Revocation）”场景，通过为每个分片（Shard）维护 `source_id` 倒排血缘，可快速定位受影响的训练集与微调模型版本，满足合规审计要求。
+- 权限校验应区分**数据面（Data Plane）与控制面（Control Plane）**：即使运维人员有控制面查看任务日志的权限，也通过日志脱敏隔离数据面明文，避免异常堆栈打印出敏感样本。
+
+> **⚠️ 雷区：**不要只做表级 RBAC 而忽略加工衍生的权限继承——最常见的企业级权限泄漏正是“某工程师有权限读机密源表 A，跑了个 SQL 导成个人临时表 B 后，默认权限开放给全员导致机密外泄”；同时切忌在计算节点上配置共享的静态高权限 AK/SK。
+
+**常见追问**：当平台允许数据科学家在 Jupyter/Notebook 中交互式探索多个不同授权来源的数据集时，如何防止他们把受限数据直接下载到本地或通过 print/写临时文件绕过平台权限控制？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1ec040000000001003f133)
+
+---
+
+## 46. 分布式任务系统中，标注任务总提示提交成功但平台却收不到回执，应如何拆分交付链路排查，并基于稳定幂等交付 ID 实现对账与安全重发？
+
+> 原题 ID：`q6908`
+
+**高频程度**：★★★
+
+**考察点**：分布式交付链路的逐段故障排查法、基于业务语义的稳定幂等交付 ID 设计，以及 Transactional Outbox + 双向对账补偿闭环。
+
+**回答框架**：
+
+1) 核心结论：提示成功却丢回执本质是“提交事务”与“回执投递”未做原子一致性保证；2) 链路拆分排查：沿客户端→网关→落库→异步投递→平台消费五段定位静默丢弃点；3) 稳定幂等 ID：基于业务键+版本号生成确定性 DeliveryID；4) 可靠交付与对账：Outbox 状态机、退避重试与定时双向对账安全重发。
+
+**参考回答**：
+
+**回答：**
+
+分布式标注系统中“提交提示成功但平台收不到回执”，本质是**任务提交落库与结果回执投递之间缺乏原子性与闭环确认（典型如异步回调即发即忘、事务未提交先发 MQ、或下游静默拒收）**。
+
+工程上需要先把交付链路拆成五段逐段查 Trace 定位断点，再通过**确定性幂等交付 ID（DeliveryID）+ Transactional Outbox 本地消息表 + 定时双向对账重发**，实现 At-Least-Once 投递与 Exactly-Once 业务生效。
+
+**详细展开：**
+
+**1. 交付链路拆分与高频根因排查**
+- **段 1（客户端 → 标注服务网关）**：核对标注端收到的是业务真成功还是网关/前端误吞异常、超时后假乐观提示。
+- **段 2（标注服务落库 → 投递触发）**：高频坑点是**“先写库返成功，再开异步线程调平台回调”**（进程重启/线程池满直接丢任务），或**“数据库事务尚未 Commit 就发 MQ/HTTP”**（下游反查不到数据直接报错丢弃）。
+- **段 3（网络传输 / MQ 路由）**：检查 Webhook 超时重试配置、TLS/签名验签失败、WAF 拦截、MQ 死信队列（DLQ）积压或路由键（RoutingKey/Topic）写错。
+- **段 4（平台接收端处理）**：排查平台是否因 Schema 校验失败返回 200 但业务码报错（上游只判 HTTP 200 误以为成功），或下游幂等键过粗（如只用 `task_id` 未带版本号）导致驳回重提的回执被当成重复消息静默丢弃。
+- **段 5（状态机回写）**：平台已收到并处理，但回写回执状态给标注系统时网络抖动，导致双方视图不一致。
+
+**2. 稳定幂等交付 ID（DeliveryID）的设计原则**
+- 严禁每次重发生成随机 UUID（会导致下游无法识别重复投递，引发重复计费或脏写）；也严禁只用 `task_id`（无法区分“第一次提交”和“质检打回后的第二次重提”）。
+- 正确设计为确定性复合指纹：`DeliveryID = SHA256(tenant_id + task_id + submit_version + payload_hash)`。**同一有效提交无论重试多少次，DeliveryID 严格不变；只有产生新的标注版本或内容变更时，才生成新的 DeliveryID**。
+- 平台接收端以 `DeliveryID` 作为唯一约束（Unique Index），重复收到直接返回**原处理结果（幂等 ACK）**而非报错。
+
+**3. 可靠交付与定时对账重发架构**
+- **Transactional Outbox（本地事务表）**：提交任务与写入 `delivery_outbox(delivery_id, task_id, payload, status='PENDING', retry_count)` 必须在**同一个本地数据库事务**中提交，彻底消灭“提交成功但投递事件丢失”。
+- **异步投递状态机**：独立 Relay Worker（或 CDC/Debezium 监听 Binlog）扫描 `PENDING` 记录，经指数退避（Exponential Backoff + Jitter）投递至平台，仅在收到平台明确业务 ACK 后推进至 `ACKED`；超最大重试次数转入 `DEAD_LETTER` 并告警。
+- **双向定时对账（Reconciliation）**：每小时/每日按时间窗拉取“标注系统已提交且超 T 分钟未 `ACKED` 的 `DeliveryID` 集合”与“平台侧已入库回执集合”做 Diff。漏单记录自动重新入队安全重发，已入库但回执丢失的记录直接补齐本地 `ACKED` 状态。
+
+**加分项：**
+
+- 若平台侧存在“先到后覆写”的乱序风险（例如 v2 先到、v1 重试后到），平台消费端除校验 `DeliveryID` 幂等外，还应做**单调版本号 CAS 更新**（`WHERE task_id = ? AND current_version < incoming_version`），防止旧重试覆盖新标注结果。
+- 所有交付日志与回调 HTTP Header 必须透传 `X-Delivery-ID` 和 `X-Trace-ID`，保证 1 分钟内能端到端串联排查。
+
+> **⚠️ 雷区：**不要仅根据 HTTP 状态码 `200 OK` 判定交付成功，许多平台接口习惯在 HTTP 200 中包裹 `{"code": 5001, "msg": "invalid"}`；也不要在没有稳定幂等 ID 和版本号防护的情况下盲目脚本重发，否则极易把已经人工修正过的最新标注覆盖回旧版本。
+
+**常见追问**：在采用 Transactional Outbox + 定时轮询方案时，如果标注高峰期每秒产生数万条交付记录，如何避免 Outbox 表轮询扫表成为数据库瓶颈并控制端到端投递延迟？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1ec040000000001003f133)
+
+---
+
+## 47. 服务高并发场景下，令牌桶限流算法是如何实现的？服务上线前如何设计压力测试方案？
+
+> 原题 ID：`q6909`
+
+**高频程度**：★★★
+
+**考察点**：令牌桶限流的懒计算实现（单机并发安全 + 分布式 Redis Lua 原子性）与服务上线前全链路压力测试方案设计。
+
+**回答框架**：
+
+1) 核心结论：令牌桶以恒定速率生成令牌、用桶容量吸收突发，工程上通过“时间戳懒计算”免去定时器开销；2) 算法实现：给出单机线程安全与分布式 Redis Lua 原子实现；3) 压测方案：目标建模、影子隔离、阶梯加压找拐点、指标观测与容量水位；4) 边界取舍：突发冲击、时钟回拨与压测常见失真。
+
+**参考回答**：
+
+**回答：**
+
+令牌桶（Token Bucket）的核心机制是以固定速率 $r$ 向容量为 $B$ 的桶内补充令牌，请求到来时消耗 1 个（或 $k$ 个）令牌，桶空则拒绝或等待；它在限制平均速率的同时允许不超过 $B$ 的短时突发（Burst）。
+
+工程上绝不会起后台线程定时加令牌，而是采用**懒计算（Lazy Refill）**在每次请求到达时按时间差原子结算。上线前的压测方案则应围绕**流量建模、数据隔离、阶梯加压找拐点、全维度瓶颈定位与限流降级验证**五个环节闭环设计。
+
+**详细展开：**
+
+**1. 令牌桶限流的工程实现（懒计算 + 原子性）**
+- **核心公式**：当前可用令牌数 $\text{tokens} = \min(B,\ \text{last\_tokens} + (t_{\text{now}} - t_{\text{last}}) \cdot r)$。单机场景需用**单调时钟（`monotonic`）**防 NTP 时钟回拨；分布式网关场景需用 **Redis + Lua 脚本**保证读-算-写原子性。
+- **单机线程安全实现（Python 示例，O(1) 时间与空间）**：
+
+```python
+import threading
+import time
+
+class TokenBucket:
+    def __init__(self, rate: float, capacity: float):
+        self.rate = rate            # 每秒补充令牌数 r
+        self.capacity = capacity    # 桶容量 B（最大突发量）
+        self.tokens = capacity
+        self.last_ts = time.monotonic()
+        self._lock = threading.Lock()
+
+    def allow(self, cost: float = 1.0) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self.last_ts)
+            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+            self.last_ts = now
+            if self.tokens >= cost:
+                self.tokens -= cost
+                return True
+            return False
+```
+
+- **分布式优化**：高频场景下每个请求都打一次 Redis 会成为瓶颈，可采用**批量预取令牌（Batch Acquire）**——各应用节点向 Redis 一次申请如 100 个令牌缓存在本地桶消费，将 Redis QPS 降低两个数量级。
+
+**2. 服务上线前压力测试方案设计**
+- **明确压测目标与基线**：区分四类压测——**基准摸底**（测单机最大 QPS 与延迟拐点）、**峰值脉冲**（验证突发流量下令牌桶与弹性扩容表现）、**长稳浸泡（Soak Test，4~12 小时）**（排查内存泄漏、句柄耗尽与 Full GC 退化）、**故障/降级演练**（验证限流触发、下游超时熔断是否保住核心链路）。
+- **真实流量建模**：严禁只用单个固定参数压测（会被缓存 100% 命中导致严重失真）。应基于线上日志回放或按真实分布构造读写比、Payload 大小分布与 Zipf 热点 Key 分布。
+- **全链路隔离与防污染**：压测流量携带统一标识（如 HTTP Header `X-Load-Test: 1`），中间件识别后路由至**影子库/影子表**，并对短信、支付、第三方计费接口执行自动 Mock 挡板。
+- **阶梯加压与拐点观测**：按预估峰值的 20% → 50% → 80% → 100% → 120% 阶梯递增，每阶梯稳态运行 5~10 分钟，同步采集 **RED 指标（QPS、错误率、P50/P95/P99 延迟）** 与 **USE 指标（CPU、内存/GC、磁盘 IO、网络带宽、DB/线程池连接池水位）**。确定系统拐点（如 P99 陡增或错误率 > 0.1%），最终按最大承载能力的 **60%~70%** 设定生产限流阈值与扩容水位。
+
+**加分项：**
+
+- 若业务需要“严格平滑流量”保护脆弱下游（如防瞬时并发打垮数据库），令牌桶允许的突发 $B$ 反而可能造成瞬时尖刺，此时应改用**漏桶（Leaky Bucket）**或限制 $B$ 为较小值，并结合 **SmoothWarmingUp（预热令牌桶）** 防止冷启动瞬间打满 JIT/连接池。
+- 压测发压机本身容易出现 **Coordinated Omission（协调遗漏）** 问题，应选用支持开放到达率模型（Open Workload Model，如 wrk2 / k6 constant-arrival-rate）的工具，避免压测端被慢响应拖慢而低估真实 P99。
+
+> **⚠️ 雷区：**单机令牌桶切勿用系统墙上时间（`time.time()` / `System.currentTimeMillis()`）计算间隔，NTP 校时回拨会导致长时间拒绝所有请求；压测时切忌忽视下游连接池与发压机自身的端口耗尽（TIME_WAIT / ephemeral port 瓶颈），否则测出来的只是发压端上限而非服务端真实容量。
+
+**常见追问**：在高并发分布式网关中，如果采用“本地预取批量令牌”减少 Redis 压力，如何解决突发流量撤退后各节点手里剩余令牌不均导致的限流不精准或局部误杀问题？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0f9f760000000024003f30)
+
+---
+
+## 48. 手撕工程题：实现二级缓存的 get、put、delete 接口，并考虑缓存击穿和缓存穿透防护？
+
+> 原题 ID：`q6910`
+
+**高频程度**：★★★
+
+**考察点**：二级缓存（L1 本地 LRU + L2 远程缓存）的线程安全工程实现、SingleFlight 击穿防护、布隆/空值穿透防护与一致性策略。
+
+**回答框架**：
+
+1) 核心结论：读走 L1→L2→DB 漏斗，写走“更新 DB + 删 L2 + 删 L1”Cache-Aside，并用 Per-Key 互斥锁防击穿、布隆过滤器+空值缓存防穿透；2) 完整代码：手写线程安全 LRU+TTL L1、L2 抽象、SingleFlight 防击穿与 Sentinel 空值防穿透；3) 复杂度分析：单次读写均摊 O(1)；4) 分布式一致性与工程边界。
+
+**参考回答**：
+
+**回答：**
+
+二级缓存（L1 进程内本地缓存 + L2 分布式集中缓存如 Redis）用极低的内存成本换取微秒级热点读延迟。工程实现中，**读路径**遵循 `L1 → L2 → DB` 逐级回填，通过**布隆过滤器 + 短 TTL 空值占位符（Sentinel）**防缓存穿透，通过 **SingleFlight（按 Key 粒度的互斥锁 + Double-Check）** 防热点 Key 失效时的缓存击穿；**写/删路径**采用 Cache-Aside 策略（先操作 DB，再删除 L2 和 L1，分布式环境下辅以 Pub/Sub 广播失效各节点 L1）。
+
+**详细展开：**
+
+**1. 核心可运行工程实现（Python，线程安全）**
+
+```python
+import hashlib
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Callable, Optional
+
+_NOT_FOUND = object()  # 缓存未命中标记
+_NULL_VAL = object()   # 空值占位符，防止缓存穿透
+
+class SimpleBloomFilter:
+    """轻量布隆过滤器：前置拦截确定不存在的 Key，防护缓存穿透"""
+    def __init__(self, size: int = 100_000, hash_count: int = 3):
+        self.size = size
+        self.hash_count = hash_count
+        self.bits = bytearray((size + 7) // 8)
+
+    def _hashes(self, key: str):
+        for i in range(self.hash_count):
+            h = int(hashlib.md5(f"{i}:{key}".encode()).hexdigest(), 16)
+            yield h % self.size
+
+    def add(self, key: str) -> None:
+        for idx in self._hashes(key):
+            self.bits[idx >> 3] |= (1 << (idx & 7))
+
+    def might_contain(self, key: str) -> bool:
+        return all(self.bits[idx >> 3] & (1 << (idx & 7)) for idx in self._hashes(key))
+
+class LocalLRUCache:
+    """L1 本地线程安全 LRU + TTL 缓存"""
+    def __init__(self, capacity: int = 1024):
+        self.capacity = capacity
+        self._store: OrderedDict[str, tuple[Any, float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> Any:
+        with self._lock:
+            item = self._store.get(key)
+            if item is None:
+                return _NOT_FOUND
+            val, expire_at = item
+            if time.monotonic() >= expire_at:
+                del self._store[key]
+                return _NOT_FOUND
+            self._store.move_to_end(key)
+            return val
+
+    def set(self, key: str, val: Any, ttl: float) -> None:
+        with self._lock:
+            self._store[key] = (val, time.monotonic() + ttl)
+            self._store.move_to_end(key)
+            if len(self._store) > self.capacity:
+                self._store.popitem(last=False)
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            self._store.pop(key, None)
+
+class TwoLevelCache:
+    def __init__(
+        self,
+        l1: LocalLRUCache,
+        l2: Any,  # 具备 get(k)->Any/_NOT_FOUND, set(k,v,ttl), delete(k)
+        db_get: Callable[[str], Optional[Any]],
+        db_put: Callable[[str, Any], None],
+        db_delete: Callable[[str], None],
+        bloom: Optional[SimpleBloomFilter] = None,
+        l1_ttl: float = 30.0,
+        l2_ttl: float = 300.0,
+        null_ttl: float = 15.0,
+    ):
+        self.l1, self.l2 = l1, l2
+        self.db_get, self.db_put, self.db_delete = db_get, db_put, db_delete
+        self.bloom = bloom
+        self.l1_ttl, self.l2_ttl, self.null_ttl = l1_ttl, l2_ttl, null_ttl
+        # Per-Key 互斥锁表（SingleFlight），防止热点 Key 失效击穿 DB
+        self._key_locks: dict[str, threading.Lock] = {}
+        self._key_locks_guard = threading.Lock()
+
+    def _get_key_lock(self, key: str) -> threading.Lock:
+        with self._key_locks_guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def get(self, key: str) -> Optional[Any]:
+        # 1. 读 L1（最快路径）
+        val = self.l1.get(key)
+        if val is not _NOT_FOUND:
+            return None if val is _NULL_VAL else val
+
+        # 2. 布隆过滤器前置拦截（防缓存穿透）
+        if self.bloom is not None and not self.bloom.might_contain(key):
+            return None
+
+        # 3. 读 L2
+        val = self.l2.get(key)
+        if val is not _NOT_FOUND:
+            ttl = self.null_ttl if val is _NULL_VAL else self.l1_ttl
+            self.l1.set(key, val, ttl)
+            return None if val is _NULL_VAL else val
+
+        # 4. 击穿防护：按 Key 加互斥锁 + Double-Check 回源 DB
+        with self._get_key_lock(key):
+            val = self.l1.get(key)
+            if val is not _NOT_FOUND:
+                return None if val is _NULL_VAL else val
+            val = self.l2.get(key)
+            if val is not _NOT_FOUND:
+                self.l1.set(key, val, self.null_ttl if val is _NULL_VAL else self.l1_ttl)
+                return None if val is _NULL_VAL else val
+
+            db_val = self.db_get(key)
+            if db_val is None:
+                # 回填短 TTL 空值占位符，防止布隆假阳性穿透
+                self.l2.set(key, _NULL_VAL, self.null_ttl)
+                self.l1.set(key, _NULL_VAL, self.null_ttl)
+                return None
+            self.l2.set(key, db_val, self.l2_ttl)
+            self.l1.set(key, db_val, self.l1_ttl)
+            return db_val
+
+    def put(self, key: str, value: Any) -> None:
+        # Cache-Aside：先写 DB，再失效缓存并同步布隆过滤器
+        self.db_put(key, value)
+        if self.bloom is not None:
+            self.bloom.add(key)
+        self.l2.delete(key)
+        self.l1.delete(key)
+
+    def delete(self, key: str) -> None:
+        self.db_delete(key)
+        self.l2.delete(key)
+        self.l1.delete(key)
+```
+
+**2. 复杂度与关键边界分析**
+- **时间复杂度**：L1 LRU 命中为 $O(1)$；布隆过滤器校验为 $O(k)$（$k$ 为哈希函数个数，常数级）；L2 命中为 1 次网络 RTT。Per-Key 锁保证不同 Key 之间完全无锁竞争。
+- **空间复杂度**：L1 为 $O(C)$（$C$ 为容量上限）；生产中 `_key_locks` 应使用**分段锁数组（如固定 1024 个 Lock 按 `hash(key) % 1024` 映射）**或带引用计数清理的 SingleFlight Map，避免海量随机 Key 导致锁表内存泄漏。
+
+**加分项：**
+
+- **多节点 L1 一致性**：单机 `l1.delete(key)` 只能清本机 L1，集群部署时通常结合 **Redis Pub/Sub（或 MQ 广播）** 通知所有实例删除对应 L1 Key，同时将 L1 TTL 设得明显短于 L2（如 L1 30s、L2 5min）作为最终一致性兜底。
+- **TTL 随机抖动 + 逻辑过期**：回填缓存时给 TTL 加上 $\pm 10\%$ 随机抖动防雪崩；对极热点 Key（如大促首页配置）可采用“逻辑过期 + 异步单线程刷新”，让读请求在刷新期间直接返回旧值，彻底消除锁等待毛刺。
+
+> **⚠️ 雷区：**不要把布隆过滤器放在 L1 之前却忘记在 `put` 新数据时同步 `bloom.add(key)`，否则新写入的合法数据会被永久误判不存在；也不要在 `put` 时采用“先删缓存再写 DB”，高并发读写交错下极易将 DB 旧值重新回填进缓存造成长期脏数据。
+
+**常见追问**：在多实例分布式部署下，如果发生“先更新 DB、再删 L2 和广播删 L1”，但删除 L2 之后、发 Pub/Sub 广播之前当前进程宕机，如何避免其他节点的 L1 长期残留脏数据？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 49. LevelDB 的 Compaction 策略是如何设计的？
+
+> 原题 ID：`q6911`
+
+**高频程度**：★★★
+
+**考察点**：LevelDB 的 Minor/Major（Leveled）Compaction 触发机制、文件选取与重叠度控制、多路归并去重及 Tombstone 安全清理条件。
+
+**回答框架**：
+
+1) 核心结论：LevelDB 通过 Minor Compaction 刷盘与 Major Leveled Compaction 分层归并，在写放大、读放大与空间放大之间取得平衡；2) 两类 Compaction 流程：Immutable MemTable→L0 与 Li→Li+1 归并；3) 触发与选文件：Size/Seek 双触发、compact_pointer 轮询与 Grandparent 重叠限制；4) 工程细节：Tombstone 清理边界与写停顿流控。
+
+**参考回答**：
+
+**回答：**
+
+LevelDB 基于 LSM-Tree 架构，将随机写转化为顺序追加（WAL + MemTable），而 **Compaction 是维持读写性能与回收磁盘空间的核心后台机制**。它分为 **Minor Compaction**（将写满的 Immutable MemTable 顺序落盘为 L0 SSTable）和 **Major Compaction（Leveled 分层策略）**（将 $L_i$ 与 $L_{i+1}$ 键范围重叠的 SSTable 多路归并，消除冗余版本和删除标记）。
+
+整体设计通过严格约束 $L_1$ 及以上各层内部 Key 有序且不重叠，以较高的写放大换取较低的读放大和空间放大。
+
+**详细展开：**
+
+**1. Minor Compaction（内存落盘）**
+- 当活跃 MemTable 超过 `write_buffer_size`（默认 4MB）时，转为只读的 Immutable MemTable，后台线程将其顺序导出为一个新的 **L0 SSTable**（单文件内部有序，但 L0 多个文件之间的 Key Range 允许重叠，因此读 L0 可能需要扫多个文件）。
+
+**2. Major Compaction 的双触发条件**
+- **Size-Triggered（容量触发，主路径）**：
+  - L0 按文件数量触发：`L0 文件数 >= 4`（`kL0_CompactionTrigger`）即触发合并到 L1；
+  - $L_i (i \ge 1)$ 按每层总大小触发：阈值呈 10 倍指数增长（$L_1 = 10\text{MB}, L_2 = 100\text{MB}, L_3 = 1\text{GB}, \dots, L_i = 10^i\text{MB}$）。调度器计算每层的 `score = level_size / max_bytes_for_level`，优先合并 `score >= 1` 且得分最高的层。
+- **Seek-Triggered（无效查询触发，读优化）**：每个 SSTable 初始化一个 `allowed_seeks = max(file_size / 16KB, 100)`。当一次点查在某层 SSTable 未命中（浪费了一次磁盘 Seek）时，对应文件的 `allowed_seeks` 减 1；归零即触发该文件向下层 Compaction，将高频冷查询热点合并到更深层以降低读放大。
+
+**3. 文件选取与归并策略**
+- **轮询选种（`compact_pointer`）**：对 $L_i$ 维护上次合并结束的最大 Key，下次按序挑选其后的下一个 SSTable，确保全 Key 空间均匀被整理，避免局部数据长期滞留。
+- **重叠扩展**：若为 L0，因为文件间 Key 重叠，需把 L0 中所有与选中文件有交集的文件全部拉入集合；随后找出 $L_{i+1}$ 中所有与该集合 Key Range 重叠的 SSTable 一起参与归并。若在不增加 $L_{i+1}$ 重叠文件数的前提下还能多带入相邻的 $L_i$ 文件，则顺带合并（Trivial Expansion）。
+- **Trivial Move（零拷贝优化）**：若 $L_i$ 仅选中 1 个文件、$L_{i+1}$ 无任何重叠文件，且与祖父层 $L_{i+2}$ 的重叠总字节不超过阈值（默认 20MB），则直接修改元数据将该文件“逻辑移动”到 $L_{i+1}$，免去读写 IO。
+- **控制输出粒度（Grandparent Overlap）**：归并生成新 SSTable 时，除单文件达到 `max_file_size`（默认 2MB）切分外，若当前输出文件与 $L_{i+2}$ 重叠总大小超过 10 倍文件上限，也提前切分，防止未来合并到 $L_{i+2}$ 时引发巨型 Compaction。
+
+**4. 多路归并与 Tombstone 安全清理**
+- 归并过程中按 `(user_key ASC, sequence_number DESC)` 排序，仅保留最新有效版本，丢弃被覆盖的旧版本（前提是不早于当前最老活跃 Snapshot 的 `smallest_snapshot`）。
+- **删除标记（Tombstone）清理条件**：只有当该 Key 的 `seq <= smallest_snapshot` **且**所有更深层（$L_{i+2} \dots L_{\max}$）都不存在该 Key 的重叠范围时，才能物理丢弃 Tombstone，否则必须继续保留以屏蔽底层旧值。
+
+**加分项：**
+
+- **写放大定量估算**：Leveled Compaction 每层大小比约为 $T=10$，数据从 $L_i$ 合并到 $L_{i+1}$ 时平均需重写约 $T$ 倍数据，若共 $L$ 层，总写放大约为 $O(T \cdot L)$（典型可达 30x~50x），但空间放大极低（约 1.11x），非常适合 SSD 容量敏感、读多写适中的场景；而 RocksDB 在此基础上进一步引入了多线程并发 Sub-compaction、Universal Compaction（Tiered 降低写放大）和 FIFO Compaction。
+- **流控与写停顿（Write Stall）**：当 L0 文件数达到 `kL0_SlowdownWritesTrigger`（8）时延迟写入 1ms，达到 `kL0_StopWritesTrigger`（12）时彻底阻塞前台写，防止 L0 无限堆积导致读性能雪崩。
+
+> **⚠️ 雷区：**不要误以为 Compaction 遇到删除标记（Tombstone）就能立刻物理删除——如果更底层还存在该 Key 的旧数据，或者当前存在早于该删除操作的 Snapshot，贸然丢弃 Tombstone 会导致“已删除的数据复活”或破坏快照隔离性；同时注意 LevelDB 原生仅有**单个后台 Compaction 线程**，极端写入下易发生 L0 积压触发 Write Stall。
+
+**常见追问**：LevelDB 的 Leveled Compaction 存在较高的写放大问题，RocksDB 是如何通过 Sub-compaction、Universal Compaction 或动态层大小（level_compaction_dynamic_level_bytes）来缓解写放大和空间放大的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6adac91a000000002c0180f5)
+
+---
+
+## 50. 在工程架构选型中，什么场景下选择 SQLite 更为合适？SQLite 相比传统独立部署数据库的优缺点是什么？
+
+> 原题 ID：`q6912`
+
+**高频程度**：★★★
+
+**考察点**：SQLite 嵌入式进程内架构的适用场景边界，以及与 MySQL/PostgreSQL 等独立 C/S 数据库在延迟、并发、运维与扩展性上的核心取舍。
+
+**回答框架**：
+
+1) 核心结论：SQLite 是零网络、单文件、进程内 ACID 数据库，适合端侧/边缘/读多写少单机场景，不适合高并发多写与分布式集群；2) 最佳适用场景：客户端/移动端/IoT、Agent/CLI 本地状态、中小型读多写少服务与离线分发；3) 优缺点对比：从延迟、运维、写并发（WAL 单写锁）、高可用与生态维度定量对比；4) 工程调优边界。
+
+**参考回答**：
+
+**回答：**
+
+SQLite 是一个**无独立服务端进程（Serverless）、嵌入式进程内（In-Process）、单文件存储且完整支持 ACID** 的关系型数据库。它并非要替代 MySQL/PostgreSQL，而是替代 `fopen()` 和本地自定义文件格式——在**端侧/移动端/桌面软件、边缘只读分发、CLI/AI Agent 本地状态存储、以及读多写少的中小型单机服务**中极具优势；但面对**高并发写入、多节点共享写或需要原生主从高可用/细粒度权限管控**的互联网核心业务时，应选择独立部署的 C/S 数据库。
+
+**详细展开：**
+
+**1. 最适合选择 SQLite 的典型工程场景**
+- **端侧、移动端与 IoT 设备**：Android/iOS App、桌面应用（浏览器历史/IM 本地消息）、车机与嵌入式设备，零运维且断电具备事务级崩溃恢复能力。
+- **CLI 工具、本地研发基础设施与 AI Agent 运行时**：保存本地任务检查点（Checkpoint）、会话记忆、离线索引或配置快照，单文件可直接打包随容器/目录迁移。
+- **边缘计算与只读/低频更新数据集分发**：将静态元数据或离线分析结果构建为 `.db` 文件随 CDN/镜像下发至边缘节点，应用本地直读，消除跨地域查询延迟。
+- **读多写少的中小型单机 Web 服务**：日活数万以内、写 QPS 在几百以内的内部系统或独立站，配合 WAL 模式与 SSD，性能甚至优于跨网络调用的云数据库。
+- **自动化测试与临时 ETL 分析**：使用 `:memory:` 内存模式加速单测，或用 SQL 替代复杂脚本处理 GB 级本地 CSV/Parquet 中间数据。
+
+**2. 相比传统独立部署数据库（MySQL/PostgreSQL）的核心优缺点**
+- **核心优势**：
+  - **极低读取延迟**：与业务同进程运行，函数调用直达页缓存，**零 TCP 建连、零序列化与网络 RTT 开销**（微秒级响应），极度契合 N+1 密集点查场景。
+  - **零运维与极致便携**：无需维护独立进程、账号、连接池与网络防火墙；整个库就是一个跨平台二进制文件，备份只需原子快照（如 `.backup` / Litestream）。
+  - **资源占用极小**：内存占用仅数 MB，编译后库体积不足 1MB。
+- **核心局限**：
+  - **写并发瓶颈（硬伤）**：即便开启 **WAL（Write-Ahead Logging）模式**允许“多读一写”并发，SQLite 在任意时刻**全局仍只允许单个写事务（库级写锁）**，无行级锁，高并发写场景下极易触发 `SQLITE_BUSY` 锁竞争。
+  - **无原生分布式与高可用**：不支持多台应用服务器通过 NFS/网络盘并发写同一文件（网络文件系统锁语义不可靠，极易导致库损坏）；原生不含主从复制、故障自动切换与读写分离集群。
+  - **生态与功能边界**：无内置用户/角色权限体系（仅依赖 OS 文件权限），缺少原生存储过程、复杂分区表与分布式并行执行引擎，单库超百 GB 后维护与 Vacuum 成本显著上升。
+
+**加分项：**
+
+- 生产环境将 SQLite 用于并发 Web/Agent 服务时，必须开启标准性能调优组合：`PRAGMA journal_mode=WAL;`（读写不互斥）、`PRAGMA synchronous=NORMAL;`（大幅降低 `fsync` 写放大且 WAL 下仍抗进程崩溃）、`PRAGMA busy_timeout=5000;`（避免写锁瞬间报错）以及合理设置 `cache_size` 与 `mmap_size`。
+- 如今借助 **Litestream**（持续将 WAL 流式异步复制到 S3）或 **LiteFS / Turso (libSQL)**，单机 SQLite 也能低成本具备准实时灾备与边缘读副本能力，进一步拓宽了其在中小型服务端的应用边界。
+
+> **⚠️ 雷区：**切勿在 Kubernetes 多副本 Pod 中挂载 NFS/EFS 共享盘让多个进程同时写同一个 SQLite 文件——网络文件系统的 POSIX 文件锁在网络抖动或缓存不同步时极易失效，直接导致 B-Tree 页损坏；同时不要在默认 `DELETE` 日志模式下做多线程读写压测，未开 WAL 时读和写会完全互相阻塞。
+
+**常见追问**：如果在单机高并发读多写少的微服务中决定使用 SQLite + WAL 模式，遇到写吞吐接近瓶颈或 WAL 文件无限膨胀（Checkpoint Starvation）时，你会如何排查和优化？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a7d2f5c0000000005028d24)
 
 ---

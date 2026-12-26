@@ -1,6 +1,6 @@
 # RAG 与向量检索
 
-> 题目数量：**159** ｜ 渲染时间：自动 ｜ 源：authored/rag.jsonl
+> 题目数量：**166** ｜ 渲染时间：自动 ｜ 源：authored/rag.jsonl
 
 ---
 
@@ -5161,5 +5161,501 @@ pgvector 是 PostgreSQL 的官方扩展，支持向量类型、多种距离度�
 工程上除非是极简 demo，生产 RAG 都应该封装 Retriever，因为召回质量主要由这些前后处理决定，而不是向量搜索本身。
 
 **常见追问**：1）多查询扩展和 HyDE 分别解决什么问题？2）混合检索里向量和 BM25 结果怎么融合？
+
+---
+
+## 160. RAG 系统中混合检索的路由策略如何设计？短 Query 召回差时如何补充上下文？
+
+> 原题 ID：`q6895`
+
+**高频程度**：★★★
+
+**考察点**：考察 RAG 混合检索的动态路由决策机制，以及针对短 Query 信息熵低、语义模糊时的上下文补全与查询扩展策略。
+
+**回答框架**：
+
+1) 核心结论：混合检索路由需按“意图分类 + 置信度/特征打分”动态分配稀疏/稠密/结构化权重；短 Query 召回差的核心解法是“对话指代消解 + 语义扩展（Rewrite/HyDE/伪相关反馈）”；2) 混合检索路由策略设计（规则/小模型分类/自适应权重融合）；3) 短 Query 补全的四大工程手段；4) 延迟与过度扩写漂移的平衡。
+
+**参考回答**：
+
+**回答：**
+
+RAG 混合检索（Hybrid Search）不应一刀切对所有请求用固定比例跑全路召回，而应基于 **Query 特征与意图分类**设计分层路由，动态决定走关键词（BM25）、向量（Dense）、结构化过滤还是多路融合及融合权重。针对短 Query（如“报错 502”、“年假怎么算”）信息熵低、向量表征泛化差的问题，核心是通过**历史对话指代消解、用户/业务画像注入、LLM 查询改写与扩展（Multi-Query / HyDE）以及伪相关反馈（PRF）**来补充上下文。
+
+**详细展开：**
+
+**1. 混合检索的路由策略设计**
+- **第一层：零成本规则/正则快路由（< 1ms）**：
+  - 包含精确 ID、错误码（如 `CUDA_ERROR_700`）、专有名词型号、引号精确匹配 -> 路由至 **BM25 / 倒排主路**（或调高稀疏权重至 0.8）。
+  - 包含明确时间/实体/属性条件（如“2025 年 Q3 华东区销售额”） -> 提取 Metadata Filter 路由至 **Text-to-SQL / 结构化过滤 + 向量**。
+- **第二层：轻量分类器意图路由（5~15ms，如 BGE/BERT 微调分类头或小 LLM）**：
+  - 判别 Query 属于“事实精确查找”、“语义概念问答”、“多跳复杂推理”还是“无需检索的闲聊/代码生成”，决定是否跳过检索、以及动态分配 **BM25 vs Dense vs 知识图谱**的召回配额与 RRF/加权融合系数。
+- **第三层：自适应级联兜底（Fallback Routing）**：
+  - 默认先走高性价比的 BM25 + 单向量检索；若 Top-1 Rerank 分数低于置信度阈值，再触发高成本的 Multi-Query 扩展、HyDE 或 Web/外部工具检索，兼顾 P99 延迟与长尾召回率。
+
+**2. 短 Query 召回差时的上下文补充方案**
+- **多轮对话指代消解与补全（Contextual Rewrite）**：结合近 $N$ 轮历史对话，将“它支持吗？”改写为自包含完整问题“DeepSeek-V3 支持 FP8 推理吗？”。
+- **隐式上下文注入（User & Session Context）**：自动拼接用户所在部门、产品线、当前浏览页面/文档标题、角色权限等元数据作为检索条件或前缀（例如员工搜“年假”，自动注入“中国大陆研发岗”过滤范围）。
+- **语义扩展（Query Expansion & HyDE）**：
+  - *同义词/领域词表扩展*：用业务同义词典与缩写映射（如“OOM” -> “显存溢出 Out of Memory”）补强 BM25；
+  - *Multi-Query / HyDE（假设性文档嵌入）*：让轻量 LLM 将短 Query 改写为 2~3 个不同表述的子查询，或生成一段假设性答案文本再做向量检索，把“短问句-长文档”的不对称匹配转化为“文档-文档”的对称语义匹配。
+- **伪相关反馈（PRF，Pseudo-Relevance Feedback）**：先用短 Query 粗召 Top-3 文档，提取高频核心词或摘要拼接回原 Query 做二次检索。
+
+**加分项：**
+
+HyDE 在面对**企业内部私有缩写或新上线专有名词**时容易出现严重幻觉（大模型胡编假设文档导致向量彻底跑偏）。实战中应采用 **“原始 Query + Rewrite Query 并行召回 + 统一 Rerank”** 的保险策略，绝不用改写后的 Query 直接覆盖原始 Query，确保精确词永不丢失。
+
+> **⚠️ 雷区：**
+> 切忌在混合检索融合时直接把 BM25 原始分数（无上界，可能 0~50）和余弦相似度（-1~1）做线性加权相加——量纲完全不同会导致某一路彻底主导；必须先做 **Min-Max / Z-Score 归一化**，或直接使用对分数尺度免疫的 **RRF（倒数排名融合）**，再交由 Cross-Encoder Rerank 统一精排。
+
+**常见追问**：在多路召回使用 RRF（Reciprocal Rank Fusion）融合时，平滑常数 $k$（通常取 60）的物理意义是什么，调大或调小 $k$ 会如何影响头部与长尾文档的排序？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1a6aa80000000028010777)
+
+---
+
+## 161. Elasticsearch 在语义检索体系中起什么作用？它应该如何与向量数据库配合使用？
+
+> 原题 ID：`q6896`
+
+**高频程度**：★★★
+
+**考察点**：考察 Elasticsearch 在现代语义检索体系中的核心定位，以及 ES 与专用向量数据库（Milvus/Qdrant）在混合检索架构下的协同模式。
+
+**回答框架**：
+
+1) 核心结论：ES 凭借成熟倒排索引、复杂结构化过滤与分布式生态稳居“稀疏检索+元数据引擎”核心，与专用向量库在超大规模高维向量场景下形成互补或双引擎协同；2) ES 在语义检索中的三大核心作用；3) 与向量数据库的三种工程配合架构（单引擎一体化 vs 双引擎并行召回 vs 分层索引）；4) 选型权衡与数据一致性同步。
+
+**参考回答**：
+
+**回答：**
+
+在现代语义检索（RAG / 搜索推荐）体系中，Elasticsearch（ES）的核心作用是提供**工业级高精度关键词倒排检索（BM25）、复杂多维元数据过滤（Pre-filter/聚合）、以及作为全链路主文档存储**，弥补纯向量检索在专有名词、错误码、精确约束和长尾实体上的天然短板。
+
+它与专用向量数据库（如 Milvus、Qdrant、Pinecone）的配合通常按数据规模与性能诉求分为**“ES 一体化混合检索”**和**“ES + 专用向量库双引擎并行召回”**两种主流架构。
+
+**详细展开：**
+
+**1. Elasticsearch 在语义检索体系中的四大作用**
+- **字面精确与稀疏召回（BM25 / ELSER）**：对产品型号、人名、代码标识符、精确短语的召回能力远超 Dense Embedding，且支持自定义分词（IK/同义词）、拼音纠错与高亮摘要。
+- **复杂结构化过滤与权限控制（ACL）**：企业 RAG 往往伴随复杂的租户、部门权限、时间范围、标签组合过滤。ES 的倒排位图（Roaring Bitmap）与 Doc Values 能以毫秒级完成复杂布尔过滤。
+- **原生混合检索支持**：ES 8.x 已基于 Lucene 内置 **HNSW 稠密向量索引**（支持 `int8`/`bbq` 二值量化），可直接在一个 DSL 请求内同时执行 `query (BM25)` + `knn (Vector)` 并通过内置 RRF 返回融合结果。
+- **全文正文与元数据底座**：很多向量库不擅长存大段富文本与做复杂统计聚合，ES 常兼任正文存储与多维聚合看板。
+
+**2. ES 与专用向量数据库的配合模式**
+- **模式 A：中小规模（千万级向量以内）—— ES 单引擎一体化**
+  - 直接使用 ES 8.x 的 `dense_vector` + `text` 字段完成混合检索。最大优势是**架构极简、零跨库数据同步延迟、天然支持原子级 Pre-filter**（先用倒排过滤权限再在 HNSW 图中搜索，避免 Post-filter 召回不足）。
+- **模式 B：超大规模（数千万~十亿级向量、高 QPS、极致延迟/成本）—— ES + 专用向量库双引擎协同**
+  - **分工**：专用向量库（如 Milvus/Qdrant）基于 C++/Rust 实现，支持 DiskANN、IVF-PQ、SIMD 硬件加速与存算分离，在亿级高维向量下内存成本与 P99 延迟远优于基于 JVM 的 ES；ES 专注 BM25 文本检索与复杂条件检索。
+  - **写入协同（CDC 统一主键）**：以业务 DB 或 Kafka 为单一数据源（Single Source of Truth），为每个 Chunk 分配全局唯一 `chunk_id`，通过流式消费双写 ES（文本+全量元数据）与向量库（Embedding+高频核心过滤标量字段），并用版本号/幂等覆盖保证最终一致性。
+  - **查询协同（Scatter-Gather + Fusion）**：查询网关并发请求 ES（拿 Top-$K_1$ 关键词候选）与向量库（拿 Top-$K_2$ 语义候选），按 `chunk_id` 去重合并，经 RRF 粗排后送入 Cross-Encoder Rerank 输出最终 Top-$N$。
+
+**加分项：**
+
+在双引擎协同下，最棘手的工程问题是**“高选择率元数据过滤 + 向量检索”的过滤下推**：若权限过滤只放在 ES，向量库召回的 Top-50 可能 48 条用户都无权查看导致结果为空。
+
+因此在向量库侧必须冗余同步关键过滤字段（如 `tenant_id`、`acl_group`、`timestamp`），利用向量库的标量倒排索引做 Pre-filtering，或在高过滤比下动态退化为暴力计算（Brute-force Flat Scan）。
+
+> **⚠️ 雷区：**
+> 切忌在面试中说“ES 不支持向量检索，所以必须额外搭一套向量库”——ES 8.x 早就原生支持 HNSW 向量检索、量化压缩和内置 RRF；是否引入独立向量库，取决于**向量规模（是否超千万/亿级）、JVM 堆外内存成本以及 QPS/延迟 SLA**，而不是“能不能做”。
+
+**常见追问**：在 ES 8.x 中同时做元数据过滤（Filter）和 HNSW 向量检索时，如果符合 Filter 条件的文档极少（高过滤率），HNSW 图搜索容易出现什么问题，底层是如何处理的？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b1a6aa80000000028010777)
+
+---
+
+## 162. 手撕工程题：实现一条包含文本切分、BM25 召回、向量召回与 Rerank 重排的 RAG 检索链路？
+
+> 原题 ID：`q6897`
+
+**高频程度**：★★★
+
+**考察点**：考察 RAG 端到端检索链路的手撕工程实现能力，涵盖滑窗切分、BM25 公式手写、向量余弦召回、RRF 融合与 Rerank 精排。
+
+**回答框架**：
+
+1) 核心结论：完整 RAG 检索链路分为“离线索引（切分 -> 倒排/向量双建库）”与“在线检索（双路并行召回 -> RRF 融合去重 -> Cross-Encoder 重排）”；2) 可运行模块化 Python 核心实现（无重依赖、边界完备）；3) 各阶段时间/空间复杂度与工程优化点；4) 生产级替换与边界坑点。
+
+**参考回答**：
+
+**回答：**
+
+一条标准的生产级 RAG 检索链路包含四个核心模块：**带重叠的文本切分（Chunking）**、**稀疏关键词召回（BM25）**、**稠密语义向量召回（Dense Cosine）**、以及**多路融合与精排重排（RRF + Rerank）**。在手撕工程题中，关键是写出接口清晰、边界完备（空查询、零向量、短文本、无命中兜底）、且能直接对接真实 Embedding/Reranker 模型的模块化 Pipeline。
+
+**详细展开：**
+
+**1. 完整可运行 Python 实现**
+```python
+import math
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Tuple
+
+@dataclass
+class Chunk:
+    chunk_id: str
+    doc_id: str
+    text: str
+
+def tokenize(text: str) -> List[str]:
+    """轻量中英混合分词：英文按词、中文按单字/数字切分，生产可替换为 jieba/tiktoken"""
+    return re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", text.lower())
+
+def chunk_document(doc_id: str, text: str, chunk_size: int = 200, overlap: int = 40) -> List[Chunk]:
+    """滑窗切分，校验 overlap < chunk_size 防止死循环"""
+    text = text.strip()
+    if not text:
+        return []
+    if overlap >= chunk_size:
+        raise ValueError("overlap must be smaller than chunk_size")
+    chunks, start, idx = [], 0, 0
+    step = chunk_size - overlap
+    while start < len(text):
+        seg = text[start : start + chunk_size].strip()
+        if seg:
+            chunks.append(Chunk(chunk_id=f"{doc_id}_{idx}", doc_id=doc_id, text=seg))
+            idx += 1
+        if start + chunk_size >= len(text):
+            break
+        start += step
+    return chunks
+
+class BM25Retriever:
+    def __init__(self, k1: float = 1.5, b: float = 0.75):
+        self.k1, self.b = k1, b
+        self.doc_freqs: Dict[str, int] = defaultdict(int)
+        self.inverted: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+        self.doc_lens: List[int] = []
+        self.avgdl: float = 0.0
+        self.n_docs: int = 0
+
+    def build(self, chunks: List[Chunk]) -> None:
+        self.n_docs = len(chunks)
+        total_len = 0
+        for idx, ch in enumerate(chunks):
+            tokens = tokenize(ch.text)
+            self.doc_lens.append(len(tokens))
+            total_len += len(tokens)
+            tf = Counter(tokens)
+            for term, freq in tf.items():
+                self.doc_freqs[term] += 1
+                self.inverted[term].append((idx, freq))
+        self.avgdl = total_len / self.n_docs if self.n_docs > 0 else 0.0
+
+    def search(self, query: str, top_k: int = 10) -> List[Tuple[int, float]]:
+        if self.n_docs == 0 or self.avgdl == 0:
+            return []
+        scores: Dict[int, float] = defaultdict(float)
+        for term in tokenize(query):
+            df = self.doc_freqs.get(term, 0)
+            if df == 0:
+                continue
+            idf = math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            for doc_idx, freq in self.inverted[term]:
+                dl = self.doc_lens[doc_idx]
+                denom = freq + self.k1 * (1.0 - self.b + self.b * dl / self.avgdl)
+                scores[doc_idx] += idf * (freq * (self.k1 + 1.0)) / denom
+        return sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+
+class DenseRetriever:
+    def __init__(self, embed_fn: Callable[[str], List[float]]):
+        self.embed_fn = embed_fn
+        self.vectors: List[List[float]] = []
+
+    @staticmethod
+    def _normalize(vec: List[float]) -> List[float]:
+        norm = math.sqrt(sum(v * v for v in vec))
+        return [v / norm for v in vec] if norm > 1e-12 else vec
+
+    def build(self, chunks: List[Chunk]) -> None:
+        self.vectors = [self._normalize(self.embed_fn(ch.text)) for ch in chunks]
+
+    def search(self, query: str, top_k: int = 10) -> List[Tuple[int, float]]:
+        if not self.vectors:
+            return []
+        q_vec = self._normalize(self.embed_fn(query))
+        scores = [
+            (idx, sum(a * b for a, b in zip(q_vec, d_vec)))
+            for idx, d_vec in enumerate(self.vectors)
+        ]
+        return sorted(scores, key=lambda x: x[1], reverse=True)[:top_k]
+
+def rrf_fuse(rankings: List[List[Tuple[int, float]]], k: int = 60, top_k: int = 20) -> List[Tuple[int, float]]:
+    """倒数排名融合（Reciprocal Rank Fusion），天然屏蔽多路分数尺度差异"""
+    fused: Dict[int, float] = defaultdict(float)
+    for rank_list in rankings:
+        for rank, (doc_idx, _) in enumerate(rank_list, start=1):
+            fused[doc_idx] += 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda x: x[1], reverse=True)[:top_k]
+
+class RAGPipeline:
+    def __init__(
+        self,
+        embed_fn: Callable[[str], List[float]],
+        rerank_fn: Callable[[str, List[str]], List[float]],
+    ):
+        self.chunks: List[Chunk] = []
+        self.bm25 = BM25Retriever()
+        self.dense = DenseRetriever(embed_fn)
+        self.rerank_fn = rerank_fn
+
+    def index(self, docs: List[Tuple[str, str]], chunk_size: int = 200, overlap: int = 40) -> None:
+        self.chunks = []
+        for doc_id, text in docs:
+            self.chunks.extend(chunk_document(doc_id, text, chunk_size, overlap))
+        self.bm25.build(self.chunks)
+        self.dense.build(self.chunks)
+
+    def retrieve(self, query: str, recall_k: int = 20, final_k: int = 5) -> List[Tuple[Chunk, float]]:
+        if not query.strip() or not self.chunks:
+            return []
+        bm25_res = self.bm25.search(query, top_k=recall_k)
+        dense_res = self.dense.search(query, top_k=recall_k)
+        candidates = rrf_fuse([bm25_res, dense_res], k=60, top_k=recall_k)
+        if not candidates:
+            return []
+        cand_indices = [idx for idx, _ in candidates]
+        cand_texts = [self.chunks[idx].text for idx in cand_indices]
+        rerank_scores = self.rerank_fn(query, cand_texts)
+        ranked = sorted(zip(cand_indices, rerank_scores), key=lambda x: x[1], reverse=True)[:final_k]
+        return [(self.chunks[idx], score) for idx, score in ranked]
+```
+
+**2. 复杂度分析与生产替换**
+- **BM25 召回**：时间 $O(\sum_{t \in Q} |\text{posting}(t)| + C \log K)$，空间 $O(N \cdot \bar{L})$；生产中用 ES/Lucene WAND 算法跳过低分文档。
+- **向量召回**：朴素暴力扫为 $O(N \cdot D)$（$N$ 为 Chunk 数，$D$ 为维度），空间 $O(N \cdot D)$；生产中替换为 **HNSW / IVF-PQ**，将查询降至 $O(D \log N)$。
+- **Rerank 重排**：Cross-Encoder 需对 `(query, chunk)` 拼接做全注意力前向，时间 $O(M \cdot L^2)$（$M = \text{recall\_k}$），因此必须用廉价双路召回 + RRF 将候选压至 20~50 条后再批量送入 Rerank GPU 服务。
+
+**加分项：**
+
+上述代码中 `DenseRetriever` 预先对所有文档向量做 L2 归一化，使在线查询的余弦相似度退化为纯内积（Dot Product），方便无缝切换为 FAISS `IndexFlatIP` 或 GPU 批量矩阵乘（GEMV）；同时在 Rerank 阶段应设置**最低置信度阈值（Score Threshold）**，若全军覆没则直接返回空证据，防止把低质噪声硬塞给 LLM 诱发幻觉。
+
+> **⚠️ 雷区：**
+> 手撕时最容易漏掉三个工程边界：① `overlap >= chunk_size` 导致滑窗死循环；② 零向量归一化除以 0 报 `ZeroDivisionError`；③ `bm25` 与 `dense` 分数未做 RRF 或归一化直接相加导致某一路失效。
+
+**常见追问**：如果要把这段原型代码升级为支持每秒 500 QPS 的线上 RAG 检索服务，BM25、向量召回与 Rerank 三个阶段分别有哪些并发与批处理优化手段？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6b0a6326000000002b026ed4)
+
+---
+
+## 163. 在 RAG 或 Agent 系统中，检索链路应该如何设计？
+
+> 原题 ID：`q6898`
+
+**高频程度**：★★★
+
+**考察点**：考察 RAG 与 Agent 系统中端到端检索链路的架构设计，重点区分静态单次检索与 Agentic 多步动态迭代检索的范式演进。
+
+**回答框架**：
+
+1) 核心结论：现代检索链路已从静态线性“查一次再生成”演进为“意图理解 -> 混合召回 -> 精排裁剪 -> 证据校验 -> Agentic 迭代回查”的闭环漏斗；2) 离线数据与索引层设计（文档解析/分层切分/元数据）；3) 在线四级漏斗链路（Query 理解 -> 多路召回 -> 融合重排 -> 上下文组装）；4) Agent 场景下的动态检索闭环（Self-RAG / 反思重查 / 工具路由）。
+
+**参考回答**：
+
+**回答：**
+
+在现代 RAG 与 Agent 系统中，检索链路的核心设计原则是**“离线高质量结构化建模 + 在线多级漏斗（粗排提召回、精排提准确）+ Agentic 闭环反思”**。普通 RAG 走单轮线性漏斗即可满足简单问答，而在复杂 Agent 系统中，检索必须被抽象为可由大模型自主规划、改写、多次调用并自我校验证据充分性的**动态工具（Agentic Retrieval）**。
+
+**详细展开：**
+
+**1. 离线数据处理与索引层（决定检索上限）**
+- **版面解析与结构保留**：针对 PDF、表格、代码块使用版面分析模型（如 MinerU/Docling），将表格转为 Markdown/HTML 并保留章节标题层级，避免直接抽纯文本导致行列错乱。
+- **分层切分（Parent-Child / Small-to-Big）**：用小粒度 Chunk（200~300 Token）建向量索引保证语义聚焦、提高命中精度；召回命中后映射回大粒度 Parent Chunk（1000~2000 Token）或相邻上下文送给 LLM，兼顾检索精度与生成完整性。
+- **元数据与摘要增强**：为每个 Chunk 注入文档标题、更新时间、权限 ACL、以及前置上下文摘要（Contextual Retrieval），解决脱离原文后的指代不明。
+
+**2. 在线检索四级漏斗**
+1. **Query 理解与路由**：完成多轮指代消解、子问题拆解（Decompose）、元数据过滤条件抽取，并按意图路由到文档库、知识图谱或结构化 SQL/API。
+2. **多路并行召回（Recall）**：BM25 稀疏检索（保精确专词）+ Dense 向量检索（保泛化语义）+ 可选结构化/图谱召回，单路取 Top-50~100，最大化 Recall@K。
+3. **融合与精排（Fusion & Rerank）**：先用 RRF 跨路去重合并至 Top-30~50，再经 Cross-Encoder Rerank 模型精细打分，并按**置信度阈值截断**与 **MMR（最大边际相关性）去冗余**，防止 Top-5 全是重复段落。
+4. **上下文编排（Context Assembly）**：按相关性重排（规避长文本 *Lost in the Middle*，将最高分证据放首尾），注入引用编号 `[1][2]` 以便生成期溯源。
+
+**3. Agent 系统的检索闭环演进（Agentic RAG）**
+- **按需触发与多工具路由**：Agent 自主判断当前问题是否需要检索、该查内部 Wiki 还是查实时数据库/搜索引擎。
+- **证据自检与迭代重查（Corrective / Self-RAG）**：若首轮召回证据不足或存在冲突，Agent 自动分析信息缺口、改写关键词或换用不同过滤条件发起第二轮检索，同时设置**最大检索步数（如 Max 3 Steps）与 Token 预算熔断**防止死循环与延迟失控。
+
+**加分项：**
+
+在生产级 Agent 检索中，非常实用的一招是**检索缓存与语义缓存（Semantic Cache）** + **异步预取**：对高频公共查询直接缓存 Rerank 后的证据片段，而对多跳子查询采用 `asyncio.gather` 并发扇出（Fan-out），把多步检索的串行延迟压到单跳级别。
+
+> **⚠️ 雷区：**
+> 切忌把 Agentic RAG 盲目套用到所有简单 FAQ 问答上——多轮思考+反思重查会让首字延迟（TTFT）从 1 秒飙升到 5~10 秒且 Token 成本翻倍；正确做法是**简单意图走确定性快链路（Workflow RAG），仅复杂多跳问题升级到 Agent 动态检索**。
+
+**常见追问**：在采用 Small-to-Big（子块检索、父块生成）策略时，如果同一个父文档下的 3 个子块同时进入 Top-5，上下文组装阶段应该如何合并与打分？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6af268a6000000001601a8d7)
+
+---
+
+## 164. 从零搭建一个团队内部的知识问答 RAG 系统，完整流程是怎样的？主要分为哪些核心步骤？
+
+> 原题 ID：`q6899`
+
+**高频程度**：★★★
+
+**考察点**：考察从零落地企业/团队内部知识问答 RAG 系统的全栈工程能力，涵盖数据治理、权限隔离、检索生成链路、离线评测与线上观测闭环。
+
+**回答框架**：
+
+1) 核心结论：团队内部 RAG 落地绝不是“调个 LangChain 接口”，核心由“数据治理与权限同步 -> 混合检索与生成防幻觉 -> 自动化评测体系 -> 线上监控与飞轮迭代”五大阶段闭环构成；2) 阶段一：需求梳理与数据接入清洗；3) 阶段二：切分索引与 ACL 权限架构；4) 阶段三：在线检索生成与引用溯源；5) 阶段四：评测体系（RAGAS/黄金集）与运维飞轮。
+
+**参考回答**：
+
+**回答：**
+
+从零搭建一个团队内部可用的知识问答 RAG 系统，核心难点往往不在模型本身，而在**脏数据治理、文档权限对齐、可量化评测与持续更新机制**。完整落地流程可拆分为五大核心步骤：**① 数据接入与解析治理、② 分层切分与混合索引（含权限）、③ 在线检索与防幻觉生成、④ 离线黄金集评测、⑤ 线上灰度观测与反馈飞轮**。
+
+**详细展开：**
+
+**1. 步骤一：多源数据接入与清洗治理**
+- **数据盘点与连接器**：对接团队飞书/语雀/Confluence Wiki、Git Markdown、PDF/Word 规范与工单库，通过 Webhook 或定时增量同步（按 `doc_id` + `content_hash` 检测变更，做到新增/更新/删除全闭环，避免过期旧文档污染答案）。
+- **高质量解析**：统一转为带结构标记的 Markdown，重点攻克 PDF 多栏、合并单元格表格、流程图/架构图（可用多模态 VLM 生成文字描述）的解析失真。
+
+**2. 步骤二：分层切分、索引构建与 ACL 权限隔离**
+- **结构感知切分**：按 Markdown 标题层级切分并保留面包屑路径（如 `后端规范 > MySQL > 索引设计`），采用 Small-to-Big 父子块策略。
+- **双路索引与权限字段**：同时写入 BM25 倒排索引与高质中文 Embedding 向量库（如 BGE-M3 / Qwen3-Embedding），每条 Chunk 必须绑定 `doc_acl`（可见部门/角色/人员列表）、`updated_at` 与原文 URL。**权限过滤必须作为检索期硬条件（Pre-filter）**，严禁查出敏感文档后再靠 Prompt 让模型“假装没看见”。
+
+**3. 步骤三：在线检索与可信生成链路**
+- **检索端**：多轮指代消解 -> 带 ACL 过滤的 BM25 + 向量混合召回 -> RRF 融合 -> Cross-Encoder Rerank + 置信度阈值拒答。
+- **生成端**：设计严格的系统 Prompt 约束“仅基于给定参考资料作答，证据不足明确回复不知道”，并强制输出带原文跳转链接的角标引用 `[1]`，显著提升团队信任度。
+
+**4. 步骤四：构建离线评测基准（先建尺子再优化）**
+- 人工联合业务方沉淀 100~300 条覆盖高频、长尾、多跳与“库中无答案（拒答测试）”的 **Golden QA 数据集**。
+- 分层量化评测：**检索层**看 `Recall@K`、`MRR`、`NDCG`；**生成层**采用 LLM-as-a-Judge（如 RAGAS 框架）评估**忠实度（Faithfulness，防幻觉）**与**答案相关性（Answer Relevance）**，确保每次改切分/换模型都有数据支撑。
+
+**5. 步骤五：上线运维与数据飞轮**
+- 接入全链路 Trace（记录每次请求改写后的 Query、召回片段分数、Rerank 分数、最终回复与延迟），并在前端提供“点赞/点踩+纠错原因”按钮；每周聚合同类 Bad Case，反哺补充缺失文档、扩充领域同义词典或微调 Reranker。
+
+**加分项：**
+
+内部知识库最致命的隐形杀手是**“文档时效性冲突”**（比如 2023 年和 2026 年两篇同名发版规范都在库里，语义相似度一样高）。实战中应在 Rerank 后引入**时间衰减加权（Time-Decay Boost）**与文档状态标签（过滤已归档/废弃文档），优先采信最新版本。
+
+> **⚠️ 雷区：**
+> 切忌在系统设计中忽略**文档级 ACL 权限同步与删除同步**（把薪资/高管文档泄密给普通实习生是 P0 级安全事故），也不要跳过评测集凭“肉眼试了 5 个问题感觉还行”就盲目上线迭代。
+
+**常见追问**：在团队内部 RAG 系统中，如果飞书/Confluence 文档的权限组频繁变更，你会如何设计检索侧的权限同步架构以避免全量重建向量索引？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a8c8eaa000000002903c4f0)
+
+---
+
+## 165. 在审阅一个 RAG 离线评测 Pipeline（切分 Chunks -> TF-IDF 向量化 -> 召回 -> 计算 Top-1 准确率）代码时，如何排查因 train_test_split 后测试集 Chunks 混入训练集检索索引导致的数据泄露与离线指标虚高问题？
+
+> 原题 ID：`q6900`
+
+**高频程度**：★★★
+
+**考察点**：考察 RAG 离线评测与机器学习工程 Code Review 能力，重点排查切分前划分、TF-IDF 全局拟合与测试集索引污染三类数据泄露。
+
+**回答框架**：
+
+1) 核心结论：该 Pipeline 存在“测试集 Chunk 混入检索库、切分先于划分导致同文档片段跨集、TF-IDF 全量 fit 泄露 IDF 统计”三重数据泄露，导致离线 Top-1 虚高；2) 逐层 Code Review 排查清单；3) 正确的防泄露重构范式与断言校验代码；4) 离线评测指标与线上分布对齐原则。
+
+**参考回答**：
+
+**回答：**
+
+在审阅“切分 Chunks -> TF-IDF 向量化 -> 召回 -> 计算 Top-1 准确率”的 RAG 离线评测代码时，如果发现离线 Top-1 指标异常虚高（例如高达 95%+ 但上线效果极差），核心根因通常是**数据泄露（Data Leakage）破坏了检索评测的真实泛化边界**。
+
+- Code Review 必须重点排查三大泄露点：① `train_test_split` 发生在**切分 Chunk 之后**而非原始文档/查询级别；
+- ② 构建检索索引时误把**测试集 Chunks 混入了训练集索引库**（导致自匹配/近邻泄露）；
+- ③ `TfidfVectorizer.fit()` 在划分前的全量语料上拟合，泄露了测试集的词表与 IDF 权重。
+
+**详细展开：**
+
+**1. Code Review 核心排查清单（按泄露链路定位）**
+- **泄露点 1：索引库污染（Test Chunks 混入检索池）**
+  - *典型 Bug*：先对所有 Chunks 建了全量 `tfidf_matrix`，再把 `(X, y)` 做 `train_test_split`，评测时用 `X_test` 去查全量 `tfidf_matrix`（甚至未剔除自身 `chunk_id`），结果 Top-1 永远命中自己或同源测试块，准确率直逼 100%。
+  - *排查方法*：核查检索索引对象 `index_chunks` 的构建输入源，打印 `set(test_chunk_ids) & set(index_chunk_ids)` 确认交集是否严格为空（或在文档检索评测中，明确区分“评测 Query 集”与“共享知识库”，严禁用测试集 Query 或其对应答案文本反向入库）。
+- **泄露点 2：划分粒度错误（先 Chunk 后 Split + Overlap 泄露）**
+  - *典型 Bug*：把同一篇文档切出 10 个带 Overlap 的 Chunk 后，随机按 Chunk 级别调用 `train_test_split`。结果相邻的 `chunk_3` 进训练集、`chunk_4` 进测试集，两者共享重叠文本和高度一致的术语分布，TF-IDF 轻松实现高分“作弊召回”。
+  - *排查方法*：检查 `train_test_split` 的输入粒度，必须按 **`doc_id`（`GroupShuffleSplit`）或按时间切分**，确保同一文档的所有 Chunk 严格落在同一集合。
+- **泄露点 3：特征工程统计泄露（TF-IDF 全局 Fit）**
+  - *典型 Bug*：在拆分前执行 `vectorizer.fit_transform(all_chunks)`。测试集独有的专有名词和文档频率（DF）提前进入词典与 IDF 公式。
+  - *排查方法*：强制要求仅在训练集/离线知识库上 `fit_transform`，对测试集 Query 只能调用 `transform()`。
+
+**2. 防泄露重构规范与强制断言**
+```python
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.model_selection import GroupShuffleSplit
+
+# 1. 必须按 doc_id 分组划分，杜绝同文档相邻 Chunk 跨集泄露
+gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+train_idx, test_idx = next(gss.split(chunks, groups=doc_ids))
+train_chunks = [chunks[i] for i in train_idx]
+test_chunks = [chunks[i] for i in test_idx]
+
+# 2. 硬断言：文档级与 Chunk 级严格隔离
+assert set(c.doc_id for c in train_chunks).isdisjoint(set(c.doc_id for c in test_chunks))
+
+# 3. 仅在 train_chunks 上 fit，严禁接触 test_chunks
+vectorizer = TfidfVectorizer()
+X_train_index = vectorizer.fit_transform([c.text for c in train_chunks])
+X_test_query = vectorizer.transform([q.text for q in test_queries])
+```
+
+**3. 快速自检测试（Sanity Check）**
+- **空集/随机打乱标签测试**：将测试集目标标签随机打乱，若 Top-1 依然远高于随机基线，必存在代码逻辑或索引泄露；
+- **打印 Top-1 命中样本**：随机抽检 20 条测试 Query 及其命中的 Top-1 Chunk，人工肉眼核对是否出现“Query 原文直接出现在 Chunk 里”或“命中了测试集自身标注答案”的穿帮情况。
+
+**加分项：**
+
+在真实 RAG 检索评测中，往往需要分清两种合法评测范式：如果是测 **“检索器泛化能力（如微调 Embedding/Reranker 或训练分类路由）”**，必须严格做文档/Query 级 `GroupSplit` 隔离；如果是测 **“生产知识库上的端到端 QA 检索准确率”**，知识库（Corpus）本身当然包含正确答案所在的文档，但**绝对不能把评测用的 `(Query, Answer)` 对也塞进知识库索引**，且离线评测集 Query 必须与线上真实分布一致（而非直接由待测 Chunk 复制粘贴句子生成）。
+
+> **⚠️ 雷区：**
+> 切忌只检查 `train_test_split` 的调用位置而忽略 **Chunk Overlap（重叠切分）** 和 **近重复文档（Near-Duplicate Docs）**——即使 `doc_id` 不同，企业知识库中大量存在“v1.0/v2.0 拷贝改几个字”的重复文档，若未先做 MinHash 去重再按聚类分组划分，依然会造成严重的隐性数据泄露。
+
+**常见追问**：除了离线评测的数据泄露，当使用大模型基于知识库 Chunk 自动合成测试 Query（Synthetic QA）来评估 RAG 时，容易引入什么评测偏差，应如何规避？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a881c390000000023001466)
+
+---
+
+## 166. AI 大模型 RAG 系统的检索准确率应该如何保证？召回一致性在工程上具体如何落地？
+
+> 原题 ID：`q6901`
+
+**高频程度**：★★★
+
+**考察点**：RAG 检索全链路准确率优化（分块、混合检索、重排与评测）及线上召回一致性的版本与索引治理。
+
+**回答框架**：
+
+1) 核心结论：准确率靠数据治理+混合检索+精排闭环，一致性靠索引/模型版本绑定与读写隔离；2) 准确率体系：离线文档解析与语义分块、查询改写、BM25+向量混合召回与 Rerank；3) 一致性落地：模型与索引版本锁死、增量双写原子切换、多副本同步与前置权限过滤；4) 评测与排障：Recall@K/MRR 离线回归与线上 Badcase 归因。
+
+**参考回答**：
+
+**回答：**
+
+保证 RAG 检索准确率的核心在于把“离线数据质量”与“在线召回-精排漏斗”做成可量化闭环；而召回一致性则要求同一查询在不同时间、不同副本或知识库更新前后，返回结果稳定、可复现且符合权限边界。
+
+工程上需要从文档解析分块、Hybrid Search + Rerank、Query 改写三个维度拉升准确率，再通过索引与模型版本绑定、原子切换以及确定性检索参数把一致性落到实处。
+
+**详细展开：**
+
+**1. 检索准确率保障（离线 + 在线双链路）**
+- **离线数据治理与分块**：80% 的检索低准确率源于脏解析。对 PDF/表格/代码块采用版面感知解析，保留标题层级作为元数据；采用语义分块或“父子文档索引（Small-to-Big）”，用小块（256~512 Token）做精准向量匹配，命中后回填父块提供完整上下文，避免信息截断。
+- **Query 优化与路由**：针对口语化、指代不明或复杂多跳问题，引入 Query 改写（消解指代、同义词扩展）、HyDE（假设性文档嵌入）或子问题拆解；对结构化查数与非结构化问答做意图路由。
+- **混合检索与精排**：纯稠密向量对专有名词、型号、报错码不敏感，工程标配是 **BM25（或 SPLADE 稀疏向量）+ Dense Vector 双路召回**，通过 **RRF（Reciprocal Rank Fusion）** 融合后，再用 Cross-Encoder（如 BGE-Reranker）对 Top-50 精排取 Top-5，显著压低语义漂移。
+- **量化评测闭环**：建立 Golden Dataset，拆分检索指标（Recall@K、MRR、NDCG@K）与生成指标（Faithfulness、Context Precision），任何分块或模型改动必须过离线回归门禁。
+
+**2. 召回一致性的工程落地**
+- **模型与索引强版本绑定**：Embedding 模型升级会彻底改变向量空间，必须为每个索引打上 `(embedding_model_ver, chunk_rule_ver, index_ver)` 三元组标签，严禁不同版本向量混存于同一 Collection。
+- **原子更新与双缓冲切换**：全量重建走 Alias 原子切换（蓝绿索引）；增量更新采用文档级版本号与软删除标记，先写新分块再原子失效旧分块，避免更新期间出现“新旧碎片混召”或“短暂漏召”。
+- **ANN 确定性与副本一致性**：HNSW 等近似近邻图受插入顺序和并发构建影响，易出现多副本召回抖动。可通过固定 `efSearch` 下限、控制主从同步水位（Read-Your-Writes 或指定一致性级别如 Milvus Bounded/Strong），并在 Rerank 层用确定性排序（分数相同时按 `doc_id` 二次排序）消除抖动。
+- **权限与过滤条件前置一致**：多租户/密级过滤必须采用 Pre-filtering（或迭代过滤），避免 Post-filtering 导致 Top-K 被权限裁空而产生召回数量波动。
+
+**加分项：**
+
+- 在高并发多副本场景下，可以对高频标准查询加一层带 `index_ver + acl_hash` 的语义/精确缓存，既降低延迟又保证同一版本下的强一致性。
+- 线上可建立“金丝雀探针集”，每小时对线上索引跑固定 Query 集合，监控 Top-5 Jaccard 重合度，一旦索引异常或副本不同步可在分钟级告警。
+
+> **⚠️ 雷区：**不要把 RAG 效果差全归咎于大模型或盲目调大 Top-K——塞入过多低相关噪声块反而会触发 Lost in the Middle 降低生成准确率；也不要在向量库中直接用 Post-filtering 做权限控制，极易导致有效召回骤降为 0。
+
+**常见追问**：当业务要求知识库文档修改后秒级生效，同时又要避免 HNSW 索引频繁增量写入导致图质量退化和内存碎片，你会怎么设计索引更新架构？
+
+**核验资料**：[小红书面经原帖1](https://www.xiaohongshu.com/explore/6a858fd00000000032023f3f)
 
 ---

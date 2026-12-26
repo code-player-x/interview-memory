@@ -42,7 +42,10 @@ vm.createContext(sandbox);
 // Exclude DOM event wiring/startup, but execute the production function definitions.
 const pomStart = source.indexOf('const pom = {');
 const pomEnd = source.indexOf('if (document.readyState === "loading")');
-vm.runInContext(source.slice(0, source.indexOf('// 手动添加题目')) + source.slice(pomStart, pomEnd), sandbox);
+const syncStart = source.indexOf('const syncUiState = {');
+const syncEnd = source.lastIndexOf('if (document.readyState === "loading")');
+vm.runInContext(source.slice(0, source.indexOf('// 手动添加题目')) + source.slice(pomStart, pomEnd)
+  + source.slice(syncStart, syncEnd), sandbox);
 const run = code => vm.runInContext(code, sandbox);
 
 async function check() {
@@ -604,7 +607,7 @@ async function check() {
     if (url === '/api/review/42') {
       return { ok: false, status: 409, json: async () => ({ detail: '复习记录或调度策略已更新，请刷新后重试' }) };
     }
-    if (url === '/api/review/due') {
+    if (url.startsWith('/api/review/due')) {
       return response([]);
     }
     return response({});
@@ -614,7 +617,7 @@ async function check() {
   const reviewBody = JSON.parse(reviewFetchLog[0].opts.body);
   assert.equal(reviewBody.expected_schedule_mode, 'sm2');
   assert.equal(reviewBody.expected_version, 7);
-  assert.equal(reviewFetchLog[1]?.url, '/api/review/due', '409 conflict must trigger loadReview() reload');
+  assert.ok(reviewFetchLog[1]?.url.startsWith('/api/review/due'), '409 conflict must trigger loadReview() reload');
   assert.match(alerts.at(-1), /已自动刷新/);
 
   const wbBody = sandbox.document.getElementById('wbBody');
@@ -668,8 +671,9 @@ async function check() {
   // HTML structure checks for mobile bridge & sync UI
   assert.match(html, /viewport-fit=cover/);
   const bridgeScriptIdx = html.indexOf('src="mobile-bridge.js');
+  const offlineScriptIdx = html.indexOf('src="offline-engine.js');
   const appScriptIdx = html.indexOf('src="app.js');
-  assert.ok(bridgeScriptIdx > 0 && appScriptIdx > bridgeScriptIdx, 'mobile-bridge.js must load before app.js');
+  assert.ok(bridgeScriptIdx > 0 && offlineScriptIdx > bridgeScriptIdx && appScriptIdx > offlineScriptIdx);
   assert.match(html, /id="syncStatusBtn"/);
   assert.match(html, /id="syncSettingsCard"/);
   assert.match(html, /id="mobileConnectModal"/);
@@ -813,7 +817,7 @@ async function check() {
     fetch: nativeWin.fetch,
     location: nativeWin.location,
     FileReader: MockFileReader,
-    URL, Headers, AbortController,
+    URL, URLSearchParams, Response, Headers, AbortController,
     CustomEvent: function CustomEvent(type, opts) { this.type = type; this.detail = opts?.detail; },
     Date, setTimeout, clearTimeout, console,
   });
@@ -826,7 +830,8 @@ async function check() {
   assert.equal(nativeBridge.getDeviceName(), '我的安卓手机');
   assert.equal(nativeBridge.getAsciiDeviceName(), 'Android-App');
   assert.ok(nativeDoc.body.classList.contains('is-native-app'));
-  assert.ok(statusBarLog.some(([k, v]) => k === 'bg' && v.color === '#17695f'));
+  assert.ok(statusBarLog.some(([k, v]) => k === 'bg' && v.color === '#ffffff'));
+  assert.ok(statusBarLog.some(([k, v]) => k === 'style' && v.style === 'LIGHT'));
 
   // Login stores bearer token and sends UTF-8 Chinese device name in JSON body
   nextNativeStatus = 200;
@@ -941,12 +946,24 @@ async function check() {
   assert.equal(run('mem.idx'), 1);
   assert.match(elements.get('memSyncBanner').textContent, /电脑浏览器/);
 
-  // Memorize sync push sends current qid/idx payload
+  // Reopening memorization must render the retained card for both sync decisions.
+  elements.get('memCard').innerHTML = '';
+  await run('loadMemorize()');
+  assert.match(elements.get('memCard').innerHTML, /Q102/);
+  run('mem.idx = 0; memSync.lastLocalChangeAt = Date.parse("2100-01-01T00:00:00Z")');
+  await run('loadMemorize()');
+  assert.match(elements.get('memCard').innerHTML, /Q101/);
+  assert.equal(run('mem.idx'), 0);
+  run('mem.idx = 1; memSync.lastLocalChangeAt = 0');
+
+  // Memorize sync push sends current qid/idx payload + per-topic progress map
   await run('memPushSyncProgress()');
-  assert.equal(savedSyncs.length, 1);
+  assert.equal(savedSyncs.length, 2);
   assert.equal(savedSyncs[0].scope, 'memorize');
   assert.equal(savedSyncs[0].payload.qid, 102);
   assert.equal(savedSyncs[0].payload.idx, 1);
+  assert.equal(savedSyncs[1].scope, 'memorize_topics');
+  assert.equal(savedSyncs[1].payload.topics.Redis.qid, 102);
 
   // Native wrong-book PDF export delegates to InterviewMobile.exportFile
   let delegatedExport = null;
@@ -986,6 +1003,52 @@ async function check() {
   await run('pomPhaseDone()');
   assert.deepEqual(pomNotified.at(-1), { kind: 'focus', minutes: 25 });
 
+  // Ask-AI prompt builder (Scheme A: question only vs question + reference answer)
+  const askNoAns = run(`buildAskAiPrompt({ category: 'C++', question_text: '什么是 RAII？', reference_answer: '资源获取即初始化' }, { includeAnswer: false })`);
+  assert.match(askNoAns, /【分类】C\+\+/);
+  assert.match(askNoAns, /【题目】什么是 RAII？/);
+  assert.doesNotMatch(askNoAns, /【参考解析】/);
+  const askWithAns = run(`buildAskAiPrompt({ category: 'C++', question_text: '什么是 RAII？', reference_answer: '资源获取即初始化' }, { includeAnswer: true })`);
+  assert.match(askWithAns, /参考解析我没太看懂/);
+  assert.match(askWithAns, /【参考解析】\n资源获取即初始化/);
+
+  // Exercise the real mobile fetch wrapper and offline engine from the UI.
+  const offlineSource = fs.readFileSync(path.join(__dirname, '../frontend/offline-engine.js'), 'utf8');
+  vm.runInContext(offlineSource, nativeCtx);
+  sandbox.InterviewMobile = nativeBridge;
+  sandbox.InterviewOffline = nativeWin.InterviewOffline;
+  sandbox.fetch = nativeWin.fetch;
+  nextNativeStatus = 200;
+  nextNativePayload = {
+    categories: [{ name: 'Redis', count: 1 }],
+    questions: [{ id: 102, category: 'Redis', question_text: 'Offline Redis', difficulty: 3, reference_answer: 'Redis reference' }],
+  };
+  await nativeWin.InterviewOffline.ensureBundle();
+  nativeWin.InterviewOffline.setOfflineMode(true);
+  const requestsBeforeOffline = nativeCalls.length;
+  await run('qStart()');
+  assert.match(elements.get('quizBox').innerHTML, /Offline Redis/);
+  elements.get('quizBox').querySelectorAll = selector => selector === '.qa-input'
+    ? [{ dataset: { qid: '102' }, value: 'short', disabled: false }] : [];
+  await run('qSubmitAll()');
+  assert.match(elements.get('quizBox').innerHTML, /Redis reference/);
+  await run('loadGrowth()');
+  assert.equal(elements.get('grGoalText').textContent, '1 / 100 题');
+  assert.equal(Number(elements.get('grWeekAns').textContent), 1);
+  assert.equal(Number(elements.get('grMonthAns').textContent), 1);
+  await run('memPushSyncProgress()');
+  await run('loadMemorize()');
+  assert.equal(nativeCalls.length, requestsBeforeOffline, 'offline progress must stay on the device');
+  assert.equal(run('syncUiState.status'), 'offline');
+  nextNativeStatus = 503;
+  await run('syncNow()');
+  assert.equal(nativeWin.InterviewOffline.isOfflineMode(), true);
+  nextNativeStatus = 200;
+  nextNativePayload = { ok: true, counts: {}, scopes: {}, server_time: new Date().toISOString() };
+  await run('syncNow()');
+  assert.equal(nativeWin.InterviewOffline.isOfflineMode(), false);
+  assert.equal(run('syncUiState.status'), 'synced');
+  delete sandbox.InterviewOffline;
   delete sandbox.InterviewMobile;
 
   console.log('Frontend checks passed: Markdown, timers, review, navigation, retries, grade refresh, quiz scores, settings, goals, heatmap, wrong-book, admin dialogs, mobile-bridge and cross-device sync.');

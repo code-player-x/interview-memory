@@ -417,6 +417,11 @@ function _highlightCode(code, lang) {
 
 async function writeClipboardText(value) {
   const text = String(value == null ? "" : value);
+  if (typeof window !== "undefined" && window.AndroidNativeBridge && typeof window.AndroidNativeBridge.copyToClipboard === "function") {
+    try {
+      if (window.AndroidNativeBridge.copyToClipboard(text)) return true;
+    } catch (e) {}
+  }
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     try {
       await navigator.clipboard.writeText(text);
@@ -429,10 +434,70 @@ async function writeClipboardText(value) {
   textarea.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
   document.body.appendChild(textarea);
   textarea.select();
+  try { textarea.setSelectionRange(0, text.length); } catch (e) {}
   let copied = false;
   try { copied = document.execCommand("copy"); } catch (e) {}
   textarea.remove();
   return copied;
+}
+
+// 一键复制问 AI（方案 A：附带清晰提问引导语，解析展开时自动附带参考解析）
+function buildAskAiPrompt(questionObj, options = {}) {
+  const q = questionObj || {};
+  const qText = String(q.question_text || q.title || "").trim();
+  const cat = String(q.category || "").trim();
+  const ref = String(q.reference_answer || q.answer || "").trim();
+  const includeAnswer = Boolean(options.includeAnswer && ref);
+  const parts = [];
+  if (includeAnswer) {
+    parts.push("下面这道面试题和参考解析我没太看懂，请用通俗易懂的方式，结合底层原理、类比和具体例子帮我彻底讲透：");
+  } else {
+    parts.push("下面这道面试题我不太会，请用通俗易懂的方式，结合底层原理、类比和具体例子帮我彻底讲透，并给出清晰的面试回答思路：");
+  }
+  parts.push("");
+  if (cat) parts.push("【分类】" + cat);
+  parts.push("【题目】" + qText);
+  if (includeAnswer) {
+    parts.push("");
+    parts.push("【参考解析】");
+    parts.push(ref);
+  }
+  return parts.join("\n");
+}
+
+async function copyQuestionForAi(questionObj, triggerEl = null, options = {}) {
+  const promptText = buildAskAiPrompt(questionObj, options);
+  const copied = await writeClipboardText(promptText);
+  const bridge = globalThis.InterviewMobile;
+  if (copied) {
+    try { bridge?.hapticLight?.(); } catch (_) {}
+    const tipMsg = options.includeAnswer && (questionObj?.reference_answer || questionObj?.answer)
+      ? "已复制题目与解析，去粘贴问 AI 吧"
+      : "已复制整道题，去粘贴问 AI 吧";
+    if (bridge && typeof bridge.showToast === "function") {
+      bridge.showToast(tipMsg, 2200);
+    }
+    if (triggerEl && triggerEl.tagName === "BUTTON") {
+      if (!triggerEl.dataset.origLabel) triggerEl.dataset.origLabel = triggerEl.textContent;
+      triggerEl.textContent = "✓ 已复制";
+      clearTimeout(triggerEl._copyTimer);
+      triggerEl._copyTimer = setTimeout(() => {
+        triggerEl.textContent = triggerEl.dataset.origLabel || "🤖 复制问AI";
+      }, 1400);
+    }
+  } else if (typeof prompt === "function") {
+    prompt("复制失败，请手动全选复制：", promptText);
+  }
+  return copied;
+}
+
+function hasTextSelection() {
+  try {
+    const sel = typeof window !== "undefined" && window.getSelection ? window.getSelection() : null;
+    return Boolean(sel && sel.toString().trim());
+  } catch (_) {
+    return false;
+  }
 }
 
 // 代码块「复制」按钮回调
@@ -498,7 +563,23 @@ const TITLES = {
 // ---------------- 视图切换 ----------------
 function switchView(name) {
   detailVersion++;
-  if (name === "admin") { window.location.href = _resolveAssetUrl("/admin/"); return; }
+  if (name === "admin") {
+    const adminUrl = _resolveAssetUrl("/admin/");
+    const bridge = globalThis.InterviewMobile;
+    if (bridge && typeof bridge.isNative === "function" && bridge.isNative()) {
+      if (typeof writeClipboardText === "function") {
+        writeClipboardText(adminUrl).catch(() => {});
+      }
+      if (typeof bridge.showToast === "function") {
+        bridge.showToast("管理后台为电脑端页面，已复制链接，请在电脑浏览器打开", 3200);
+      } else {
+        alert("管理后台为电脑端页面，请在电脑浏览器打开：\n" + adminUrl);
+      }
+      return;
+    }
+    window.location.href = adminUrl;
+    return;
+  }
   const navName = name === "practiceSession" ? "practice" : name;
   document.querySelectorAll("nav button[data-view]").forEach(b => {
     const active = b.dataset.view === navName;
@@ -593,15 +674,18 @@ async function loadCategoryGrid() {
   // 构建分类卡片
   wrap.innerHTML = "";
 
-  const mk = (label, val, icon, count, desc) => {
+  const mk = (label, val, icon, count, desc, masteredCount = 0) => {
     const el = document.createElement("button");
     el.type = "button";
     el.className = "cat-card";
+    const mBadge = masteredCount > 0
+      ? "<span class='cat-mastered-badge'>已斩 " + masteredCount + "</span>"
+      : "";
     el.innerHTML =
       "<div class='cat-icon'>" + escapeHtml(icon) + "</div>" +
       "<div class='cat-name'>" + escapeHtml(label) + "</div>" +
       "<div class='cat-desc'>" + escapeHtml(desc || label + " 面试题") + "</div>" +
-      "<div class='cat-count'>" + (count == null ? "-" : count) + " 题</div>";
+      "<div class='cat-count'>" + (count == null ? "-" : count) + " 题" + mBadge + "</div>";
     el.onclick = () => {
       bank.category = val;
       bank.inList = true;
@@ -612,8 +696,9 @@ async function loadCategoryGrid() {
     return el;
   };
 
-  wrap.appendChild(mk("全部分类", "", "📚", total, "全部分类面试题合集"));
-  cats.forEach(c => wrap.appendChild(mk(c.name, c.name, c.icon || "📄", c.count, c.description)));
+  const totalMastered = detailOk ? cats.reduce((sum, c) => sum + (c.mastered_count || 0), 0) : 0;
+  wrap.appendChild(mk("全部分类", "", "📚", total, "全部分类面试题合集", totalMastered));
+  cats.forEach(c => wrap.appendChild(mk(c.name, c.name, c.icon || "📄", c.count, c.description, c.mastered_count || 0)));
 
   if (!detailOk && cats.length) {
     const tip = document.createElement("div");
@@ -709,7 +794,184 @@ function renderPager() {
 }
 
 // ---------------- 背题模式 ----------------
-const mem = { category: "", level: 0, items: [], idx: 0, total: 0, offset: 0, limit: 5, loading: false };
+const mem = { category: "", level: 0, source: "unmastered", items: [], idx: 0, total: 0, offset: 0, limit: 5, loading: false };
+const MEM_TOPICS_LS_KEY = "im_mem_topics_v1";
+let memTopics = {};
+try {
+  const _rawTopics = globalThis.localStorage && globalThis.localStorage.getItem(MEM_TOPICS_LS_KEY);
+  if (_rawTopics) {
+    const _parsed = JSON.parse(_rawTopics);
+    if (_parsed && typeof _parsed === "object") memTopics = _parsed;
+  }
+} catch (_) {}
+// Offline question IDs belong to the bundled bank and may differ from the server's.
+const offlineMemTopics = {};
+function currentMemTopics() {
+  return usingOfflineBank() ? offlineMemTopics : memTopics;
+}
+function topicKeyFor(cat) { return cat ? String(cat) : "__all__"; }
+function saveMemTopicsLocal() {
+  if (usingOfflineBank()) return;
+  try {
+    if (globalThis.localStorage) globalThis.localStorage.setItem(MEM_TOPICS_LS_KEY, JSON.stringify(memTopics));
+  } catch (_) {}
+}
+function recordCurrentTopicCursor() {
+  const q = mem.items[mem.idx];
+  if (!q) return;
+  currentMemTopics()[topicKeyFor(mem.category)] = {
+    qid: q.id,
+    idx: mem.idx,
+    level: mem.level || 0,
+    source: mem.source || "unmastered",
+    updated_at: new Date().toISOString(),
+  };
+  saveMemTopicsLocal();
+}
+function getSavedTopicCursor(cat) {
+  return currentMemTopics()[topicKeyFor(cat)] || null;
+}
+function mergeRemoteTopics(remoteTopics) {
+  if (!remoteTopics || typeof remoteTopics !== "object") return false;
+  let changed = false;
+  const topics = currentMemTopics();
+  for (const k of Object.keys(remoteTopics)) {
+    const r = remoteTopics[k];
+    if (!r || typeof r !== "object") continue;
+    const local = topics[k];
+    const rTs = Date.parse(r.updated_at || "") || 0;
+    const lTs = Date.parse((local && local.updated_at) || "") || 0;
+    if (!local || rTs > lTs) {
+      topics[k] = r;
+      changed = true;
+    }
+  }
+  if (changed) saveMemTopicsLocal();
+  return changed;
+}
+
+// 底部带操作按钮的撤销/提示 Snackbar
+let _actionToastTimer = null;
+function showActionToast(message, actionLabel, onAction, durationMs = 3800) {
+  if (typeof document === "undefined" || !document.body) return;
+  let el = document.getElementById("imActionToast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "imActionToast";
+    el.className = "im-action-toast";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    document.body.appendChild(el);
+  }
+  el.innerHTML = "";
+  const msgSpan = document.createElement("span");
+  msgSpan.textContent = String(message || "");
+  el.appendChild(msgSpan);
+  if (actionLabel && typeof onAction === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "im-action-toast-btn";
+    btn.textContent = String(actionLabel);
+    btn.onclick = () => {
+      el.classList.remove("show");
+      clearTimeout(_actionToastTimer);
+      try { onAction(); } catch (_) {}
+    };
+    el.appendChild(btn);
+  }
+  clearTimeout(_actionToastTimer);
+  void el.offsetWidth;
+  el.classList.add("show");
+  _actionToastTimer = setTimeout(() => {
+    el.classList.remove("show");
+  }, durationMs);
+}
+
+function _isCompactDrawer() {
+  return typeof window !== "undefined" && window.innerWidth <= 600;
+}
+function updateMasterButtonEl(btn, isMastered) {
+  if (!btn) return;
+  btn.classList.toggle("is-mastered", Boolean(isMastered));
+  const inDrawer = btn.id === "dqMasterBtn" && _isCompactDrawer();
+  btn.textContent = isMastered ? (inDrawer ? "♻️ 恢复" : "♻️ 已斩·恢复") : (inDrawer ? "斩题" : "🔪 斩题");
+  btn.title = isMastered ? "从已斩回收站恢复到练习池" : "标记已掌握，移出练习与背题池";
+}
+function syncCompactDrawerButtons() {
+  if (!_isCompactDrawer()) return;
+  const ans = document.getElementById("dqAnswer");
+  const reveal = document.getElementById("dqReveal");
+  if (reveal) reveal.textContent = ans && ans.style.display === "none" ? "答案" : "隐藏";
+  const cp = document.getElementById("dqCopyAi");
+  if (cp && !cp.textContent.includes("已复制")) cp.textContent = "问AI";
+  const ed = document.getElementById("dqEditBtn");
+  if (ed) ed.textContent = "编辑";
+  const pr = document.getElementById("dqPractice");
+  if (pr) pr.textContent = "练习";
+}
+
+function syncSourceBarUI() {
+  const bar = document.getElementById("memSourceBar");
+  if (bar && typeof bar.querySelectorAll === "function") {
+    bar.querySelectorAll(".mem-source-pill").forEach(b => {
+      const act = b.dataset.source === mem.source;
+      b.classList.toggle("active", act);
+      b.setAttribute("aria-selected", String(act));
+    });
+  }
+  const restoreBtn = document.getElementById("memRestoreCatBtn");
+  if (restoreBtn) {
+    restoreBtn.hidden = mem.source !== "mastered";
+    restoreBtn.textContent = mem.category ? "♻️ 复活「" + mem.category + "」已斩题" : "♻️ 复活全部已斩题";
+  }
+  const toggleBtn = document.getElementById("memFilterToggle");
+  if (toggleBtn) {
+    const labelMap = { unmastered: "未斩题", all: "全部", wrong: "仅错题", mastered: "已斩" };
+    const panel = document.getElementById("memFilterPanel");
+    const expanded = Boolean(panel && panel.classList.contains("is-expanded"));
+    toggleBtn.textContent = (labelMap[mem.source] || "筛选") + (expanded ? " ▴" : " ▾");
+    toggleBtn.setAttribute("aria-expanded", String(expanded));
+  }
+}
+
+async function masterQuestion(qid, opts = {}) {
+  const res = await requestJson("/api/mastered/" + qid, { method: "POST" });
+  if (currentDetail && currentDetail.id === qid) {
+    currentDetail.is_mastered = true;
+    updateMasterButtonEl(document.getElementById("dqMasterBtn"), true);
+  }
+  try { globalThis.InterviewMobile?.hapticLight?.(); } catch (_) {}
+  if (opts.onDone) opts.onDone(res);
+  return res;
+}
+
+async function unmasterQuestion(qid, opts = {}) {
+  const res = await requestJson("/api/mastered/" + qid, { method: "DELETE" });
+  if (currentDetail && currentDetail.id === qid) {
+    currentDetail.is_mastered = false;
+    updateMasterButtonEl(document.getElementById("dqMasterBtn"), false);
+  }
+  try { globalThis.InterviewMobile?.hapticLight?.(); } catch (_) {}
+  if (opts.onDone) opts.onDone(res);
+  return res;
+}
+
+async function restoreMasteredBatch(category) {
+  const label = category ? "「" + category + "」分类下" : "全部";
+  if (!confirm("确定复活" + label + "的已斩题目，重新放回练习池吗？")) return;
+  try {
+    const res = await requestJson("/api/mastered/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ category: category || "", older_than_days: 0 }),
+    });
+    showActionToast("已复活 " + (res.restored || 0) + " 道题目");
+    await memStart({ skipSyncSave: true });
+    if (typeof loadCategoryGrid === "function") loadCategoryGrid();
+  } catch (e) {
+    alert("恢复失败：" + (e.message || e));
+  }
+}
 const memCategoryPicker = { items: [] };
 
 function selectedMemCategory() {
@@ -821,11 +1083,17 @@ function openMemCategoryPicker({ focusSearch = false } = {}) {
 }
 
 function chooseMemCategory(value) {
+  recordCurrentTopicCursor();
   const select = document.getElementById("memCat");
   select.value = value;
   updateMemCategoryTrigger();
   closeMemCategoryPicker({ focus: true });
-  memStart();
+  const saved = getSavedTopicCursor(value);
+  if (saved && (saved.qid || saved.idx > 0)) {
+    memStart({ targetQid: saved.qid || null, targetIdx: saved.idx || 0 });
+  } else {
+    memStart();
+  }
 }
 
 function setupMemCategoryPicker() {
@@ -889,6 +1157,22 @@ function setupMemCategoryPicker() {
 
 const memSync = { lastLocalChangeAt: 0, lastRemoteUpdatedAt: "", saveTimer: null, bannerTimer: null };
 
+function usingOfflineBank() {
+  return Boolean(globalThis.InterviewOffline?.isOfflineMode?.());
+}
+
+function resumeServerBank() {
+  if (!usingOfflineBank()) return;
+  clearTimeout(memSync.saveTimer);
+  memSync.lastLocalChangeAt = 0;
+  globalThis.InterviewOffline.setOfflineMode(false);
+  // Invalidate any in-flight page and retained card from the offline bank.
+  memRequestId++;
+  mem.items = [];
+  mem.idx = mem.total = mem.offset = 0;
+  mem.loading = false;
+}
+
 function showMemSyncBanner(deviceName) {
   const banner = document.getElementById("memSyncBanner");
   if (!banner) return;
@@ -912,9 +1196,11 @@ function memScheduleSyncSave() {
 async function memPushSyncProgress() {
   const q = mem.items[mem.idx];
   if (!q) return;
+  recordCurrentTopicCursor();
   const payload = {
     category: mem.category || "",
     level: mem.level || 0,
+    source: mem.source || "unmastered",
     qid: q.id,
     idx: mem.idx,
     total: mem.total || mem.items.length,
@@ -922,18 +1208,29 @@ async function memPushSyncProgress() {
   const bridge = globalThis.InterviewMobile;
   try {
     let res = null;
-    if (bridge && typeof bridge.saveSyncProgress === "function") {
+    if (!usingOfflineBank() && bridge && typeof bridge.saveSyncProgress === "function") {
       res = await bridge.saveSyncProgress("memorize", payload);
+      bridge.saveSyncProgress("memorize_topics", { topics: memTopics }).catch(() => {});
     } else {
+      const device_name = usingOfflineBank() ? "Android 离线" : "电脑浏览器";
       res = await requestJson("/api/sync/progress/memorize", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           payload,
-          device_name: "电脑浏览器",
+          device_name,
           client_updated_at: new Date().toISOString(),
         }),
       });
+      requestJson("/api/sync/progress/memorize_topics", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: { topics: currentMemTopics() },
+          device_name,
+          client_updated_at: new Date().toISOString(),
+        }),
+      }).catch(() => {});
     }
     if (res && res.updated_at) memSync.lastRemoteUpdatedAt = res.updated_at;
     if (typeof setSyncStatusUI === "function") {
@@ -949,7 +1246,7 @@ async function syncPullMemorizeProgress(options = {}) {
   const bridge = globalThis.InterviewMobile;
   let data = null;
   try {
-    if (bridge && typeof bridge.fetchSyncProgress === "function") {
+    if (!usingOfflineBank() && bridge && typeof bridge.fetchSyncProgress === "function") {
       data = await bridge.fetchSyncProgress();
     } else {
       data = await requestJson("/api/sync/progress");
@@ -960,6 +1257,10 @@ async function syncPullMemorizeProgress(options = {}) {
   }
   if (typeof setSyncStatusUI === "function") {
     setSyncStatusUI("synced", "已同步", data && data.server_time);
+  }
+  const remoteTopicsWrap = data && data.scopes && data.scopes.memorize_topics;
+  if (remoteTopicsWrap && remoteTopicsWrap.payload && remoteTopicsWrap.payload.topics) {
+    mergeRemoteTopics(remoteTopicsWrap.payload.topics);
   }
   const remote = data && data.scopes && data.scopes.memorize;
   const payload = remote && remote.payload;
@@ -980,11 +1281,14 @@ async function syncPullMemorizeProgress(options = {}) {
   const targetQid = Number.isInteger(Number(payload.qid)) && Number(payload.qid) > 0 ? parseInt(payload.qid, 10) : null;
   const targetIdx = Number.isInteger(Number(payload.idx)) && Number(payload.idx) >= 0 ? parseInt(payload.idx, 10) : 0;
 
+  const targetSource = ["unmastered", "all", "wrong", "mastered"].includes(payload.source)
+    ? payload.source : "unmastered";
   const curQ = mem.items[mem.idx];
   const alreadyMatches =
     mem.items.length > 0 &&
     mem.category === targetCat &&
     mem.level === targetLevel &&
+    mem.source === targetSource &&
     ((targetQid && curQ && curQ.id === targetQid) || (!targetQid && mem.idx === targetIdx));
   if (alreadyMatches && !force) {
     memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
@@ -999,6 +1303,7 @@ async function syncPullMemorizeProgress(options = {}) {
   const validCat = !targetCat || availableCats.some(c => c.name === targetCat);
   if (sel) sel.value = validCat ? targetCat : "";
   if (diffEl) diffEl.value = String(targetLevel);
+  mem.source = targetSource;
   updateMemCategoryTrigger();
   renderMemCategoryOptions();
   memSync.lastRemoteUpdatedAt = remote.updated_at || memSync.lastRemoteUpdatedAt;
@@ -1007,7 +1312,7 @@ async function syncPullMemorizeProgress(options = {}) {
     fromSync: true,
     targetIdx,
     targetQid,
-    syncDevice: deviceLabel,
+    syncDevice: usingOfflineBank() ? "" : deviceLabel,
   });
   return { applied: true, data, deviceName: deviceLabel };
 }
@@ -1030,9 +1335,12 @@ async function loadMemorize() {
   updateMemCategoryTrigger();
   renderMemCategoryOptions();
   const syncRes = await syncPullMemorizeProgress({ silent: true, cats });
-  if (!syncRes || !syncRes.applied) {
-    await memStart({ skipSyncSave: true });
+  if (syncRes && syncRes.applied) return;
+  if ((syncRes && (syncRes.reason === "already_synced" || syncRes.reason === "local_newer")) && mem.items.length > 0) {
+    await memRender();
+    return;
   }
+  await memStart({ skipSyncSave: true });
 }
 
 let memRequestId = 0;
@@ -1040,6 +1348,7 @@ async function memLoadPage(requestId = memRequestId, pageLimit = mem.limit) {
   const qs = [];
   if (mem.category) qs.push("category=" + encodeURIComponent(mem.category));
   if (mem.level) qs.push("level=" + mem.level);
+  if (mem.source && mem.source !== "all") qs.push("mastery=" + encodeURIComponent(mem.source));
   qs.push("limit=" + (pageLimit || mem.limit) + "&offset=" + mem.offset + "&order=asc");
   const data = await requestJson("/api/questions?" + qs.join("&"));
   if (requestId !== memRequestId) return;
@@ -1063,6 +1372,7 @@ async function memStart(opts) {
   const requestId = ++memRequestId;
   mem.category = document.getElementById("memCat").value;
   mem.level = parseInt(document.getElementById("memDiff").value, 10) || 0;
+  syncSourceBarUI();
   mem.items = []; mem.offset = 0; mem.idx = 0; mem.total = 0; mem.loading = true;
   document.getElementById("memCard").innerHTML = "<div class='empty'>正在加载题目…</div>";
   document.getElementById("memPrev").disabled = true;
@@ -1131,7 +1441,14 @@ async function memRender() {
   const box = document.getElementById("memCard");
   const q = mem.items[mem.idx];
   if (!q) {
-    box.innerHTML = "<div class='empty'>该分类下暂无题目</div>";
+    const emptyMsg = mem.source === "mastered"
+      ? "当前分类下还没有已斩题目"
+      : mem.source === "wrong"
+        ? "当前分类下暂无错题记录"
+        : mem.source === "unmastered"
+          ? "🎉 当前范围题目已全部斩完！可切到「已斩回收站」恢复复习。"
+          : "该分类下暂无题目";
+    box.innerHTML = "<div class='empty'>" + emptyMsg + "</div>";
     document.getElementById("memProgress").textContent = "0 / 0";
     document.getElementById("memPrev").disabled = true;
     document.getElementById("memNext").disabled = true;
@@ -1145,13 +1462,16 @@ async function memRender() {
   const tagsHtml =
     "<div class='mem-tags'>" +
       "<span class='badge " + dm.cls + "'>" + dm.label + "</span>" +
-      "<span class='pill'>" + escapeHtml(q.category || "") + "</span>" +
-      curatedTagsHtml(q.category, q.platform, q.tags, 4) +
-      "<button class='mem-share' type='button' title='复制链接' data-qid='" + q.id + "' onclick='copyShareLink(this)'>🔗 分享题目</button>" +
+      curatedTagsHtml(q.category, q.platform, q.tags, 2) +
+      "<span class='mem-actions-inline'>" +
+        "<button class='master-btn" + (q.is_mastered ? " is-mastered" : "") + "' type='button' id='memMasterBtn' title='" + (q.is_mastered ? "恢复到练习池" : "移出练习池") + "'>" + (q.is_mastered ? "♻️ 恢复" : "🔪 斩题") + "</button>" +
+        "<button class='copy-ai-btn' type='button' id='memCopyAiBtn' title='复制题目和参考解析直接问 AI'>🤖 问AI</button>" +
+        "<button class='mem-share' type='button' title='复制链接' aria-label='分享题目链接' data-qid='" + q.id + "' onclick='copyShareLink(this)'>🔗</button>" +
+      "</span>" +
     "</div>";
   box.innerHTML =
     "<article class='mem-article'>" +
-      "<h1 class='mem-title'>" +
+      "<h1 class='mem-title copyable-q' id='memTitleCopy' title='点击复制题目问 AI'>" +
         "<span class='mem-qid'>#" + q.id + "</span>" +
         "<span class='md-inline'>" + renderInlineMarkdown(q.question_text || "") + "</span>" +
       "</h1>" +
@@ -1165,8 +1485,11 @@ async function memRender() {
         "<div class='mem-a-body'>" + renderMarkdown(q.reference_answer || "（暂无参考答案）", kws) + "</div>" +
       "</section>" +
       "<section class='mem-notes' id='memNotesSection'>" +
-        "<div class='mem-notes-head'>📝 我的笔记 <span class='muted'>（保存到当前应用实例）</span></div>" +
-        "<div class='mem-note-editor'>" +
+        "<div class='mem-notes-head'>" +
+          "<span>📝 我的笔记 <span class='mem-note-count muted' id='memNoteCount'></span></span>" +
+          "<button type='button' class='btn ghost sm mem-note-toggle' id='memNoteToggle' aria-expanded='false'>＋ 写笔记</button>" +
+        "</div>" +
+        "<div class='mem-note-editor' id='memNoteEditor' hidden>" +
           "<textarea id='memNoteInput' placeholder='写点自己的理解 / 记忆口诀 / 易错点…'></textarea>" +
           "<div class='mem-note-actions'>" +
             "<button class='btn ghost sm' id='memNoteClear'>清空</button>" +
@@ -1174,11 +1497,83 @@ async function memRender() {
           "</div>" +
           "<div class='mem-note-tip muted' id='memNoteTip'></div>" +
         "</div>" +
-        "<div class='mem-note-list' id='memNoteList'><div class='muted' style='font-size:12px'>加载中…</div></div>" +
+        "<div class='mem-note-list' id='memNoteList' hidden></div>" +
       "</section>" +
     "</article>";
+  const memNoteToggle = document.getElementById("memNoteToggle");
+  const memNoteEditor = document.getElementById("memNoteEditor");
+  if (memNoteToggle && memNoteEditor) {
+    memNoteToggle.onclick = () => {
+      const open = memNoteEditor.hidden;
+      memNoteEditor.hidden = !open;
+      memNoteToggle.textContent = open ? "收起" : "＋ 写笔记";
+      memNoteToggle.setAttribute("aria-expanded", String(open));
+      if (open) {
+        const inp = document.getElementById("memNoteInput");
+        if (inp) inp.focus();
+      }
+    };
+  }
   document.getElementById("memNoteSave").onclick = () => memNoteSave(q.id);
   document.getElementById("memNoteClear").onclick = () => { document.getElementById("memNoteInput").value = ""; };
+  const memMasterBtn = document.getElementById("memMasterBtn");
+  if (memMasterBtn) {
+    memMasterBtn.onclick = async () => {
+      if (memMasterBtn.disabled) return;
+      memMasterBtn.disabled = true;
+      const prevIdx = mem.idx;
+      try {
+        if (q.is_mastered) {
+          await unmasterQuestion(q.id);
+          q.is_mastered = false;
+          if (mem.source === "mastered") {
+            mem.items.splice(prevIdx, 1);
+            mem.total = Math.max(0, mem.total - 1);
+            mem.offset = Math.max(0, mem.offset - 1);
+            mem.idx = Math.min(prevIdx, Math.max(0, mem.items.length - 1));
+          }
+          await memRender();
+          showActionToast("已恢复到练习池");
+        } else {
+          await masterQuestion(q.id);
+          q.is_mastered = true;
+          if (mem.source === "unmastered") {
+            mem.items.splice(prevIdx, 1);
+            mem.total = Math.max(0, mem.total - 1);
+            mem.offset = Math.max(0, mem.offset - 1);
+            mem.idx = Math.min(prevIdx, Math.max(0, mem.items.length - 1));
+            await memRender();
+            if (typeof memScheduleSyncSave === "function") memScheduleSyncSave();
+            showActionToast("已斩题（移出练习池）", "撤销", async () => {
+              await unmasterQuestion(q.id);
+              q.is_mastered = false;
+              mem.items.splice(prevIdx, 0, q);
+              mem.total += 1;
+              mem.offset += 1;
+              mem.idx = prevIdx;
+              await memRender();
+              if (typeof memScheduleSyncSave === "function") memScheduleSyncSave();
+            }, 3500);
+          } else {
+            await memRender();
+            showActionToast("已斩题", "撤销", async () => {
+              await unmasterQuestion(q.id);
+              q.is_mastered = false;
+              await memRender();
+            }, 3500);
+          }
+        }
+      } catch (e) {
+        alert("操作失败：" + (e.message || e));
+      } finally {
+        memMasterBtn.disabled = false;
+      }
+    };
+  }
+  const memCopyBtn = document.getElementById("memCopyAiBtn");
+  if (memCopyBtn) memCopyBtn.onclick = () => copyQuestionForAi(q, memCopyBtn, { includeAnswer: true });
+  const memTitleEl = document.getElementById("memTitleCopy");
+  if (memTitleEl) memTitleEl.onclick = () => { if (!hasTextSelection()) copyQuestionForAi(q, memCopyBtn, { includeAnswer: true }); };
   memNoteLoad(q.id);
   document.getElementById("memPrev").disabled = mem.idx <= 0;
   document.getElementById("memNext").disabled = mem.idx + 1 >= mem.total;
@@ -1226,16 +1621,19 @@ function formatNoteTimestamp(value) {
 
 async function memNoteLoad(qid) {
   const list = document.getElementById("memNoteList");
+  const countEl = document.getElementById("memNoteCount");
   if (!list) return;
-  list.innerHTML = "<div class='muted' style='font-size:12px'>加载中…</div>";
   try {
     const r = await fetch("/api/questions/" + qid + "/notes");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const notes = await r.json();
+    if (countEl) countEl.textContent = notes.length ? "(" + notes.length + ")" : "";
     if (!notes.length) {
-      list.innerHTML = "<div class='muted' style='font-size:12px;padding:6px 0'>还没有笔记，写下第一笔吧～</div>";
+      list.innerHTML = "";
+      list.hidden = true;
       return;
     }
+    list.hidden = false;
     list.innerHTML = notes.map(n =>
       "<div class='mem-note' data-nid='" + n.id + "'>" +
         "<div class='mem-note-meta'>" +
@@ -1267,8 +1665,12 @@ async function memNoteSave(qid) {
     });
     if (!r.ok) throw new Error("HTTP " + r.status);
     if (inp.value.trim() === v) inp.value = "";
-    tip.textContent = "已保存";
-    setTimeout(()=>tip.textContent="", 1200);
+    tip.textContent = "";
+    const editor = document.getElementById("memNoteEditor");
+    const toggle = document.getElementById("memNoteToggle");
+    if (editor) editor.hidden = true;
+    if (toggle) { toggle.textContent = "＋ 写笔记"; toggle.setAttribute("aria-expanded", "false"); }
+    if (typeof showActionToast === "function") showActionToast("笔记已保存");
     if (mem.items[mem.idx]?.id === qid) memNoteLoad(qid);
   } catch (e) {
     tip.textContent = "保存失败：" + e.message;
@@ -1422,9 +1824,11 @@ async function openDetail(id) {
     (q.category ? "<span class='tag'>" + escapeHtml(q.category) + "</span>" : "") +
     tagsHtml(q.tags);
   const ans = document.getElementById("dqAnswer");
-  ans.style.display = "none";
+  ans.style.display = "block";
   document.getElementById("dqAnswerBody").innerHTML = renderMarkdown(q.reference_answer || "（暂无参考答案）", splitKeywords(q.keywords));
-  if (document.getElementById("dqReveal")) document.getElementById("dqReveal").textContent = "查看答案";
+  if (document.getElementById("dqReveal")) document.getElementById("dqReveal").textContent = "隐藏答案";
+  updateMasterButtonEl(document.getElementById("dqMasterBtn"), Boolean(q.is_mastered));
+  syncCompactDrawerButtons();
   // 复位编辑态
   exitEditMode();
   document.getElementById("drawerMask").classList.add("show");
@@ -1441,8 +1845,12 @@ function closeDetail() {
   releaseOverlay();
 }
 function revealAnswer() {
-  document.getElementById("dqAnswer").style.display = "block";
-  document.getElementById("dqReveal").textContent = "已显示答案";
+  const ans = document.getElementById("dqAnswer");
+  const btn = document.getElementById("dqReveal");
+  if (!ans) return;
+  const hidden = ans.style.display === "none";
+  ans.style.display = hidden ? "block" : "none";
+  if (btn) btn.textContent = _isCompactDrawer() ? (hidden ? "隐藏" : "答案") : (hidden ? "隐藏答案" : "查看答案");
 }
 function enterEditMode() {
   if (!currentDetail) return;
@@ -1459,6 +1867,7 @@ function enterEditMode() {
   edit.style.display = "block";
   document.getElementById("dqAnswerEdit").value = currentDetail.reference_answer || "";
   document.getElementById("dqEditBtn").style.display = "none";
+  if (document.getElementById("dqCopyAi")) document.getElementById("dqCopyAi").style.display = "none";
   document.getElementById("dqPractice").style.display = "none";
   document.getElementById("dqSave").style.display = "";
   document.getElementById("dqCancel").style.display = "";
@@ -1471,6 +1880,7 @@ function exitEditMode() {
   document.getElementById("dqAnswerEdit").value = "";
   if (document.getElementById("dqReveal")) document.getElementById("dqReveal").style.display = "";
   if (document.getElementById("dqEditBtn")) document.getElementById("dqEditBtn").style.display = "";
+  if (document.getElementById("dqCopyAi")) document.getElementById("dqCopyAi").style.display = "";
   if (document.getElementById("dqPractice")) document.getElementById("dqPractice").style.display = "";
   if (document.getElementById("dqSave")) document.getElementById("dqSave").style.display = "none";
   if (document.getElementById("dqCancel")) document.getElementById("dqCancel").style.display = "none";
@@ -1499,7 +1909,7 @@ async function saveAnswerEdit() {
     currentDetail.images = data.images;
     document.getElementById("dqAnswerBody").innerHTML = renderMarkdown(data.reference_answer || "（暂无参考答案）");
     document.getElementById("dqAnswer").style.display = "block";
-    if (document.getElementById("dqReveal")) document.getElementById("dqReveal").textContent = "已显示答案";
+    if (document.getElementById("dqReveal")) document.getElementById("dqReveal").textContent = "隐藏答案";
     detailSaving = false;
     document.getElementById("dqSave").disabled = false;
     document.getElementById("dqAnswerEdit").disabled = false;
@@ -1610,8 +2020,10 @@ function renderSessionQuestion() {
       "<div class='qmeta'>" +
         "<span class='pill'>" + escapeHtml(q.category || "练习") + "</span>" +
         "<span class='muted'>#" + q.id + "</span>" +
+        "<button type='button' class='master-btn' id='pmMasterBtn' title='移出练习池'>🔪 斩题</button>" +
+        "<button type='button' class='copy-ai-btn' id='pmCopyAiBtn' title='复制题目问 AI'>🤖 复制问AI</button>" +
       "</div>" +
-      "<div class='qtext'>" + renderMarkdown(q.question_text) + "</div>" +
+      "<div class='qtext copyable-q' id='pmQuestionCopy' title='点击复制题目问 AI'>" + renderMarkdown(q.question_text) + "</div>" +
       "<textarea id='ua' rows='5' " + (q.submitting ? "disabled " : "") + "placeholder='在此输入你的答案…'>" + escapeHtml(answer) + "</textarea>" +
       "<div class='result" + (cached ? " show" : "") + "' id='res'>" + answeredHtml + "</div>" +
     "</div>";
@@ -1619,6 +2031,45 @@ function renderSessionQuestion() {
   updateSessionMeta();
   updateSessionNav();
   bindPracticeRefresh(q);
+  const pmMasterBtn = document.getElementById("pmMasterBtn");
+  if (pmMasterBtn) {
+    updateMasterButtonEl(pmMasterBtn, Boolean(q.is_mastered));
+    pmMasterBtn.onclick = async () => {
+      if (pmMasterBtn.disabled) return;
+      pmMasterBtn.disabled = true;
+      try {
+        if (q.is_mastered) {
+          await unmasterQuestion(q.id);
+          q.is_mastered = false;
+          updateMasterButtonEl(pmMasterBtn, false);
+          showActionToast("已恢复到练习池");
+        } else {
+          await masterQuestion(q.id);
+          q.is_mastered = true;
+          updateMasterButtonEl(pmMasterBtn, true);
+          showActionToast("已斩题，下次不再出现", "撤销", async () => {
+            await unmasterQuestion(q.id);
+            q.is_mastered = false;
+            updateMasterButtonEl(pmMasterBtn, false);
+          }, 3500);
+        }
+      } catch (e) { alert("操作失败：" + (e.message || e)); }
+      finally { pmMasterBtn.disabled = false; }
+    };
+  }
+  const pmCopyBtn = document.getElementById("pmCopyAiBtn");
+  const pmCopyHandler = () => {
+    const includeAnswer = Boolean(q.answered && (q.reference_answer || q.answered?.result?.reference_answer));
+    const qPayload = {
+      question_text: q.question_text,
+      category: q.category,
+      reference_answer: q.reference_answer || q.answered?.result?.reference_answer || "",
+    };
+    copyQuestionForAi(qPayload, pmCopyBtn, { includeAnswer });
+  };
+  if (pmCopyBtn) pmCopyBtn.onclick = pmCopyHandler;
+  const pmQEl = document.getElementById("pmQuestionCopy");
+  if (pmQEl) pmQEl.onclick = () => { if (!hasTextSelection()) pmCopyHandler(); };
 }
 
 function canRefreshJudgment(out) {
@@ -2051,11 +2502,19 @@ async function loadWrongBook() {
       wrap.className = "reason-group";
       wrap.innerHTML =
         "<div class='reason-head'><span>" + escapeHtml(g.reason || "未归类") + "</span><span class='muted'>" + g.items.length + " 题</span></div>" +
-        "<div class='reason-body'>" + g.items.map(it =>
-          "<div class='reason-item'><div class='rt'>" + escapeHtml(it.question_text) + "</div>" +
+        "<div class='reason-body'>" + g.items.map((it, idx) =>
+          "<div class='reason-item'><div class='reason-item-head'><div class='rt copyable-q' data-ri='" + idx + "'>" + escapeHtml(it.question_text) + "</div><button type='button' class='copy-ai-btn' data-ri='" + idx + "'>🤖 问AI</button></div>" +
           "<div class='meta'>" + escapeHtml(it.category || "未分类") + " · 错 " + (it.wrong_count || 1) + " 次 · " + escapeHtml(zh[it.mastery] || it.mastery || "") + "</div></div>"
         ).join("") + "</div>";
       groups.appendChild(wrap);
+      wrap.querySelectorAll("[data-ri]").forEach(node => {
+        const it = g.items[Number(node.dataset.ri)];
+        if (!it) return;
+        node.onclick = () => {
+          if (node.tagName !== "BUTTON" && hasTextSelection()) return;
+          copyQuestionForAi(it, node.tagName === "BUTTON" ? node : null, { includeAnswer: false });
+        };
+      });
     });
     return;
   }
@@ -2077,8 +2536,10 @@ async function loadWrongBook() {
       "<td>" + (r.wrong_count || 1) + "</td>" +
       "<td>" + (r.first_wrong_at || "").slice(0, 10) + "</td>" +
       "<td><span class='badge " + (badge[r.mastery] || "easy") + "'>" + escapeHtml(zh[r.mastery] || r.mastery || "") + "</span></td>" +
-      "<td><button class='btn ghost sm' data-id='" + escapeHtml(String(r.question_id)) + "'" + (mastered ? " disabled" : "") + ">" + (mastered ? "已掌握" : "标记掌握") + "</button></td>";
+      "<td><div class='wb-acts'><button type='button' class='copy-ai-btn wb-copy-ai'>🤖 问AI</button><button class='btn ghost sm' data-id='" + escapeHtml(String(r.question_id)) + "'" + (mastered ? " disabled" : "") + ">" + (mastered ? "已掌握" : "标记掌握") + "</button></div></td>";
     body.appendChild(tr);
+    const wbCopy = typeof tr.querySelector === "function" ? tr.querySelector(".wb-copy-ai") : null;
+    if (wbCopy) wbCopy.onclick = () => copyQuestionForAi(r, wbCopy, { includeAnswer: false });
   });
   body.querySelectorAll("button[data-id]").forEach(b => {
     b.onclick = async () => {
@@ -2175,13 +2636,42 @@ async function exportWrongBookMD() {
   }
 }
 
-// ---------------- 复习 ----------------
+// ---------------- 复习（每日上限防雪崩） ----------------
+let reviewDailyLimit = 20;
 async function loadReview() {
   let items = [];
+  let totalDue = 0;
   const list = document.getElementById("reviewList");
-  try { items = await requestJson("/api/review/due"); } catch (e) {
+  const metaBar = document.getElementById("reviewMetaBar");
+  const metaText = document.getElementById("reviewMetaText");
+  const limitToggle = document.getElementById("reviewLimitToggle");
+  try {
+    const url = reviewDailyLimit > 0 ? "/api/review/due?limit=" + reviewDailyLimit : "/api/review/due";
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const hdr = resp.headers && typeof resp.headers.get === "function" ? resp.headers.get("X-Review-Total-Due") : null;
+    items = await resp.json();
+    totalDue = hdr ? (parseInt(hdr, 10) || items.length) : items.length;
+  } catch (e) {
     list.innerHTML = "<div class='empty' role='alert'>复习计划加载失败：" + escapeHtml(e.message) + "。请重新进入本页重试。</div>";
+    if (metaBar) metaBar.hidden = true;
     return;
+  }
+  if (metaBar && metaText && limitToggle) {
+    if (totalDue > 0) {
+      metaBar.hidden = false;
+      metaText.textContent = reviewDailyLimit > 0 && totalDue > items.length
+        ? "防雪崩模式：本轮展示前 " + items.length + " 题 / 共 " + totalDue + " 题到期（优先薄弱）"
+        : "当前共 " + totalDue + " 题到期";
+      limitToggle.hidden = totalDue <= 20 && reviewDailyLimit > 0;
+      limitToggle.textContent = reviewDailyLimit > 0 ? "查看全部 (" + totalDue + ")" : "每日 20 题防雪崩";
+      limitToggle.onclick = () => {
+        reviewDailyLimit = reviewDailyLimit > 0 ? 0 : 20;
+        loadReview();
+      };
+    } else {
+      metaBar.hidden = true;
+    }
   }
   list.innerHTML = "";
   if (!items.length) { list.innerHTML = "<div class='empty'>🎉 当前没有待复习的题目。</div>"; return; }
@@ -2189,12 +2679,27 @@ async function loadReview() {
     const el = document.createElement("div");
     el.className = "review-item";
     el.innerHTML =
-      "<div class='qt'>" + escapeHtml(it.question_text) + "</div>" +
+      "<div class='qt copyable-q' title='点击复制题目问 AI'>" + escapeHtml(it.question_text) + "</div>" +
       "<div class='meta'><span class='tag'>" + escapeHtml(it.category) + "</span>" +
-      "<span class='muted'>已错 " + it.wrong_count + " 次</span></div>" +
+      "<span class='muted'>第 " + (it.stage || 1) + " 阶梯 · 已错 " + it.wrong_count + " 次</span></div>" +
       "<div class='acts'><button class='btn sm' data-r='1'>记住了</button>" +
-      "<button class='btn ghost sm' data-r='0'>还没记住</button></div>";
+      "<button class='btn ghost sm' data-r='0'>还没记住</button>" +
+      "<button type='button' class='master-btn' data-m='1'>🔪 斩题</button>" +
+      "<button type='button' class='copy-ai-btn' data-copy-ai='1'>🤖 复制问AI</button></div>";
     list.appendChild(el);
+    const rvCopyBtn = typeof el.querySelector === "function" ? el.querySelector("[data-copy-ai='1']") : null;
+    if (rvCopyBtn) rvCopyBtn.onclick = () => copyQuestionForAi(it, rvCopyBtn, { includeAnswer: false });
+    const rvQt = typeof el.querySelector === "function" ? el.querySelector(".qt") : null;
+    if (rvQt) rvQt.onclick = () => { if (!hasTextSelection()) copyQuestionForAi(it, rvCopyBtn, { includeAnswer: false }); };
+    const rvMasterBtn = typeof el.querySelector === "function" ? el.querySelector("[data-m='1']") : null;
+    if (rvMasterBtn) {
+      rvMasterBtn.onclick = async () => {
+        try {
+          await masterQuestion(it.question_id);
+          showActionToast("已斩题（移出练习池）", "撤销", () => unmasterQuestion(it.question_id), 3500);
+        } catch (e) { alert("斩题失败：" + (e.message || e)); }
+      };
+    }
     const expected = {
       stage: it.stage,
       review_count: it.review_count,
@@ -2213,7 +2718,7 @@ async function review(id, remembered, card, expected = {}) {
   const buttons = card ? card.querySelectorAll("button") : [];
   buttons.forEach(button => { button.disabled = true; });
   try {
-    await requestJson("/api/review/" + id, {
+    const rvRes = await requestJson("/api/review/" + id, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         remembered,
@@ -2225,6 +2730,11 @@ async function review(id, remembered, card, expected = {}) {
       })
     });
     await loadReview();
+    if (rvRes && rvRes.suggest_master) {
+      showActionToast("已多次记住，可斩题移出", "🔪 斩题", () => {
+        masterQuestion(id).then(() => showActionToast("已斩题", "撤销", () => unmasterQuestion(id))).catch(() => {});
+      }, 4500);
+    }
   } catch (e) {
     alert("复习结果保存失败：" + e.message + (e?.status === 409 ? "，已自动刷新最新列表。" : "。请重试。"));
     if (e?.status === 409) {
@@ -2307,7 +2817,7 @@ async function loadHeatmap() {
   document.getElementById("hmAccuracy").textContent = judged ? Math.round(correct * 100 / judged) + "%" : "—";
   document.getElementById("hmStreak").textContent = streak;
   document.getElementById("hmNote").textContent = total
-    ? "颜色越深，代表当天完成的题目越多。悬停可查看详情。"
+    ? "颜色越深，代表当天完成的题目越多。点击或悬停格子可查看详情。"
     : "从今天开始答第一题，点亮属于你的学习轨迹。";
 
   const daysEl = document.getElementById("heatmapDays");
@@ -2507,7 +3017,10 @@ async function qStart() {
     const res = await fetch(url, { signal: ctrl.signal });
     if (generation !== quiz.generation) return;
     if (!res.ok) {
-      box.innerHTML = "<p class='muted'>组卷失败：后端返回 HTTP " + res.status + "，请确认后端服务正常运行。</p>";
+      const error = await res.json().catch(() => ({}));
+      if (generation !== quiz.generation) return;
+      const detail = typeof error.detail === "string" ? error.detail : "HTTP " + res.status;
+      box.innerHTML = "<p class='muted'>组卷失败：" + escapeHtml(detail) + "</p>";
       return;
     }
     items = await res.json();
@@ -2806,7 +3319,7 @@ async function loadExperiences() {
   if (!list) return;
   list.innerHTML = "";
   if (!data.length) {
-    list.innerHTML = "<div class='empty'>还没有面经，点右上角「+ 添加面经」分享一条吧。</div>";
+    list.innerHTML = "<div class='empty'>还没有面经，点击「+ 添加面经」分享一条吧。</div>";
     return;
   }
   data.forEach(e => {
@@ -2914,6 +3427,32 @@ document.getElementById("diffFilter").addEventListener("change", () => {
 setupMemCategoryPicker();
 document.getElementById("memCat").addEventListener("change", memStart);
 document.getElementById("memDiff").addEventListener("change", memStart);
+const _memSourceBar = document.getElementById("memSourceBar");
+if (_memSourceBar && typeof _memSourceBar.querySelectorAll === "function") {
+  _memSourceBar.querySelectorAll(".mem-source-pill").forEach(btn => {
+    btn.onclick = () => {
+      const nextSrc = btn.dataset.source || "unmastered";
+      if (nextSrc === mem.source) return;
+      recordCurrentTopicCursor();
+      mem.source = nextSrc;
+      const _panel = document.getElementById("memFilterPanel");
+      if (_panel) _panel.classList.toggle("is-expanded", nextSrc === "mastered");
+      syncSourceBarUI();
+      memStart({ skipSyncSave: nextSrc === "mastered" });
+    };
+  });
+}
+const _memFilterToggle = document.getElementById("memFilterToggle");
+if (_memFilterToggle) {
+  _memFilterToggle.onclick = () => {
+    const panel = document.getElementById("memFilterPanel");
+    if (!panel) return;
+    panel.classList.toggle("is-expanded");
+    syncSourceBarUI();
+  };
+}
+const _memRestoreCatBtn = document.getElementById("memRestoreCatBtn");
+if (_memRestoreCatBtn) _memRestoreCatBtn.onclick = () => restoreMasteredBatch(mem.category);
 document.getElementById("memPrev").onclick = memPrev;
 document.getElementById("memNext").onclick = memNext;
 document.addEventListener("keydown", (e) => {
@@ -2927,6 +3466,37 @@ document.addEventListener("keydown", (e) => {
 document.getElementById("drawerClose").onclick = closeDetail;
 document.getElementById("drawerMask").onclick = closeDetail;
 document.getElementById("dqReveal").onclick = revealAnswer;
+const _dqCopyAiHandler = () => {
+  if (!currentDetail) return;
+  const ansEl = document.getElementById("dqAnswer");
+  const revealed = Boolean(ansEl && ansEl.style.display !== "none");
+  copyQuestionForAi(currentDetail, document.getElementById("dqCopyAi"), { includeAnswer: revealed });
+};
+if (document.getElementById("dqCopyAi")) document.getElementById("dqCopyAi").onclick = _dqCopyAiHandler;
+if (document.getElementById("dqText")) document.getElementById("dqText").onclick = () => { if (!hasTextSelection()) _dqCopyAiHandler(); };
+const _dqMasterBtn = document.getElementById("dqMasterBtn");
+if (_dqMasterBtn) {
+  _dqMasterBtn.onclick = async () => {
+    if (!currentDetailId || !currentDetail) return;
+    const qid = currentDetailId;
+    const wasMastered = Boolean(currentDetail.is_mastered);
+    _dqMasterBtn.disabled = true;
+    try {
+      if (wasMastered) {
+        await unmasterQuestion(qid);
+        showActionToast("已恢复到练习池");
+      } else {
+        await masterQuestion(qid);
+        showActionToast("已斩题（移出练习池）", "撤销", () => unmasterQuestion(qid), 3500);
+      }
+      if (typeof loadCategoryGrid === "function") loadCategoryGrid();
+    } catch (e) {
+      alert("操作失败：" + (e.message || e));
+    } finally {
+      _dqMasterBtn.disabled = false;
+    }
+  };
+}
 document.getElementById("dqPractice").onclick = () => { const id = currentDetailId; closeDetail(); startPractice(id); };
 document.getElementById("dqEditBtn").onclick = enterEditMode;
 document.getElementById("dqSave").onclick = saveAnswerEdit;
@@ -3514,10 +4084,12 @@ async function loadArticles() {
       unavailable.textContent = status.message || "技术文章资源尚未配置，暂时无法打开。";
       unavailable.hidden = false;
       frame.hidden = true;
+      if (openLink) openLink.hidden = true;
       return;
     }
     unavailable.hidden = true;
     frame.hidden = false;
+    if (openLink) openLink.hidden = false;
   } catch (e) {}
 }
 function installArticleFrameHooks() {
@@ -3572,6 +4144,11 @@ function formatSyncTime(value) {
 }
 
 function setSyncStatusUI(status, customLabel, ts) {
+  if (usingOfflineBank() && (status === "synced" || status === "offline")) {
+    status = "offline";
+    customLabel = "离线题库";
+    ts = null;
+  }
   syncUiState.status = status || "idle";
   if (ts) syncUiState.lastSyncAt = ts;
   const btn = document.getElementById("syncStatusBtn");
@@ -3715,6 +4292,7 @@ async function performServerConnectAndSave({ url, deviceName, username, password
 
     bridge.setServerUrl(normalized);
     const health = await bridge.checkHealth(normalized);
+    resumeServerBank();
     bridge._connected = true;
     syncUiState.lastHealth = health;
     syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
@@ -3792,7 +4370,8 @@ async function refreshActiveViewData(options = {}) {
     loadCategoryGrid();
     if (bank.inList) loadBank();
   } else if (id === "memorize") {
-    await syncPullMemorizeProgress({ force: Boolean(options.forceMemorize), silent: true });
+    if (mem.items.length) await syncPullMemorizeProgress({ force: Boolean(options.forceMemorize), silent: true });
+    else await loadMemorize();
   } else if (id === "wrong") {
     loadWrongBook();
   } else if (id === "review") {
@@ -3820,16 +4399,15 @@ async function syncNow(options = {}) {
     let health = null;
     try {
       health = await bridge.checkHealth();
-      syncUiState.lastHealth = health;
-      bridge._connected = true;
     } catch (he) {
       if (he && he.status === 401) throw he;
       if (!he || he.status !== 404) throw he;
     }
-    const progress = await bridge.fetchSyncProgress().catch((pe) => {
-      if (pe && pe.status === 401) throw pe;
-      return null;
-    });
+    const progress = await bridge.fetchSyncProgress();
+    if (!progress || !progress.scopes) throw new Error("未收到服务器学习进度");
+    resumeServerBank();
+    bridge._connected = true;
+    syncUiState.lastHealth = health;
     const ts = (progress && progress.server_time) || (health && health.server_time) || new Date().toISOString();
     syncUiState.lastSyncAt = ts;
     setSyncStatusUI("synced", "已同步", ts);
@@ -3854,7 +4432,7 @@ async function syncNow(options = {}) {
 }
 
 function setupMemSwipeGesture() {
-  const card = document.getElementById("memCard");
+  const card = document.getElementById("memorize") || document.getElementById("memCard");
   if (!card || card.__imSwipeBound) return;
   card.__imSwipeBound = true;
   let startX = 0;
@@ -3951,7 +4529,7 @@ async function initMobileSyncBridge() {
   const statusBtn = document.getElementById("syncStatusBtn");
   if (statusBtn) {
     statusBtn.onclick = () => {
-      if (syncUiState.status === "offline" || syncUiState.status === "auth") {
+      if (syncUiState.status === "offline" || syncUiState.status === "auth" || globalThis.InterviewOffline?.isOfflineMode?.()) {
         if (bridge.isNative()) {
           openMobileConnectModal({ reason: syncUiState.status, dismissible: true });
         } else {
@@ -4078,6 +4656,7 @@ async function initMobileSyncBridge() {
         return;
       }
       const health = await bridge.checkHealth();
+      resumeServerBank();
       bridge._connected = true;
       syncUiState.lastHealth = health;
       syncUiState.lastSyncAt = (health && health.server_time) || new Date().toISOString();
@@ -4093,8 +4672,22 @@ async function initMobileSyncBridge() {
         setSyncStatusUI("auth", "需登录");
         openMobileConnectModal({ reason: "auth", dismissible: false });
       } else {
-        setSyncStatusUI("offline", "离线");
-        openMobileConnectModal({ reason: "offline", dismissible: false });
+        const offline = globalThis.InterviewOffline;
+        let offlineOk = false;
+        if (offline && typeof offline.ensureBundle === "function") {
+          try {
+            const b = await offline.ensureBundle();
+            offline.setOfflineMode(true);
+            setSyncStatusUI("offline", "离线题库");
+            await refreshActiveViewData();
+            bridge.showToast("已启用内置离线题库（" + b.questions.length + " 题）", 2600);
+            offlineOk = true;
+          } catch (_) {}
+        }
+        if (!offlineOk) {
+          setSyncStatusUI("offline", "离线");
+          openMobileConnectModal({ reason: "offline", dismissible: false });
+        }
       }
     }
   } else {
