@@ -189,12 +189,15 @@ def _lock_and_check_existing_v2(
     if not locked_ids:
         return []
 
+    from backend.models import QuestionMastery
+
     v2_ids = db.query(Question.id).filter(Question.platform == "questions_v2")
     dependent_count = sum((
         db.query(Submission).filter(Submission.question_id.in_(v2_ids)).count(),
         db.query(WrongBook).filter(WrongBook.question_id.in_(v2_ids)).count(),
         db.query(ReviewSchedule).filter(ReviewSchedule.question_id.in_(v2_ids)).count(),
         db.query(QuestionNote).filter(QuestionNote.question_id.in_(v2_ids)).count(),
+        db.query(QuestionMastery).filter(QuestionMastery.question_id.in_(v2_ids)).count(),
     ))
     if dependent_count:
         raise ValueError(
@@ -242,7 +245,7 @@ def import_questions(
     """导入题库，返回 (总数, 新增数, 去重跳过数)。
 
     ``replace`` 仅用于把已导入的 questions_v2 批次同步到审核后的源题库。
-    为保护学习进度，任何关联的作答、错题、复习或笔记记录都会使替换失败；
+    为保护学习进度，任何关联的作答、错题、复习、笔记或斩题记录都会使替换失败；
     替换时先写入并 flush 新题再按原始 ID 删除旧题，防止 SQLite 复用被删题目的 ID 造成串题。
     """
     questions = list(load_questions(source, allow_idless_batch=not replace))

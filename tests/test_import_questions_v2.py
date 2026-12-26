@@ -102,16 +102,24 @@ def _make_wal_sqlite_engine(db_path):
     return engine
 
 
-def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, monkeypatch):
-    """P1-04: --replace 在依赖检查前持有 SQLite 写锁，并发 create_note 不能插队留下孤立笔记。"""
+@pytest.mark.parametrize("record", ["note", "mastery"])
+def test_import_replace_blocks_concurrent_write_without_orphans(tmp_path, monkeypatch, record):
+    """替换先取得写锁时，并发写笔记或斩题必须在旧题删除后返回 404。"""
     import threading
     import time
     from fastapi import HTTPException
     from sqlalchemy import event
     from sqlalchemy.orm import sessionmaker
     from backend import db as database
-    from backend.models import Question, QuestionNote
+    from backend.mastery_routes import mark_mastered
+    from backend.models import Question, QuestionMastery, QuestionNote
     from backend.notes_routes import NoteIn, create_note
+
+    def write_progress(db):
+        if record == "mastery":
+            mark_mastered(10, db=db)
+        else:
+            create_note(10, NoteIn(content="并发笔记"), db=db)
 
     incoming = [{
         "platform": "questions_v2",
@@ -142,17 +150,17 @@ def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, 
         writer_finished = threading.Event()
         writer_outcome = {}
 
-        def _concurrent_note_writer():
-            with session_factory() as note_db:
+        def _concurrent_writer():
+            with session_factory() as writer_db:
                 try:
                     before_delete_barrier.wait()
-                    create_note(10, NoteIn(content="并发笔记"), db=note_db)
+                    write_progress(writer_db)
                     writer_outcome["status"] = "created"
                 except HTTPException as exc:
-                    note_db.rollback()
+                    writer_db.rollback()
                     writer_outcome["status"] = exc.status_code
                 except BaseException as exc:  # pragma: no cover - diagnostic fallback
-                    note_db.rollback()
+                    writer_db.rollback()
                     writer_outcome["error"] = exc
                 finally:
                     writer_finished.set()
@@ -160,13 +168,13 @@ def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, 
         @event.listens_for(engine, "before_cursor_execute")
         def _pause_before_delete(_conn, _cursor, statement, _params, _ctx, _executemany):
             if statement.lstrip().upper().startswith("DELETE FROM QUESTIONS"):
-                # 与并发笔记写入线程在“依赖检查完成、尚未执行 DELETE”的窗口期会合。
+                # 与并发写入线程在“依赖检查完成、尚未执行 DELETE”的窗口期会合。
                 before_delete_barrier.wait()
-                # 给并发线程足够时间尝试抢写；若未提前持有写锁，它会在此期间提交并制造孤立笔记。
+                # 给并发线程足够时间尝试抢写；若未提前持有写锁，它会在此期间提交并制造孤立记录。
                 time.sleep(0.2)
                 writer_outcome["blocked_before_delete"] = not writer_finished.is_set()
 
-        writer_thread = threading.Thread(target=_concurrent_note_writer)
+        writer_thread = threading.Thread(target=_concurrent_writer)
         writer_thread.start()
         try:
             result = importer.import_questions(tmp_path, replace=True)
@@ -185,30 +193,27 @@ def test_import_replace_blocks_concurrent_create_note_without_orphans(tmp_path, 
             assert 10 not in existing_ids
             assert all(q.id > 10 for q in questions)
             assert {q.question_text for q in questions} == {"替换后的新题"}
-            orphan_notes = (
-                session.query(QuestionNote)
-                .filter(~QuestionNote.question_id.in_(existing_ids))
-                .all()
-            )
-            assert orphan_notes == []
             assert session.query(QuestionNote).count() == 0
+            assert session.query(QuestionMastery).count() == 0
 
-            # 替换提交后再次向旧题 id=10 创建笔记，也必须返回 404，绝不能串题关联到新题。
+            # 过期页面再次提交旧题的学习记录也必须返回 404。
             with pytest.raises(HTTPException) as exc_info:
-                create_note(10, NoteIn(content="替换后的过期页面笔记"), db=session)
+                write_progress(session)
             assert exc_info.value.status_code == 404
             assert session.query(QuestionNote).count() == 0
+            assert session.query(QuestionMastery).count() == 0
     finally:
         engine.dispose()
 
 
-def test_import_replace_waits_for_active_note_writer_then_refuses(tmp_path, monkeypatch):
-    """P1-04: 若并发 create_note 先拿到写锁，--replace 会等待其提交并看到新笔记而拒绝替换。"""
+@pytest.mark.parametrize("record", ["note", "mastery"])
+def test_import_replace_waits_for_active_writer_then_refuses(tmp_path, monkeypatch, record):
+    """笔记或斩题先取得写锁时，替换必须等到记录提交并拒绝删除原题。"""
     import threading
     import time
     from sqlalchemy.orm import sessionmaker
     from backend import db as database
-    from backend.models import Question, QuestionNote
+    from backend.models import Question, QuestionMastery, QuestionNote
 
     incoming = [{
         "platform": "questions_v2",
@@ -235,26 +240,29 @@ def test_import_replace_waits_for_active_note_writer_then_refuses(tmp_path, monk
         writer_locked = threading.Event()
         writer_error = {}
 
-        def _hold_lock_and_commit_note():
-            with session_factory() as note_db:
+        def _hold_lock_and_commit_progress():
+            with session_factory() as writer_db:
                 try:
                     updated = (
-                        note_db.query(Question)
+                        writer_db.query(Question)
                         .filter_by(id=10)
                         .update({"id": Question.id}, synchronize_session=False)
                     )
                     assert updated == 1
-                    note_db.add(QuestionNote(question_id=10, content="先到笔记"))
-                    note_db.flush()
+                    if record == "mastery":
+                        writer_db.add(QuestionMastery(question_id=10))
+                    else:
+                        writer_db.add(QuestionNote(question_id=10, content="先到笔记"))
+                    writer_db.flush()
                     writer_locked.set()
                     time.sleep(0.2)
-                    note_db.commit()
+                    writer_db.commit()
                 except BaseException as exc:  # pragma: no cover - diagnostic fallback
-                    note_db.rollback()
+                    writer_db.rollback()
                     writer_error["error"] = exc
                     writer_locked.set()
 
-        writer_thread = threading.Thread(target=_hold_lock_and_commit_note)
+        writer_thread = threading.Thread(target=_hold_lock_and_commit_progress)
         writer_thread.start()
         try:
             assert writer_locked.wait(timeout=5)
@@ -267,7 +275,8 @@ def test_import_replace_waits_for_active_note_writer_then_refuses(tmp_path, monk
         assert "error" not in writer_error
         with session_factory() as session:
             assert session.query(Question).filter_by(id=10).count() == 1
-            assert session.query(QuestionNote).filter_by(question_id=10).count() == 1
+            model = QuestionMastery if record == "mastery" else QuestionNote
+            assert session.query(model).filter_by(question_id=10).count() == 1
     finally:
         engine.dispose()
 

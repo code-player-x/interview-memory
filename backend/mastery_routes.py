@@ -5,7 +5,6 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models
@@ -107,33 +106,26 @@ def restore_mastered_batch(payload: RestoreMasteredIn, db: Session = Depends(get
 
 @router.post("/api/mastered/{question_id}", summary="斩题（标记已掌握并移出练习池）")
 def mark_mastered(question_id: int, db: Session = Depends(get_db)):
-    exists = db.query(models.Question.id).filter(models.Question.id == question_id).first()
-    if not exists:
+    # 与删题、题库替换共用题目行写锁，避免检查后旧题被删除而留下孤立记录。
+    if not db.query(models.Question).filter_by(id=question_id).update(
+            {"id": models.Question.id}, synchronize_session=False):
         raise HTTPException(status_code=404, detail="题目不存在")
     row = (
         db.query(models.QuestionMastery)
         .filter(models.QuestionMastery.question_id == question_id)
         .first()
     )
-    now = utcnow_naive()
     if row is None:
-        row = models.QuestionMastery(question_id=question_id, mastered_at=now)
+        row = models.QuestionMastery(question_id=question_id, mastered_at=utcnow_naive())
         db.add(row)
-        try:
-            db.commit()
-            db.refresh(row)
-        except IntegrityError:
-            db.rollback()
-            row = (
-                db.query(models.QuestionMastery)
-                .filter(models.QuestionMastery.question_id == question_id)
-                .first()
-            )
+        db.flush()
+    mastered_at = _utc_iso(row.mastered_at)
+    db.commit()
     return {
         "ok": True,
         "question_id": question_id,
         "mastered": True,
-        "mastered_at": _utc_iso(row.mastered_at if row else now),
+        "mastered_at": mastered_at,
         "mastered_count": _mastered_count(db),
     }
 
