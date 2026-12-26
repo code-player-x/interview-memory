@@ -19,14 +19,20 @@ function formatBytes(bytes) {
   return `${mb} MB (${bytes.toLocaleString("en-US")} bytes)`;
 }
 
+function hasValidJavaHome(dir) {
+  if (!dir) return false;
+  const exe = process.platform === "win32" ? "java.exe" : "java";
+  return fs.existsSync(path.join(dir, "bin", exe));
+}
+
 function buildEnv() {
   const env = { ...process.env };
 
-  if (!env.JAVA_HOME && fs.existsSync(DEFAULT_JAVA_HOME)) {
+  if (!hasValidJavaHome(env.JAVA_HOME) && hasValidJavaHome(DEFAULT_JAVA_HOME)) {
     env.JAVA_HOME = DEFAULT_JAVA_HOME;
   }
 
-  if (!env.ANDROID_HOME) {
+  if (!env.ANDROID_HOME || !fs.existsSync(env.ANDROID_HOME)) {
     if (env.ANDROID_SDK_ROOT && fs.existsSync(env.ANDROID_SDK_ROOT)) {
       env.ANDROID_HOME = env.ANDROID_SDK_ROOT;
     } else if (fs.existsSync(DEFAULT_ANDROID_HOME)) {
@@ -34,7 +40,7 @@ function buildEnv() {
     }
   }
 
-  if (env.ANDROID_HOME && !env.ANDROID_SDK_ROOT) {
+  if (env.ANDROID_HOME && (!env.ANDROID_SDK_ROOT || !fs.existsSync(env.ANDROID_SDK_ROOT))) {
     env.ANDROID_SDK_ROOT = env.ANDROID_HOME;
   }
 

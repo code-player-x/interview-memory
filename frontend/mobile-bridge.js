@@ -339,7 +339,31 @@
 
     const wrappedFetch = async function imWrappedFetch(input, init) {
       const rewritten = rewriteFetchArgs(input, init);
-      const response = await rawFetchRef(rewritten.input, rewritten.init);
+      const offline = globalThis.InterviewOffline;
+      const canOffline = Boolean(
+        isNative() &&
+        offline &&
+        rewritten.matched &&
+        rewritten.matchedPath &&
+        rewritten.matchedPath.startsWith("/api/") &&
+        !rewritten.matchedPath.startsWith("/api/mobile/login")
+      );
+      if (canOffline && offline.isOfflineMode()) {
+        return offline.handle(rewritten.matchedPath, init, rawFetchRef);
+      }
+      let response;
+      try {
+        response = await rawFetchRef(rewritten.input, rewritten.init);
+      } catch (err) {
+        if (canOffline) {
+          try {
+            await offline.ensureBundle(rawFetchRef);
+            offline.setOfflineMode(true);
+            return await offline.handle(rewritten.matchedPath, init, rawFetchRef);
+          } catch (_) {}
+        }
+        throw err;
+      }
       if (
         rewritten.matched &&
         response &&
@@ -419,7 +443,7 @@
           "X-Device-Name": getAsciiDeviceName(),
         },
       },
-      7000
+      url !== undefined ? 7000 : 2200
     );
   }
 
@@ -706,15 +730,12 @@
     const sb = getPlugin("StatusBar");
     if (!sb) return;
     try {
-      if (typeof sb.setOverlaysWebView === "function") {
-        Promise.resolve(sb.setOverlaysWebView({ overlay: false })).catch(() => {});
-      }
       if (typeof sb.setBackgroundColor === "function") {
-        Promise.resolve(sb.setBackgroundColor({ color: "#17695f" })).catch(() => {});
+        Promise.resolve(sb.setBackgroundColor({ color: "#ffffff" })).catch(() => {});
       }
       if (typeof sb.setStyle === "function") {
-        // DARK 表示深色状态栏底色搭配浅色文字图标
-        Promise.resolve(sb.setStyle({ style: "DARK" })).catch(() => {});
+        // LIGHT 表示浅色状态栏底色搭配深色文字图标（与白色顶栏无缝融合）
+        Promise.resolve(sb.setStyle({ style: "LIGHT" })).catch(() => {});
       }
     } catch (_) {}
   }

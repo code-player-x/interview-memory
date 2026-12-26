@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>面试八股文 · 长期记忆训练</title>
   <meta name="theme-color" content="#17695f">
-  <link rel="stylesheet" href="styles.css?v=20261222">
+  <link rel="stylesheet" href="styles.css?v=20261224-7">
   <link rel="stylesheet" href="/vendor/highlight-11.9.0/atom-one-dark.min.css">
 </head>
 <body>
@@ -93,7 +93,7 @@
         <div class="toolbar">
           <div class="search">
             <span class="si" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg></span>
-            <input id="bankSearch" type="search" aria-label="搜索题目或关键词" placeholder="搜索题目或关键词，例如：索引、并发、RAG">
+            <input id="bankSearch" type="search" aria-label="搜索题目或关键词" placeholder="搜索题目、分类或关键词…">
           </div>
           <div class="filters">
           <select class="diff" id="diffFilter" aria-label="题目难度">
@@ -139,14 +139,26 @@
             </div>
           </div>
           <select class="mem-native-select" id="memCat" tabindex="-1" aria-hidden="true"><option value="">全部分类</option></select>
-          <select class="diff" id="memDiff" aria-label="背题难度">
-            <option value="0">全部难度</option>
-            <option value="1">简单</option>
-            <option value="2">中等</option>
-            <option value="3">困难</option>
-          </select>
+          <button type="button" class="mem-filter-toggle" id="memFilterToggle" aria-expanded="false" aria-controls="memFilterPanel">未斩题 ▾</button>
           <span class="muted mem-key-hint">选中后自动加载，← / → 或按钮逐题翻阅</span>
           <span class="muted mem-swipe-hint">左右滑动或点击下方按钮翻题</span>
+        </div>
+        <div class="mem-filter-panel" id="memFilterPanel">
+          <div class="mem-filter-diff-row">
+            <select class="diff" id="memDiff" aria-label="背题难度">
+              <option value="0">全部难度</option>
+              <option value="1">简单</option>
+              <option value="2">中等</option>
+              <option value="3">困难</option>
+            </select>
+          </div>
+          <div class="mem-source-bar" id="memSourceBar" role="tablist" aria-label="背题题池">
+            <button type="button" class="mem-source-pill active" data-source="unmastered" role="tab" aria-selected="true">未斩题</button>
+            <button type="button" class="mem-source-pill" data-source="all" role="tab" aria-selected="false">全部</button>
+            <button type="button" class="mem-source-pill" data-source="wrong" role="tab" aria-selected="false">仅错题</button>
+            <button type="button" class="mem-source-pill" data-source="mastered" role="tab" aria-selected="false">已斩回收站</button>
+            <button type="button" class="btn ghost sm mem-restore-cat-btn" id="memRestoreCatBtn" hidden>♻️ 复活本分类</button>
+          </div>
         </div>
         <div class="mem-sync-banner" id="memSyncBanner" role="status" aria-live="polite" hidden></div>
         <div class="mem-card" id="memCard">
@@ -183,7 +195,7 @@
                   <span class="opt-ic" aria-hidden="true">📋</span>
                   <span class="opt-body">
                     <span class="opt-name">顺序闯关</span>
-                    <span class="opt-desc">按题库顺序逐题推进，循环往复</span>
+                    <span class="opt-desc">按题库顺序逐题推进</span>
                   </span>
                 </button>
               </div>
@@ -270,6 +282,10 @@
         <div class="card">
           <h2>待复习</h2>
           <p class="muted" style="margin-top:0">根据艾宾浩斯曲线，以下题目到了复习时间。记住了就推进间隔，没记住提前再推。</p>
+          <div class="review-meta-bar" id="reviewMetaBar" hidden>
+            <span id="reviewMetaText" class="muted"></span>
+            <button type="button" class="btn ghost sm" id="reviewLimitToggle">查看全部</button>
+          </div>
           <div id="reviewList"></div>
         </div>
       </section>
@@ -502,14 +518,14 @@
             <form class="pomo-add" id="pomAddForm" autocomplete="off">
               <input id="pomTitle" placeholder="添加一个待办，回车保存…" maxlength="200">
               <div class="pomo-add-row">
-                <select id="pomCat"><option>默认</option></select>
-                <select id="pomPri" title="优先级">
+                <label class="pomo-field">分类<select id="pomCat" aria-label="待办分类"><option>默认</option></select></label>
+                <label class="pomo-field">优先级<select id="pomPri" aria-label="优先级" title="优先级">
                   <option value="1">P0 高</option>
                   <option value="2" selected>P1</option>
                   <option value="3">P2</option>
                   <option value="4">P3 低</option>
-                </select>
-                <input id="pomDue" type="date" title="截止日期">
+                </select></label>
+                <label class="pomo-field">截止日期<input id="pomDue" type="date" aria-label="截止日期" title="截止日期"></label>
                 <button class="btn sm" type="submit">添加</button>
               </div>
             </form>
@@ -653,14 +669,14 @@
 <aside class="drawer" id="detailDrawer" role="dialog" aria-modal="true" aria-labelledby="dqText">
   <div class="dhead">
     <span id="dqBadge" class="badge"></span>
-    <h2 id="dqText"></h2>
+    <h2 id="dqText" class="copyable-q" title="点击一键复制题目问 AI"></h2>
     <button class="close" id="drawerClose" aria-label="关闭题目详情">×</button>
   </div>
   <div class="dtags" id="dqTags"></div>
   <div class="dbody">
     <div class="answer-box" id="dqAnswer" style="display:none">
       <h3>参考答案</h3>
-      <div id="dqAnswerBody"></div>
+      <div id="dqAnswerBody" class="md"></div>
     </div>
     <div class="answer-edit" id="dqEdit" style="display:none">
       <label>编辑参考答案（支持 Markdown，可插入图片）</label>
@@ -674,7 +690,9 @@
     </div>
   </div>
   <div class="dfoot">
-    <button class="btn block" id="dqReveal">查看答案</button>
+    <button class="btn block" id="dqReveal">隐藏答案</button>
+    <button class="btn ghost block" id="dqCopyAi">🤖 复制问AI</button>
+    <button class="btn ghost block master-btn" id="dqMasterBtn">🔪 斩题</button>
     <button class="btn ghost block" id="dqEditBtn">编辑答案</button>
     <button class="btn ghost block" id="dqPractice">练习此题</button>
     <button class="btn block" id="dqSave" style="display:none">保存</button>
@@ -775,6 +793,7 @@
 <div class="tooltip" id="tip"></div>
 <script src="/vendor/highlight-11.9.0/highlight.min.js"></script>
 <script src="mobile-bridge.js?v=20261222"></script>
-<script src="app.js?v=20261222"></script>
+<script src="offline-engine.js?v=20261224-2"></script>
+<script src="app.js?v=20261224-7"></script>
 </body>
 </html>

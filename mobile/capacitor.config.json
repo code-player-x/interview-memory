@@ -13,8 +13,8 @@
   "plugins": {
     "StatusBar": {
       "overlaysWebView": false,
-      "style": "DARK",
-      "backgroundColor": "#17695f"
+      "style": "LIGHT",
+      "backgroundColor": "#ffffff"
     },
     "Keyboard": {
       "resize": "body",

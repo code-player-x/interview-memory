@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -72,6 +73,19 @@ function main() {
     `[sync-web] Synced ${stats.files} file(s) (${kb} KB) from ${frontendDir} -> ${wwwDir}` +
       (stats.skipped > 0 ? ` (skipped ${stats.skipped} excluded item(s))` : "")
   );
+
+  // Export offline question bank bundle into mobile/www/offline-bank.json (gitignored)
+  const exporter = path.join(__dirname, "export-offline-bank.py");
+  if (fs.existsSync(exporter)) {
+    const repoRoot = path.resolve(mobileDir, "..");
+    const venvPy = path.join(repoRoot, ".venv", "Scripts", "python.exe");
+    const pyExe = fs.existsSync(venvPy) ? venvPy : "python";
+    const res = spawnSync(pyExe, [exporter], { cwd: repoRoot, stdio: "inherit" });
+    if (res.status !== 0) {
+      console.error("[sync-web] Failed to export offline-bank.json");
+      process.exit(res.status || 1);
+    }
+  }
 }
 
 main();
